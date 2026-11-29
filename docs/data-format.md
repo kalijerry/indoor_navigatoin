@@ -159,6 +159,7 @@ t_ms,ax,ay,az,gx,gy,gz,mx,my,mz,mag_acc,qw,qx,qy,qz,heading_deg,gvx,gvy,gvz
 | `attitude_frame` | 实时定位 / 盲测：本机有没过期（30 天，占位）的硬铁偏置存档时 `xArbitraryZVertical`（姿态不用磁力计），否则 `xArbitraryCorrectedZVertical`（iOS 照常给校准后磁场；定位不用 CoreMotion 的姿态 / 偏航，所以不受磁力计参与姿态的影响）；建图 / 采集：`xMagneticNorthZVertical`（要 iOS 校准后磁场和系统航向） |
 | `mag_calibration` | `ios`：mx..mz 是 iOS 校准后磁场；`app_hard_iron:<来源>`：参考系不含磁力计时 iOS 不给校准值，mx..mz = `mag_raw` − 本机硬铁偏置，来源 `learned`（建图 / 采集会话学到的存档）、`sphere_fit`（现场球面拟合）、`none`（还没有，mx..mz 为 0、mag_acc = -1） |
 | `mag_bias_ut` | 用到的偏置 [x, y, z] µT（有时才写） |
+| `mag_calibration_device` | iOS 建图会话可选。每部手机、每张地图独立生成的随机标识（64 位十六进制字符），用于同机跨会话磁场偏置估计。标识只保存在本机 Keychain，随会话写入该地图的元数据。历史会话可以没有此字段。设备标签可编辑，不能作为物理设备身份。 |
 | `mag_pollution` | true = 偏置核对没通过（开始后 15 s 里 \|原始 − 偏置\| 的中位数不在地图 \|B\| 的 P5～P95 ± 15 µT 里，例如磁吸附件），偏置作废、这次只用计步 + 地图 |
 
 `mag_acc`：`ios` 时同 v1；`app_hard_iron` 时 2 = 存档偏置、1 = 现场拟合、-1 = 没有偏置。
