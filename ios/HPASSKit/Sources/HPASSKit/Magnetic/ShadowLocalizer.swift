@@ -24,6 +24,7 @@ public final class ShadowLocalizer {
     var captureSequenceObservationTimes = false
     /// 最近一次的磁场特征（诊断用：量读数和地图的残差）
     public var latestFeature: MagneticFeature? { latest }
+    var latestFeatureSampleMs: Int64? { extractor.lastMagneticSampleMs }
     private var lastA: Point2?
     private var accum = Point2.zero
 

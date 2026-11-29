@@ -119,9 +119,12 @@ jobs:
               - 'tools/lab/cold_start_replay.py'
               - 'tools/lab/sequence_retrieval_audit.py'
               - 'tools/lab/sequence_geometry_audit.py'
+              - 'tools/lab/magnetic_waypoint_repeatability.py'
               - 'tools/tests/test_cold_start_replay.py'
               - 'tools/tests/test_sequence_retrieval_audit.py'
               - 'tools/tests/test_sequence_geometry_audit.py'
+              - 'tools/tests/test_magnetic_waypoint_repeatability.py'
+              - 'ios/HPASSKit/Sources/HPASSKit/Eval/MagneticWaypointAudit.swift'
               - 'ios/HPASSKit/Sources/HPASSKit/Eval/SessionEvaluator.swift'
               - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/MagneticLocalizer.swift'
               - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/ShadowLocalizer.swift'
@@ -134,6 +137,7 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_cold_start_replay.py -v
           python3 -m unittest discover -s tools/tests -p test_sequence_retrieval_audit.py -v
           python3 -m unittest discover -s tools/tests -p test_sequence_geometry_audit.py -v
+          python3 -m unittest discover -s tools/tests -p test_magnetic_waypoint_repeatability.py -v
 
       - uses: actions/cache@v4
         with:

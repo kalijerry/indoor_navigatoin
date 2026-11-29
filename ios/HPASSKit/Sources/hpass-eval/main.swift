@@ -13,6 +13,7 @@ import HPASSKit
 //   --sequence-audit-out audit.json  盲测首个就绪地磁窗口的限额检索和离线穷举
 //   --sequence-audit-field-out field.json  审计专用的全精度地磁图
 //   --sequence-geometry-in windows.json --sequence-geometry-out scores.json  离线形状对照，地图须含 magField
+//   --magnetic-waypoint-in timestamps.json --magnetic-waypoint-out features.json  只回放传感器与地磁特征
 //   --carry-motion                pdr-imu 时打开携带无关的运动模型 + 粒子按携带模式重撒 + 步长 K 在线标定（App 同一套接法）
 //   --stationary-freeze           pdr-imu 时打开静止冻结（惯导说没在动就算静止；办公室坐着不动用，配合 --rooms）
 //   --dr-dump dr.csv              诊断：只对 --test 跑纯计步推算（起点 / 朝向取参考轨迹），逐拍写 CSV，给 tools/bench/dr_decompose.py 拆误差
@@ -110,6 +111,24 @@ func list(_ s: String?) -> [URL] {
     }
 }
 
+if let path = arg("--magnetic-waypoint-in") {
+    guard let output = arg("--magnetic-waypoint-out") else {
+        print("--magnetic-waypoint-in requires --magnetic-waypoint-out")
+        exit(2)
+    }
+    do {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let queries = try JSONDecoder().decode([MagneticWaypointAudit.Query].self, from: data)
+        let results = try MagneticWaypointAudit.evaluate(queries)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(results).write(to: URL(fileURLWithPath: output), options: .atomic)
+        exit(0)
+    } catch {
+        print("磁场路标诊断失败：\(error)")
+        exit(1)
+    }
+}
 guard let mapPath = arg("--map") else {
     print("用法：hpass-eval --map map.json --build 会话1,会话2 --test 会话3,会话4 [--no-ble] [--json 输出.json]")
     exit(2)
