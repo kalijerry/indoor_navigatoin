@@ -312,7 +312,9 @@ public enum SessionEvaluator {
     public static func acceptanceReference(dir: URL, map: StoreMap) throws -> [(tMs: Int64, p: Point2)] {
         if let truth = Self.loadTruth(dir) { return truth }
         let session = try SurveySessionLoader.load(dir, mapOriginOffsetCm: map.originOffsetCm)
-        return SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: map.crosses).add(session).track
+        // Corridor clipping in the external scorer must see actual anchor-aligned poses.
+        let builder = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: [])
+        return builder.prepare(session).0.track
     }
 
     public enum BlindReplayError: Error {
