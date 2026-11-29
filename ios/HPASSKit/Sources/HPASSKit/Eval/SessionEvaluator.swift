@@ -364,6 +364,8 @@ public enum SessionEvaluator {
         let sh = ShadowLocalizer(field: field, walkable: walkable, useRawMag: blindTrack || !s.raw.isEmpty, configure: configure, seed: seed,
                                 coldStartGate: coldStartGate, visualOdometry: !pdr,
                                 mapAreaM2: oracleStart ? nil : map.width * map.height / 10_000)
+        // Dictionary iteration order cannot decide among equal-mass modes in paired blind replays.
+        sh.localizer.stableClusterTies = blindTrack
         if blindTrack {
             // Start-of-recording calibration is available causally. Avoid a plausibility
             // check over the full held-out trace; without metadata the shadow learns online.

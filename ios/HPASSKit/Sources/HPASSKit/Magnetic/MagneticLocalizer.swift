@@ -486,6 +486,7 @@ public final class MagneticLocalizer {
     private var updateCount = 0
     private var lastEffectiveRatio = 1.0
     private var coldStart = false
+    var stableClusterTies = false
     private var coldSequence = ColdMagneticSequence()
     private var usesColdSequence: Bool {
         config.coldSequenceValidation && coldStart && !hasConverged && !externalPriorApplied
@@ -1664,6 +1665,7 @@ public final class MagneticLocalizer {
         if let n = config.coldChallengerParticleCount { c.coldStartParticleCount = n }
         challengerSeed &+= 0x9E37_79B9_7F4A_7C15
         let ch = challenger ?? MagneticLocalizer(field: field, walkable: walkable, config: c, seed: challengerSeed)
+        ch.stableClusterTies = stableClusterTies
         ch.config = c
         ch.reset(start: nil, headingUnknown: true)
         ch.carryMode = carryMode
@@ -1899,7 +1901,10 @@ public final class MagneticLocalizer {
                 sumX[k, default: 0] += w[i] * xs[i]
                 sumY[k, default: 0] += w[i] * ys[i]
             }
-            let top = mass.max(by: { $0.value < $1.value })!
+            let top = mass.max { lhs, rhs in
+                if stableClusterTies && lhs.value == rhs.value { return lhs.key > rhs.key }
+                return lhs.value < rhs.value
+            }!
             cx = sumX[top.key]! / top.value
             cy = sumY[top.key]! / top.value
         }
