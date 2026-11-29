@@ -79,6 +79,28 @@ class ColdStartScoringTests(unittest.TestCase):
         self.assertEqual(result["matched_pre_loss_active_attempts"], 0)
         self.assertEqual(result["pre_loss_active"]["existing"]["count"], 1)
 
+    def test_controlled_loss_requires_both_pre_loss_fixes_to_be_correct(self):
+        loss = trial(line(4000), "recovery_controlled", 12000)
+        baseline = replay.score_trial(loss, [replay.Update(11990, (1200, 0)), replay.Update(12000, None, True),
+                                             replay.Update(13000, (1300, 0))], lambda _: True)
+        candidate = replay.score_trial(loss, [replay.Update(11990, (0, 0)), replay.Update(12000, None, True),
+                                              replay.Update(13000, (1300, 0))], lambda _: True)
+        self.assertTrue(baseline["pre_loss_correct"])
+        self.assertFalse(candidate["pre_loss_correct"])
+        result = replay.evaluate_acquisition([{**baseline, "seed": 1}], [{**candidate, "seed": 1}], "recovery_controlled")
+        self.assertEqual(result["matched_pre_loss_active_attempts"], 1)
+        self.assertEqual(result["matched_pre_loss_correct_attempts"], 0)
+        result = replay.evaluate_acquisition([{**baseline, "seed": 1}], [{**baseline, "seed": 1}], "recovery_controlled")
+        self.assertEqual(result["matched_pre_loss_correct_attempts"], 1)
+        self.assertEqual(result["candidate"]["first_reacquired_within3m"], 1)
+
+    def test_controlled_warm_prior_uses_contiguous_reference_and_map_bounds(self):
+        ref = line()
+        session = trial(ref).session
+        modes = [mode for _, mode, _, _ in replay.choose_trials(session, 1, (1, 1))]
+        self.assertIn("reacquisition", modes)
+        self.assertNotIn("recovery_controlled", modes)
+
     def test_session_bootstrap_reports_cluster_count_instead_of_seed_count(self):
         pairs = [({"session": label, "unique10": False}, {"unique10": label == "route-a"})
                  for label in ("route-a", "route-b") for _ in range(10)]
@@ -165,7 +187,8 @@ class GeometryAndWorkflowTests(unittest.TestCase):
             def fake_eval(args, command):
                 options = dict(zip(command, command[1:]))
                 self.assertEqual(options["--build"], str(build))
-                invocations.append((options["--cold-sequence"], "--blind-track" in command))
+                warmed = "--recovery-warm-start" in command
+                invocations.append((options["--cold-sequence"], "--blind-track" in command, warmed))
                 field = {"cellCm": 100, "cols": 40, "rows": 1, "cells": [[1, 1, 1]] * 40, "sigma": [[1, 1, 1]] * 40}
                 Path(options["--field-out"]).write_text(json.dumps(field))
                 with Path(options["--track-out"]).open("w", newline="") as stream:
@@ -178,9 +201,20 @@ class GeometryAndWorkflowTests(unittest.TestCase):
                         self.assertNotIn("heldout-name", (window / "meta.json").read_text())
                         self.assertEqual((window / "truth.csv").exists(), "--oracle-start" in command)
                         self.assertEqual(len((window / "arkit_pose.csv").read_text().splitlines()), 1)
-                        for t in range(48000 if "--reset-at-ms" in command else 60000, 91000, 100):
+                        warm_start = window / "warm_start.csv"
+                        self.assertEqual(warm_start.is_file(), warmed)
+                        x0, y0 = (0, 0)
+                        if warmed:
+                            with warm_start.open(newline="") as src:
+                                rows = list(csv.reader(src))
+                            self.assertEqual(rows[0], ["x_cm", "y_cm"])
+                            self.assertEqual(len(rows), 2)
+                            x0, y0 = map(float, rows[1])
+                        first = 56500 if warmed else (48000 if "--reset-at-ms" in command else 60000)
+                        for t in range(first, 91000, 100):
                             reset = t == 60000 and "--reset-at-ms" in command
-                            writer.writerow((window.name, 1, t, 0, 0, int(not reset), int(reset)))
+                            x = x0 + (t - first) / 10 if warmed else 0
+                            writer.writerow((window.name, 1, t, x, y0, int(not reset), int(reset)))
 
             args = ["--work", str(root), "--eval", str(binary), "--out", str(output), "--seeds", "1",
                     "--max-starts-per-session", "1", "--fail-on-regression"]
@@ -189,10 +223,13 @@ class GeometryAndWorkflowTests(unittest.TestCase):
             payload = output.read_text()
             self.assertNotIn("heldout-name", payload)
             self.assertNotIn("build-name", payload)
-            self.assertEqual(invocations, [("0", True), ("1", True), ("0", True), ("1", True), ("0", False), ("1", False)])
+            self.assertEqual(invocations, [("0", True, False), ("1", True, False)] * 2 +
+                             [("0", True, True), ("1", True, True), ("0", False, False), ("1", False, False)])
             report = json.loads(payload)["cohorts"][0]
             self.assertEqual(report["cold"]["existing"]["eligible10"], 1)
             self.assertEqual(report["reacquisition"]["matched_pre_loss_active_attempts"], 1)
+            self.assertEqual(report["recovery_controlled"]["matched_pre_loss_correct_attempts"], 1)
+            self.assertEqual(report["recovery_controlled"]["candidate"]["first_reacquired_within3m"], 1)
             self.assertEqual(report["tracking"]["all"]["status"], "within_tolerance")
 
 

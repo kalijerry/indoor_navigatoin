@@ -30,9 +30,11 @@ START_SPACING_CM = 200
 MAX_REF_GAP_MS = 500
 MAX_STATE_AGE_MS = 500
 LOSS_LEAD_MS = 12000
+CONTROLLED_LEAD_MS = 3500
 WINDOW_EPOCH_MS = 60000
 ARMS = ("existing", "candidate")
-MODES = ("cold", "reacquisition", "tracking")
+LOSS_MODES = {"reacquisition": LOSS_LEAD_MS, "recovery_controlled": CONTROLLED_LEAD_MS}
+MODES = ("cold", *LOSS_MODES, "tracking")
 TRACK_STRATA = ("all", "turn", "adjacent_corridor", "parallel_barrier_proxy")
 BASIC_FLAGS = ("--motion", "pdr-imu", "--carry-motion", "--stationary-freeze", "--rooms", "--no-ble", "--no-cold-compass")
 
@@ -171,13 +173,18 @@ def score_trial(trial, updates, has_support):
     start = trial.start_ms
     result = {"window": trial.name, "session": trial.session.label, "source": trial.session.source,
               "mode": trial.mode, "start_offset_m": round(ref.at(start)[1] / 100, 3)}
-    if trial.mode == "reacquisition":
+    if trial.mode in LOSS_MODES:
         marks = [row.t_ms for row in updates if row.reset]
         if len(marks) != 1 or not start <= marks[0] <= trial.end_ms:
             raise ValueError("expected one forced loss inside every reacquisition window")
         start = marks[0]
         result["reset_delay_ms"] = start - trial.start_ms
-        result["active_before_loss"] = active_at(updates, times, start - 1, trial.start_ms - LOSS_LEAD_MS) is not None
+        position = active_at(updates, times, start - 1, trial.start_ms - LOSS_MODES[trial.mode])
+        before_loss = ref.at(start - 1)
+        error = math.dist(position, before_loss[0]) / 100 if position is not None and before_loss is not None else None
+        result["active_before_loss"] = position is not None
+        result["pre_loss_error_m"] = error
+        result["pre_loss_correct"] = error is not None and error <= 3 if before_loss is not None else None
     start_point, start_distance = ref.at(start)
     result["start_map_supported"] = has_support(start_point)
     result["first_fix_m"] = None
@@ -569,7 +576,7 @@ def choose_spread(values, limit):
     return [values[round(i * (len(values) - 1) / (limit - 1))] for i in range(limit)]
 
 
-def choose_trials(session, limit):
+def choose_trials(session, limit, bounds=None):
     starts = []
     for ref in session.ref:
         for distance in range(0, math.floor(ref.distances[-1]) + 1, START_SPACING_CM):
@@ -582,8 +589,18 @@ def choose_trials(session, limit):
                 continue
             reach = ref.at(end)[1] - ref.at(start)[1]
             starts.append((ref, start, end, reach))
-    for mode in ("cold", "reacquisition"):
-        all_starts = [row for row in starts if mode == "cold" or row[1] - LOSS_LEAD_MS >= session.imu_first]
+    for mode in ("cold", *LOSS_MODES):
+        lead = LOSS_MODES.get(mode, 0)
+        all_starts = []
+        for row in starts:
+            ref, start = row[:2]
+            if start - lead < session.imu_first:
+                continue
+            if mode == "recovery_controlled":
+                prior = ref.at(start - lead)
+                if prior is None or (bounds is not None and any(not 0 <= value <= limit for value, limit in zip(prior[0], bounds))):
+                    continue
+            all_starts.append(row)
         full = [row for row in all_starts if row[3] >= 2000]
         # Prioritize full-horizon starts in capped runs. Uncapped runs preserve short eligible denominators.
         eligible = full if limit and full else all_starts
@@ -599,7 +616,7 @@ def choose_trials(session, limit):
 
 def write_trial(trial, directory):
     directory.mkdir(parents=True)
-    start = trial.start_ms - (LOSS_LEAD_MS if trial.mode == "reacquisition" else 0)
+    start = trial.start_ms - LOSS_MODES.get(trial.mode, 0)
     for name in ("imu.csv", "mag_raw.csv"):
         path = trial.session.directory / name
         if not path.is_file():
@@ -616,6 +633,11 @@ def write_trial(trial, directory):
         source = read_json(meta)
         allowed = {k: source[k] for k in ("format_version", "mag_bias_ut", "imu_quat_frame") if k in source}
         (directory / "meta.json").write_text(json.dumps(allowed), encoding="utf-8")
+    if trial.mode == "recovery_controlled":
+        with (directory / "warm_start.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream, lineterminator="\n")
+            writer.writerow(("x_cm", "y_cm"))
+            writer.writerow(trial.reference.at(start)[0])
     if trial.mode == "tracking":
         # Known-start control only. Swift receives the selected position, with unknown heading.
         times = trial.reference.times
@@ -686,16 +708,20 @@ def evaluate_acquisition(before, after, mode):
     pairs = list(zip(before, after))
     if any((a["window"], a["seed"]) != (b["window"], b["seed"]) for a, b in pairs) or len(before) != len(after):
         raise ValueError("unpaired acquisition results")
-    summary = {"all_injected_attempts" if mode == "reacquisition" else "all_attempts": len(pairs)}
-    if mode == "reacquisition":
+    summary = {"all_injected_attempts" if mode in LOSS_MODES else "all_attempts": len(pairs)}
+    if mode in LOSS_MODES:
         summary["pre_loss_active"] = {arm: rate(rows, "active_before_loss") for arm, rows in zip(ARMS, (before, after))}
+        summary["pre_loss_correct"] = {arm: rate(rows, "pre_loss_correct") for arm, rows in zip(ARMS, (before, after))}
         summary["injected_first_fix"] = {arm: summarize_acquisition(rows) for arm, rows in zip(ARMS, (before, after))}
         pairs = [(a, b) for a, b in pairs if a["active_before_loss"] and b["active_before_loss"]]
         summary["matched_pre_loss_active_attempts"] = len(pairs)
+        if mode == "recovery_controlled":
+            pairs = [(a, b) for a, b in pairs if a["pre_loss_correct"] and b["pre_loss_correct"]]
+            summary["matched_pre_loss_correct_attempts"] = len(pairs)
     for index, arm in enumerate(ARMS):
         rows = [pair[index] for pair in pairs]
         summary[arm] = summarize_acquisition(rows)
-        if mode == "reacquisition":
+        if mode in LOSS_MODES:
             summary[arm]["reacquired"] = sum(row["first_fix_m"] is not None for row in rows)
             summary[arm]["first_reacquired_within3m"] = sum(
                 row["first_fix_error_m"] is not None and row["first_fix_error_m"] <= 3 for row in rows)
@@ -722,8 +748,10 @@ def replay_mode(args, cohort, trials, mode, temp):
             flags += ["--oracle-start", "--start-heading", "unknown"]
         else:
             flags += ["--blind-track"]
-        if mode == "reacquisition":
+        if mode in LOSS_MODES:
             flags += ["--reset-at-ms", str(WINDOW_EPOCH_MS)]
+        if mode == "recovery_controlled":
+            flags += ["--recovery-warm-start"]
         evaluator(args, ["--map", str(cohort.map_path), "--build", ",".join(map(str, cohort.build)),
                          "--test", str(temp / mode), "--runs", str(args.seeds),
                          "--track-out", str(track), "--field-out", str(sample),
@@ -851,8 +879,10 @@ def run_cohort(args, cohort, temp):
         return {**result, "status": "unavailable", "reason": "no_eligible_reference_session"}
     geometry = TrackingGeometry(cohort.map_path, sessions, cohort.mask)
     trials = defaultdict(list)
+    obj = map_root(cohort.map_path)
+    bounds = (float(obj["width"]), float(obj["height"])) if "width" in obj and "height" in obj else None
     for session in sessions:
-        for index, (ref, mode, start, end) in enumerate(choose_trials(session, args.limit), 1):
+        for index, (ref, mode, start, end) in enumerate(choose_trials(session, args.limit, bounds), 1):
             trial = Trial(f"{session.label}-{index}", session, ref, mode, start, end)
             trials[mode].append(trial)
             write_trial(trial, temp / mode / trial.name)
@@ -899,7 +929,7 @@ def private_summaries(cohorts):
     summaries = []
     for (venue, source, mask), rows in sorted(grouped.items()):
         entry = {"venue": venue, "reference_source": source, "corridor_mask_source": mask}
-        for mode in ("cold", "reacquisition"):
+        for mode in ("cold", *LOSS_MODES):
             before, after = ([row for row in rows if row["mode"] == mode and row["arm"] == arm] for arm in ARMS)
             entry[mode] = evaluate_acquisition(before, after, mode)
         summaries.append(entry)
@@ -931,7 +961,8 @@ def main(argv=None):
     args.limit = args.max_starts_per_session if args.max_starts_per_session is not None else (2 if args.tier == "pr" else 6)
     report = {"version": 1, "tier": args.tier, "seeds": args.seeds, "start_spacing_m": START_SPACING_CM / 100,
               "max_starts_per_session_per_mode": args.limit, "paired_arms": ARMS,
-              "state_max_age_ms": MAX_STATE_AGE_MS, "reference_max_gap_ms": MAX_REF_GAP_MS, "cohorts": []}
+              "state_max_age_ms": MAX_STATE_AGE_MS, "reference_max_gap_ms": MAX_REF_GAP_MS,
+              "recovery_lead_ms": LOSS_MODES, "cohorts": []}
     for cohort in discover(args):
         if args.only and args.only not in cohort.label:
             continue
@@ -954,6 +985,7 @@ def main(argv=None):
     public_complete = any(entry["cohort"] == "public/ilc-imu" and entry["status"] == "completed"
                           and entry.get("cold", {}).get("all_attempts", 0)
                           and entry.get("reacquisition", {}).get("all_injected_attempts", 0)
+                          and entry.get("recovery_controlled", {}).get("all_injected_attempts", 0)
                           and entry.get("tracking", {}).get("all", {}).get("existing", {}).get("points", 0)
                           for entry in report["cohorts"])
     return int(not report["cohorts"] or (args.require_public and not public_complete)

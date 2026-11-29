@@ -317,8 +317,34 @@ public enum SessionEvaluator {
         return builder.prepare(session).0.track
     }
 
-    public enum BlindReplayError: Error {
+    public enum BlindReplayError: LocalizedError {
         case requiresUnseededIMU
+        case warmStartRequiresForcedLoss
+        case invalidWarmStart
+
+        public var errorDescription: String? {
+            switch self {
+            case .requiresUnseededIMU:
+                return "Blind replay requires IMU motion with no oracle, radio, or reused step-scale inputs."
+            case .warmStartRequiresForcedLoss:
+                return "A controlled warm start requires blind replay with a forced loss timestamp."
+            case .invalidWarmStart:
+                return "warm_start.csv must have an x_cm,y_cm header and exactly one finite position within the map."
+            }
+        }
+    }
+
+    private static func loadRecoveryWarmStart(_ dir: URL, map: StoreMap) throws -> Point2 {
+        let url = dir.appendingPathComponent("warm_start.csv")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { throw BlindReplayError.invalidWarmStart }
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard lines.count == 2, lines[0] == "x_cm,y_cm" else { throw BlindReplayError.invalidWarmStart }
+        let columns = lines[1].split(separator: ",", omittingEmptySubsequences: false)
+        guard columns.count == 2, let x = Double(columns[0]), let y = Double(columns[1]),
+              x.isFinite, y.isFinite, x >= 0, x <= map.width, y >= 0, y <= map.height else {
+            throw BlindReplayError.invalidWarmStart
+        }
+        return Point2(x, y)
     }
 
     public static func evaluate(dir: URL, map: StoreMap, field: MagneticFieldMap, ble: BLEFingerprintMap?,
@@ -331,14 +357,16 @@ public enum SessionEvaluator {
                                 carryMotion: Bool = false, stationaryFreeze: Bool = false,
                                 stepLengthScale: Double = 1, learnedStepScales: [CarryMode: Double] = [:],
                                 scaleDiagnostics: Bool = false, posteriorStepScale: Bool = false,
-                                blindTrack: Bool = false, resetAtMs: Int64? = nil,
+                                blindTrack: Bool = false, resetAtMs: Int64? = nil, recoveryWarmStart: Bool = false,
                                 onTrack: ((TrackPoint) -> Void)? = nil) throws -> EvalReport {
         // 公开数据集基准 / 盲测会话：会话里有 truth.csv（t_ms,x_cm,y_cm）就直接当参考轨迹（位姿是合成的或根本没有，不能再对齐）；
         // 这时不需要 anchors.csv（盲测机不建图、没有锚点）
         if blindTrack && (motion != .pdrIMU || oracleStart || ble != nil || wifi != nil || !learnedStepScales.isEmpty) {
             throw BlindReplayError.requiresUnseededIMU
         }
+        if recoveryWarmStart && (!blindTrack || resetAtMs == nil) { throw BlindReplayError.warmStartRequiresForcedLoss }
         if resetAtMs != nil && !blindTrack { throw BlindReplayError.requiresUnseededIMU }
+        let warmStart: Point2? = recoveryWarmStart ? try Self.loadRecoveryWarmStart(dir, map: map) : nil
         let truth = blindTrack ? nil : Self.loadTruth(dir)
         let s = try SurveySessionLoader.load(dir, requireAnchors: truth == nil && !blindTrack,
                                              mapOriginOffsetCm: map.originOffsetCm, sensorOnly: blindTrack)
@@ -363,7 +391,7 @@ public enum SessionEvaluator {
         // 已知起点下面马上换成跟踪档，不传（不多撒一遍冷启动粒子，随机数序列和原来一样）
         let sh = ShadowLocalizer(field: field, walkable: walkable, useRawMag: blindTrack || !s.raw.isEmpty, configure: configure, seed: seed,
                                 coldStartGate: coldStartGate, visualOdometry: !pdr,
-                                mapAreaM2: oracleStart ? nil : map.width * map.height / 10_000)
+                                mapAreaM2: oracleStart || recoveryWarmStart ? nil : map.width * map.height / 10_000)
         // Dictionary iteration order cannot decide among equal-mass modes in paired blind replays.
         sh.localizer.stableClusterTies = blindTrack
         if blindTrack {
@@ -390,7 +418,13 @@ public enum SessionEvaluator {
         var freezeDet = StationaryFreezeDetector()
         var reachedRef = false
         if pdr {
-            if oracleStart, let r0 = ref.first {
+            if let start = warmStart {
+                fusion = Self.replayFusion(start: start, headingRad: 0, carryMotion: carryMotion, stepLengthScale: stepLengthScale)
+                var config = oracleTrackingConfig(odometry: .pdr, headingKnown: false, configure: configure)
+                config.uniformHeadingWhenUnknown = true
+                sh.localizer.config = config
+                sh.localizer.reset(start: start, spreadCm: TrackingProfile.startSpreadCm, headingUnknown: true)
+            } else if oracleStart, let r0 = ref.first {
                 let h = startHeading == .truth ? Self.truthHeading(ref) : nil
                 if let decl = Self.trackCompassDeclinationDeg {
                     fusion = FusionEngine.live(corridors: [], start: r0.p, headingRad: h ?? 0, compass: true,

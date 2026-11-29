@@ -41,6 +41,7 @@ let cli = CommandLine.arguments
 let blindTrack = cli.contains("--blind-track")
 let coldSequence = arg("--cold-sequence") ?? "0"
 let resetAtMs = arg("--reset-at-ms").flatMap(Int64.init)
+let recoveryWarmStart = cli.contains("--recovery-warm-start")
 guard ["0", "1"].contains(coldSequence), !cli.contains("--cold-sequence") || arg("--cold-sequence") != nil else {
     print("--cold-sequence requires 0 or 1")
     exit(2)
@@ -49,10 +50,14 @@ guard !cli.contains("--reset-at-ms") || (resetAtMs != nil && blindTrack) else {
     print("--reset-at-ms requires an integer timestamp with --blind-track")
     exit(2)
 }
+guard !recoveryWarmStart || (blindTrack && resetAtMs != nil) else {
+    print("--recovery-warm-start requires --blind-track and --reset-at-ms, with one warm_start.csv per test session")
+    exit(2)
+}
 if blindTrack && (arg("--motion") != "pdr-imu" || arg("--track-out") == nil || !cli.contains("--no-ble")
     || ["--oracle-start", "--wifi", "--track-compass", "--cold-compass-deg", "--carry-k", "--k-state", "--vio-k",
         "--dr-dump", "--residual-out"].contains(where: cli.contains)) {
-    print("--blind-track requires --motion pdr-imu, --no-ble, and --track-out, with no seeded or reference-based options")
+    print("--blind-track requires --motion pdr-imu, --no-ble, and --track-out, with no oracle or reference-motion options")
     exit(2)
 }
 
@@ -376,6 +381,7 @@ do {
                                                   scaleDiagnostics: odoOut != nil,
                                                   posteriorStepScale: CommandLine.arguments.contains("--posterior-k"),
                                                   blindTrack: blindTrack, resetAtMs: resetAtMs,
+                                                  recoveryWarmStart: recoveryWarmStart,
                                                   onTrack: trackOut == nil && odoOut == nil && diagOut == nil ? nil : { p in
                 func f1(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? "" }
                 func f3(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }

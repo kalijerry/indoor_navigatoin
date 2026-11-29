@@ -117,6 +117,37 @@ final class EvalMotionTests: XCTestCase {
         XCTAssertEqual(a.map(\.published), b.map(\.published))
     }
 
+    func testControlledRecoveryUsesOnlyOneInitialPositionAndStillClearsTheFix() throws {
+        let (map, built, t, root) = try setup()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.removeItem(at: t.appendingPathComponent("truth.csv"))
+        try FileManager.default.removeItem(at: t.appendingPathComponent("arkit_pose.csv"))
+        let startPath = t.appendingPathComponent("warm_start.csv")
+        let start = Point2(550, 150)
+        try "x_cm,y_cm\n550,150\n".write(to: startPath, atomically: true, encoding: .utf8)
+        let reset: Int64 = 1_700_000_104_000
+        for enabled in [false, true] {
+            var track: [SessionEvaluator.TrackPoint] = []
+            _ = try SessionEvaluator.evaluate(dir: t, map: map, field: built.field, ble: nil, walkable: nil,
+                configure: {
+                    $0.coldSequenceValidation = enabled
+                    $0.coldStartParticleCount = 300
+                    $0.particleCount = 300
+                }, motion: .pdrIMU, blindTrack: true, resetAtMs: reset, recoveryWarmStart: true,
+                onTrack: { track.append($0) })
+            XCTAssertEqual(track.first?.odometry, start)
+            XCTAssertTrue(track.allSatisfy { !$0.hasReference })
+            XCTAssertTrue(track.contains { $0.tMs < reset && $0.published })
+            let marker = try XCTUnwrap(track.first(where: \.forcedReset))
+            XCTAssertGreaterThanOrEqual(marker.tMs, reset)
+            XCTAssertFalse(marker.published)
+            XCTAssertNil(marker.estimate)
+        }
+        try "x_cm,y_cm\n550,150\n700,900\n".write(to: startPath, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try SessionEvaluator.evaluate(dir: t, map: map, field: built.field, ble: nil,
+            walkable: nil, motion: .pdrIMU, blindTrack: true, resetAtMs: reset, recoveryWarmStart: true))
+    }
+
     func testPdrIMUTracksFromRealIMUWithoutPoses() throws {
         let (map, built, t, root) = try setup()
         defer { try? FileManager.default.removeItem(at: root) }
