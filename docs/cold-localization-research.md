@@ -265,3 +265,37 @@ python3 tools/lab/sequence_geometry_audit.py --work "$WORK" \
 拒绝将模式 5 用于定位，保留检索和几何诊断。修正几何后的冷启动错报显著增加，受控失锁错报减少伴随更多弃报，且首次正确找回减少。办公室封存验收仍未判定。
 
 本地配对报告 `ilc-imu-union-sequence0-vs-5-pr.json` 的 SHA-256 为 `24b0232bc23aa62014559cc89bf66bf51bd9f9e5a4b8dff95fe3ba46c28972e2`。
+
+## 公开建图会话的跨会话地磁重复性
+
+冻结程序提交 `9aef77d7f6643b06c72c7eb5d190db9e15ed8d49` 和 ILC site1/F1 数据提交 `8ab177cd7be2700442714b7d13fa452bedc685f5`。范围是公开 ILC 的 101 个建图会话和原测量的 788 个路标，使用 `anchors.csv` 中的 `start` 和 `reanchor` 行。以原公开会话 ID 的 SHA-256 前 8 个十六进制位对 5 取余分折。每个查询在其他折逐个选择供体会话。选距查询 ≤1 m 的最近测量路标，再在同一供体中选距查询 5–10 m、最接近 7.5 m 的路标。距离并列优先选早时刻。几何配对在打开传感器记录前固定。615 个查询有近处供体，518 个查询在同一供体具备近远匹配，共 93 个查询会话和 773 个配对，涉及 82 个供体会话，其中 81 个也是匹配查询会话。冻结配对计划 SHA-256 为 `1d165c4063068a6a2561fb7ef2cac460347d9f7a6f3b372b008c7a66314ed619`。[公开数据版本](https://github.com/location-competition/indoor-location-competition-20/commit/8ab177cd7be2700442714b7d13fa452bedc685f5)
+
+诊断使用实时盲放的地磁特征提取。按时间处理 IMU 和原始磁力计，同时间戳先处理 IMU。取路标时刻及之前最近的有效特征，最大读数年龄 250 ms。沿用开始记录时可用的标定、在线偏置和原始磁力计就绪前的校准值回退。固定配对的任一端缺读数时，该配对退出计分。用 Bz／Bh 差值的 RMS 比较近点和远点，报告远点误差减近点误差及近点胜率，并列胜率计半。配对先在查询内、再在会话内汇总。主读数为会话差值中位数的总体中位数和会话胜率的总体均值，供体复用保留在分母和结果说明中。
+
+788 个路标中 685 个有有效地磁特征，101 个无特征，2 个读数过期。无特征均发生在各会话的首路标。有效读数年龄中位数为 9 ms，最大 141 ms。冻结的查询、近点、远点角色分别有 76/518、51/426、29/309 个不同路标缺有效读数。共排除 274/773 个缺读数的配对，剩余 499 个配对、379 个查询、87 个查询会话和 71 个供体会话，查询和供体会话重叠 69 个。
+
+| 按查询和会话等权的主指标 | 结果 |
+| --- | ---: |
+| 会话差值中位数的总体中位数 | +1.190 µT |
+| 该会话差值分布的四分位区间 | +0.006 至 +3.031 µT |
+| 会话差值为正／负／并列 | 65/87，22/87，0/87 |
+| 会话近点胜率的总体均值 | 63.58% |
+| 会话近点胜率超过一半／低于一半／并列 | 58/87，18/87，11/87 |
+
+仅描述全部 499 个已计分配对时，近点误差中位数为 4.467 µT，远点为 5.718 µT，配对差值中位数为 +0.943 µT，近点胜率为 62.73%。地磁在该近远对照中有一定重复性，仍有 22 个会话的中位差值偏向远点。该诊断保留作地磁特征研究，模式 5 继续关闭。下一项机制实验应先检查两路标之间实际行走过的重复有向边及配对对照的样本数，再比较同向地磁变化。办公室封存表现仍未判定。
+
+```sh
+swift build --package-path ios/HPASSKit -c release --product hpass-eval
+python3 tools/lab/magnetic_waypoint_repeatability.py --work "$WORK" --geometry-only \
+  --out ilc-imu-build-waypoint-geometry.json
+python3 tools/lab/magnetic_waypoint_repeatability.py --work "$WORK" \
+  --eval ios/HPASSKit/.build/release/hpass-eval --out ilc-imu-build-waypoint-repeatability.json \
+  --raw-out ilc-imu-build-waypoint-repeatability-raw.json
+```
+
+本地使用 Linux x86-64、Swift 6.2.4 release。二进制 SHA-256 为 `b49d42d5a6597eb9957467cf4ee459cb5640ff45aab9653fbb880dac95b1b812`，已准备数据清单为 `55fc6bb215007546dddf97a874c94e2951ee58fc3c15365e09f53c24cf3c54f7`，传感器特征导出为 `5373f023fdb1dd299cbdfbb14af5c4fbcb9e5051b2178c6f6e5fa16cc6516bb4`。
+
+| 本地结果文件 | SHA-256 |
+| --- | --- |
+| `ilc-imu-build-waypoint-repeatability.json` | `732d44cfd315f67b3bdd5d0ecab96e6ad5ba79d238aca907495f0fbeb4f61f84` |
+| `ilc-imu-build-waypoint-repeatability-raw.json` | `823d39f4966aa0f2ec011ab1d30b1dc031ee20e8f237ed70441e9fc9ebd6ba02` |
