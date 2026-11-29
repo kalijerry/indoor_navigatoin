@@ -43,6 +43,8 @@ final class GridGeometryReplayTests: XCTestCase {
         return true
     }
 
+    // The base-revision timing build has no route-specific grid traversal API.
+    #if !HPASS_GEOMETRY_BASELINE
     func testSegmentReplayAgainstShelfIntersections() {
         let map = makeMap(), obstacles = shelves
         var state: UInt64 = 20261129
@@ -63,7 +65,7 @@ final class GridGeometryReplayTests: XCTestCase {
                 probes += 1
                 if timeProbes { segments.append((a, b)) }
                 let obstructed = obstacles.contains { hits($0, from: a, to: b) }
-                let clear = map.isSegmentClear(from: a, to: b)
+                let clear = map.isRouteSegmentClear(from: a, to: b)
                 if obstructed {
                     blocked += 1
                     if sampledClear(map, from: a, to: b) { missedBySampler += 1 }
@@ -85,10 +87,12 @@ final class GridGeometryReplayTests: XCTestCase {
                     print("\(workload) \(label): \(accepted) clear, \(Double(elapsed) / 1e6) ms")
                 }
                 time("legacy") { a, b in sampledClear(map, from: a, to: b) }
-                time("current", map.isSegmentClear(from:to:))
+                time("current", map.isRouteSegmentClear(from:to:))
             }
         }
     }
+
+    #endif
 
     /// For timings on the same host, run on both revisions, with this file present on each:
     /// HPASS_GEOMETRY_TIMING=1 swift test -c release --filter GridGeometryReplayTests

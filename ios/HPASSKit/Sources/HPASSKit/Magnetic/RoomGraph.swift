@@ -199,7 +199,7 @@ public final class RoomGraph {
 
     func index(_ p: Point2) -> Int? {
         let x = p.x / cellCm, y = p.y / cellCm
-        guard x >= 0, x < Double(cols), y >= 0, y < Double(rows) else { return nil }
+        guard p.x >= 0, x < Double(cols), p.y >= 0, y < Double(rows) else { return nil }
         return Int(y) * cols + Int(x)
     }
 
@@ -251,9 +251,41 @@ public final class RoomGraph {
 
     /// 从 a 直线走到 b，是否「换了房间却没经过连接这两个房间的门洞」。
     ///
+    /// 每 1/4 格取一个点。每次房间编号变化（中间没编号的墙缝 / 门洞格跳过），要求从上一个房间的最后一个点
+    /// 到新房间的第一个点之间（含两端）碰到过一个门洞格，而且那扇门连着这两个房间（只连一个房间的门不挑）。
+    public func crossesWithoutDoor(from a: Point2, to b: Point2) -> Bool {
+        guard let ka = index(a) else { return false }
+        var last = Int(label[ka])
+        var seen: [Int32] = door[ka] >= 0 ? [door[ka]] : []
+        let d = a.distance(to: b)
+        let n = max(Int((d / (cellCm * 0.25)).rounded(.up)), 1)
+        var prevK = ka
+        for s in 1...n {
+            let t = Double(s) / Double(n)
+            guard let k = index(Point2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)) else { continue }
+            if k == prevK { continue }
+            prevK = k
+            let r = Int(label[k]), dk = door[k]
+            if dk >= 0 && !seen.contains(dk) { seen.append(dk) }
+            guard r >= 0 else { continue }
+            if last >= 0 && r != last {
+                let ok = seen.contains { dd in
+                    let rs = doorRooms[Int(dd)]
+                    return rs.count < 2 || (rs.contains(last) && rs.contains(r))
+                }
+                if !ok { return true }
+            }
+            last = r
+            seen = dk >= 0 ? [dk] : []
+        }
+        return false
+    }
+
+    /// 从 a 直线走到 b，是否「换了房间却没经过连接这两个房间的门洞」。
+    ///
     /// 按经过顺序检查每一格。只擦到格角不算经过侧面的门。连续两个房间之间必须经过连接两者的门。
     /// 两端之一在没有房间编号的门洞里时，也要核对门与房间的连接。
-    public func crossesWithoutDoor(from a: Point2, to b: Point2) -> Bool {
+    func routeCrossesWithoutDoor(from a: Point2, to b: Point2) -> Bool {
         guard let start = index(a), let end = index(b), start != end else { return false }
         // 边缘门的房间信息可能不完整，沿用只认出 0 或 1 个房间时的宽松规则。
         func connects(_ id: Int32, to room: Int32) -> Bool {

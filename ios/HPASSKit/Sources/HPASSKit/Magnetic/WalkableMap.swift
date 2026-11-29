@@ -153,7 +153,7 @@ public struct WalkableMap {
 
     private func index(_ p: Point2) -> Int? {
         let x = p.x / cellCm, y = p.y / cellCm
-        guard x >= 0, x < Double(cols), y >= 0, y < Double(rows) else { return nil }
+        guard p.x >= 0, x < Double(cols), p.y >= 0, y < Double(rows) else { return nil }
         return Int(y) * cols + Int(x)
     }
 
@@ -169,15 +169,20 @@ public struct WalkableMap {
         return Double(axis[k])
     }
 
-    /// 从 a 到 b 逐格检查可走区域。线段在途中穿过格角时，两侧也必须可走；沿格线走按格子索引的规则取一侧。
+    /// 从 a 到 b 的直线是否一路都在可走区域里（每半格检查一次）。
     public func isSegmentClear(from a: Point2, to b: Point2) -> Bool {
-        isSegmentClear(from: a, to: b, includingEndpointCorners: false)
+        let d = a.distance(to: b)
+        let n = max(Int(d / (cellCm * 0.5)), 1)
+        for s in 1...n {
+            let t = Double(s) / Double(n)
+            if !isWalkable(Point2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)) { return false }
+        }
+        return true
     }
 
-    /// 栅格寻路以端点所在格为起终点。端点在格角、从该格对角进出时，也要满足 A* 的斜邻居通行条件。
-    func isSegmentClear(from a: Point2, to b: Point2, includingEndpointCorners: Bool) -> Bool {
-        GridTraversal.allCells(from: a, to: b, cellCm: cellCm, cols: cols, rows: rows,
-                               includingEndpointCorners: includingEndpointCorners) { state[$0] != 0 }
+    /// 栅格寻路时逐格检查。遇到对角进出（包括端点）时，两侧都要满足 A* 的通行条件。
+    func isRouteSegmentClear(from a: Point2, to b: Point2) -> Bool {
+        GridTraversal.allCells(from: a, to: b, cellCm: cellCm, cols: cols, rows: rows) { state[$0] != 0 }
     }
 
     /// 可走区域内均匀随机取一点。没有可走格时返回 nil。

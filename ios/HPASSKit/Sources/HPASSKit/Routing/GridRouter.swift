@@ -15,8 +15,8 @@ public struct GridRouter {
 
     /// IMDF 的相邻单元可以都标成可走，仍然只能通过连接这两个单元的门。
     func isSegmentClear(from a: Point2, to b: Point2) -> Bool {
-        walkable.isSegmentClear(from: a, to: b, includingEndpointCorners: true)
-            && !(walkable.rooms?.crossesWithoutDoor(from: a, to: b) ?? false)
+        walkable.isRouteSegmentClear(from: a, to: b)
+            && !(walkable.rooms?.routeCrossesWithoutDoor(from: a, to: b) ?? false)
     }
 
     /// 返回拉直后的折线（起点、终点都已吸附到可走格）；不可达返回 nil。
@@ -61,7 +61,7 @@ public struct GridRouter {
                     }
                     let ng = e.g + (di != 0 && dj != 0 ? diag : cell)
                     if ng < best[nk] - 1e-9 {
-                        if let rooms = walkable.rooms, rooms.crossesWithoutDoor(from: center(e.k), to: center(nk)) {
+                        if let rooms = walkable.rooms, rooms.routeCrossesWithoutDoor(from: center(e.k), to: center(nk)) {
                             continue
                         }
                         best[nk] = ng

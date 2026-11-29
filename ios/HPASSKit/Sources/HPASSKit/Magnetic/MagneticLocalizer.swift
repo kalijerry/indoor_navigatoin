@@ -640,37 +640,24 @@ public final class MagneticLocalizer {
         return out
     }
 
-    /// 更新可走区域、射线模型及后台挑战者。落进障碍物的粒子投影到 2 m 内最近的可走点，投影失败则权重归零。
-    /// 新图没有保留任何有效权重时重搜；上一个定位点失效时撤回定位。
+    /// 定位中途地图几何变了（挪了货架 / 墙 / 门、改了通道，NAV-001）：换成新的可走区域和射线模型，不重新开始。
+    /// 冷启动撒粒子的范围按新可走区域重算；落进新障碍物里的粒子挪到 2 m 内最近的可走处，挪不了的大幅降权。
+    /// 后台挑战者一起换。
     public func replaceGeometry(walkable w: WalkableMap?, raycaster rc: ShelfRaycaster?) {
         walkable = w
         raycaster = rc
         mappedCells = Self.mappedCells(field: field, walkable: w)
-        if let w, w.walkableCellCount > 0 {
+        if let w {
             for i in xs.indices {
                 let p = Point2(xs[i], ys[i])
-                if w.isWalkable(p) { continue }
+                guard !w.isWalkable(p) else { continue }
                 if let q = w.nearestWalkable(to: p, radiusCm: 200) {
                     xs[i] = q.x; ys[i] = q.y
                 } else {
-                    logw[i] = -.infinity
+                    logw[i] -= 20
                 }
             }
-            if !logw.contains(where: { $0.isFinite }) {
-                reset(start: nil)
-            } else {
-                normalize()
-                if let p = committed, !w.isWalkable(p) {
-                    declareLost()
-                    lastCenter = nil
-                    stationaryFrozen = false
-                    frozenBuffer.removeAll()
-                } else if let p = lastGoodFix, !w.isWalkable(p) {
-                    lastGoodFix = nil
-                }
-            }
-        } else if w != nil {
-            reset(start: nil)
+            normalize()
         }
         challenger?.replaceGeometry(walkable: w, raycaster: rc)
     }
@@ -680,14 +667,14 @@ public final class MagneticLocalizer {
 
     private func randomPosition() -> Point2 { randomPositionWithAnchor().point }
 
-    /// 随机位置及其锚点。磁场格内偏移落在不可走区域时，直接采用已经过筛的格心。
+    /// 随机位置，外加一个保证可走的「锚点」（选中的有数据格子中心；没有时为 nil）。
+    /// 格内偏移最多半格，可能落到通道外，调用方可以退回锚点。
     private func randomPositionWithAnchor() -> (point: Point2, anchor: Point2?) {
         // 只在有磁场数据的地方找：没采集过的地方本来就没法用地磁定位
         if !mappedCells.isEmpty {
             let c = mappedCells[min(Int(rng.uniform() * Double(mappedCells.count)), mappedCells.count - 1)]
             let h = field.cellCm / 2
-            let p = Point2(c.x + (rng.uniform() * 2 - 1) * h, c.y + (rng.uniform() * 2 - 1) * h)
-            return ((walkable?.isWalkable(p) == false) ? c : p, c)
+            return (Point2(c.x + (rng.uniform() * 2 - 1) * h, c.y + (rng.uniform() * 2 - 1) * h), c)
         }
         if let w = walkable, let p = w.randomPoint(u1: rng.uniform(), u2: rng.uniform(), u3: rng.uniform()) {
             return (p, p)
@@ -703,15 +690,8 @@ public final class MagneticLocalizer {
     ///   其余在整圆上均匀。惯导方向来自罗盘 + 地图朝向时设 0.5 左右；完全没有参考时设 0。
     /// - Parameter walkableTries: 给了 start 时，撒到不可走区域的粒子重新抽几次（0 = 原有行为：直接挪到 3 m 内最近的可走点）。
     ///   撒得很开（例如 Wi-Fi 粗定位，σ 8 m）时用：挪到最近可走点会把粒子堆在通道边上。
-    public func reset(start requestedStart: Point2?, spreadCm: Double = 150, headingUnknown: Bool = false, priorFraction: Double = 0,
+    public func reset(start: Point2?, spreadCm: Double = 150, headingUnknown: Bool = false, priorFraction: Double = 0,
                       walkableTries: Int = 0) {
-        var start = requestedStart
-        if let s = start, let w = walkable, w.walkableCellCount > 0 {
-            start = w.nearestWalkable(to: s, radiusCm: 300)
-        }
-        // 粗先验的中心可能在障碍物里，误差范围仍可覆盖通道。保留重抽可走粒子的机会，
-        // 但只有能放上地图的中心才可作为已知起点。
-        let sampleCenter = walkableTries > 0 && spreadCm > 0 ? requestedStart : start
         pathSinceResetCm = start == nil ? 0 : 3000     // 已知起点：不用等走够路
         sinceFixCm = 0
         stationaryFrozen = false
@@ -737,7 +717,7 @@ public final class MagneticLocalizer {
         logw = [Double](repeating: 0, count: n)
         for i in 0..<n {
             var p: Point2
-            if let s = sampleCenter {
+            if let s = start {
                 p = Point2(s.x + rng.normal() * spreadCm, s.y + rng.normal() * spreadCm)
                 if let w = walkable {
                     var k = 0
@@ -745,7 +725,7 @@ public final class MagneticLocalizer {
                         p = Point2(s.x + rng.normal() * spreadCm, s.y + rng.normal() * spreadCm)
                         k += 1
                     }
-                    if !w.isWalkable(p) { p = w.nearestWalkable(to: p, radiusCm: 300) ?? start ?? randomPosition() }
+                    if !w.isWalkable(p) { p = w.nearestWalkable(to: p, radiusCm: 300) ?? s }
                 }
             } else {
                 p = randomPosition()
@@ -859,10 +839,7 @@ public final class MagneticLocalizer {
             let floorW = logw.max() ?? 0
             for k in order.prefix(m) {
                 var p = Point2(center.x + rng.normal() * sigmaCm, center.y + rng.normal() * sigmaCm)
-                if let w = walkable, !w.isWalkable(p) {
-                    guard let near = w.nearestWalkable(to: p, radiusCm: 300) else { continue }
-                    p = near
-                }
+                if let w = walkable, !w.isWalkable(p) { p = w.nearestWalkable(to: p, radiusCm: 300) ?? p }
                 xs[k] = min(max(p.x, 0), field.widthCm)
                 ys[k] = min(max(p.y, 0), field.heightCm)
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
@@ -952,10 +929,7 @@ public final class MagneticLocalizer {
             for k in order.prefix(m) {
                 let a = rng.uniform() * 2 * Double.pi, r = best.rangeCm * rng.uniform().squareRoot()
                 var p = Point2(best.position.x + cos(a) * r, best.position.y + sin(a) * r)
-                if let w = walkable, !w.isWalkable(p) {
-                    guard let near = w.nearestWalkable(to: p, radiusCm: 300) else { continue }
-                    p = near
-                }
+                if let w = walkable, !w.isWalkable(p) { p = w.nearestWalkable(to: p, radiusCm: 300) ?? p }
                 xs[k] = min(max(p.x, 0), field.widthCm)
                 ys[k] = min(max(p.y, 0), field.heightCm)
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
@@ -995,10 +969,7 @@ public final class MagneticLocalizer {
             let top = logw.max() ?? 0
             for k in order.prefix(m) {
                 var p = sample()
-                if let w = walkable, !w.isWalkable(p) {
-                    guard let near = w.nearestWalkable(to: p, radiusCm: 200) else { continue }
-                    p = near
-                }
+                if let w = walkable, !w.isWalkable(p) { p = w.nearestWalkable(to: p, radiusCm: 200) ?? p }
                 xs[k] = min(max(p.x, 0), field.widthCm)
                 ys[k] = min(max(p.y, 0), field.heightCm)
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
@@ -1157,12 +1128,10 @@ public final class MagneticLocalizer {
             }
             var np = Point2(nx, ny)
             if let w = walkable {
-                if !w.isSegmentClear(from: old, to: np, includingEndpointCorners: true) {
+                if !w.isWalkable(np) || !w.isSegmentClear(from: old, to: np) {
                     // 贴墙滑：整步走不过去时先试只走 x、再试只走 y（人沿墙 / 店铺边走，推算的方向偏了一点）
                     let slide = config.wallSlide
-                        ? [Point2(np.x, old.y), Point2(old.x, np.y)].first {
-                            $0 != old && w.isSegmentClear(from: old, to: $0, includingEndpointCorners: true)
-                        }
+                        ? [Point2(np.x, old.y), Point2(old.x, np.y)].first { $0 != old && w.isWalkable($0) && w.isSegmentClear(from: old, to: $0) }
                         : nil
                     if let sp = slide, !(roomGraph?.crossesWithoutDoor(from: old, to: sp) ?? false) {
                         np = sp
@@ -1742,16 +1711,19 @@ public final class MagneticLocalizer {
         }
         for i in 0..<m {
             var p = Point2(min(max(nx[i], 0), field.widthCm), min(max(ny[i], 0), field.heightCm))
-            if let w = walkable {
+            if let w = walkable, !w.isWalkable(p) {
                 if src[i] >= 0 {
-                    let origin = Point2(xs[src[i]], ys[src[i]])
-                    if !w.isSegmentClear(from: origin, to: p, includingEndpointCorners: true) || roomGraph?.crossesWithoutDoor(from: origin, to: p) == true {
-                        p = origin
-                    }
-                } else if !w.isWalkable(p) {
-                    // 注入粒子是独立的位置假设，和原粒子不需要有一条可以直走的路。
+                    // 抖动后落到不可走区域：退回它的重采样来源粒子的位置（不是旧数组里同下标的无关粒子）
+                    p = Point2(xs[src[i]], ys[src[i]])
+                } else {
+                    // 注入粒子的格内偏移落到通道外：退回选中的格子中心（或最近的可走点），
+                    // 绝不退回重采样来源，否则会被拉进已收敛（可能锁错）的簇里
                     p = anchor[i] ?? w.nearestWalkable(to: p, radiusCm: 300) ?? p
                 }
+            }
+            // 抖动跨了房间（没经过门）：同样退回来源粒子
+            if src[i] >= 0, let g = roomGraph, g.crossesWithoutDoor(from: Point2(xs[src[i]], ys[src[i]]), to: p) {
+                p = Point2(xs[src[i]], ys[src[i]])
             }
             nx[i] = p.x
             ny[i] = p.y
@@ -1917,8 +1889,7 @@ public final class MagneticLocalizer {
     private var frozenBuffer: [(t: Int64, d: Point2)] = []
     private var stationaryClockMs: Int64 = 0
 
-    /// 静止够久（在房间里坐着 / 站着不动）：粒子向各自房间的加权中心收拢，目标散布为 `stationaryFreezeSpreadCm`；
-    /// 直线被墙挡住的粒子保留在原处，
+    /// 静止够久（在房间里坐着 / 站着不动）：粒子向**各自房间**的加权中心收拢，加权散布不超过 `stationaryFreezeSpreadCm`，
     /// 之后 step 的位移不推粒子（坐着时口袋里的伪步），直到 `releaseStationaryFreeze`。
     /// 只在 `config.stationaryFreeze` 打开、已经收敛、（有房间图时）权重最多的房间占比 ≥ `stationaryFreezeMinRoomMass` 时生效；
     /// 返回是否冻结了。粒子不会被挪到别的房间（不穿墙、不把 60/40 的房间之争硬判成 100/0），也不会被收进墙 / 家具里。
@@ -2010,16 +1981,16 @@ public final class MagneticLocalizer {
         return sw > 0 ? (s2 / sw).squareRoot() : 0
     }
 
-    /// 每个粒子到它自己那个中心的偏移乘 factor。收拢和放大都保留无法沿直线移动的粒子。
+    /// 每个粒子到它自己那个中心的偏移乘 factor。新位置不可走或换了房间时：收拢就退到中心（中心能走、在同一房间），放大就留在原地
     private func rescaleParticles(centers cs: [Point2], factor: Double) {
         let g = walkable?.rooms
         for i in xs.indices {
             let old = Point2(xs[i], ys[i]), c = cs[i]
             var p = Point2(c.x + (old.x - c.x) * factor, c.y + (old.y - c.y) * factor)
             p = Point2(min(max(p.x, 0), field.widthCm), min(max(p.y, 0), field.heightCm))
-            if let w = walkable, !w.isSegmentClear(from: old, to: p, includingEndpointCorners: true) { continue }
-            if let g, g.roomIndex(at: p) != g.roomIndex(at: old) { continue }
-            if roomGraph?.crossesWithoutDoor(from: old, to: p) == true { continue }
+            var ok = walkable?.isWalkable(p) ?? true
+            if ok, let g, g.roomIndex(at: p) != g.roomIndex(at: old) { ok = false }
+            if !ok { p = factor < 1 ? c : old }
             xs[i] = p.x
             ys[i] = p.y
         }

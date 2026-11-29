@@ -5,7 +5,10 @@ on:
     paths:
       - ios/HPASSKit/Sources/HPASSKit/Magnetic/GridTraversal.swift
       - ios/HPASSKit/Sources/HPASSKit/Magnetic/WalkableMap.swift
+      - ios/HPASSKit/Sources/HPASSKit/Magnetic/RoomGraph.swift
       - ios/HPASSKit/Sources/HPASSKit/Routing/GridRouter.swift
+      - ios/HPASSKit/Sources/HPASSKit/Routing/RoutePlanner.swift
+      - ios/HPASSKit/Sources/HPASSKit/Routing/RouteGeometry.swift
       - ios/HPASSKit/Tests/HPASSKitTests/GridGeometryReplayTests.swift
       - .github/workflows/geometry-benchmark.yml
 
@@ -32,7 +35,9 @@ jobs:
           testfile=ios/HPASSKit/Tests/HPASSKitTests/GridGeometryReplayTests.swift
           cp "candidate/$testfile" "base/$testfile"
           for revision in base candidate; do
-            swift build --package-path "$revision/ios/HPASSKit" -c release --build-tests -Xswiftc -enable-testing
+            flags=()
+            if [[ $revision == base ]]; then flags=(-Xswiftc -DHPASS_GEOMETRY_BASELINE); fi
+            swift build --package-path "$revision/ios/HPASSKit" -c release --build-tests -Xswiftc -enable-testing "${flags[@]}"
           done
       - name: Replay on one host
         shell: bash

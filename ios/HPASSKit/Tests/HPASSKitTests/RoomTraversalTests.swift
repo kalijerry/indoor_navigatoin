@@ -20,8 +20,8 @@ final class RoomTraversalTests: XCTestCase {
 
     private func check(_ graph: RoomGraph, _ a: Point2, _ b: Point2, rejected: Bool,
                        file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertEqual(graph.crossesWithoutDoor(from: a, to: b), rejected, file: file, line: line)
-        XCTAssertEqual(graph.crossesWithoutDoor(from: b, to: a), rejected, file: file, line: line)
+        XCTAssertEqual(graph.routeCrossesWithoutDoor(from: a, to: b), rejected, file: file, line: line)
+        XCTAssertEqual(graph.routeCrossesWithoutDoor(from: b, to: a), rejected, file: file, line: line)
     }
 
     func testBriefVisitToIntermediateRoom() {

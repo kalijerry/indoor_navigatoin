@@ -13,7 +13,7 @@ final class GridRouteVisibilityTests: XCTestCase {
     func testClosedRoomSeamIsUnreachableDespiteFullyWalkableRaster() {
         let walk = adjacentRooms(doors: [])
         let a = Point2(56, 51), b = Point2(346, 54)
-        XCTAssertTrue(walk.isSegmentClear(from: a, to: b))
+        XCTAssertTrue(walk.isRouteSegmentClear(from: a, to: b))
         XCTAssertNil(GridRouter(walkable: walk).path(from: a, to: b))
         XCTAssertNil(GridRouter(walkable: walk).path(from: b, to: a))
     }
@@ -41,8 +41,8 @@ final class GridRouteVisibilityTests: XCTestCase {
             XCTAssertEqual(crossings.count, 1)
             XCTAssertTrue(crossings.allSatisfy { (175...275).contains($0) })
             for (p, q) in edges {
-                XCTAssertTrue(walk.isSegmentClear(from: p, to: q))
-                XCTAssertFalse(try XCTUnwrap(walk.rooms).crossesWithoutDoor(from: p, to: q))
+                XCTAssertTrue(walk.isRouteSegmentClear(from: p, to: q))
+                XCTAssertFalse(try XCTUnwrap(walk.rooms).routeCrossesWithoutDoor(from: p, to: q))
             }
         }
     }

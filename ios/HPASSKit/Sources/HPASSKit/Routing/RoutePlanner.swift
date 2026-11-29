@@ -84,8 +84,8 @@ public final class RoutePlanner {
             return false
         }
         if let w = grid?.walkable {
-            if w.isWalkable(a) && w.isWalkable(b) && !w.isSegmentClear(from: a, to: b, includingEndpointCorners: true) { return false }
-            if let g = w.rooms, g.crossesWithoutDoor(from: a, to: b) { return false }
+            if w.isWalkable(a) && w.isWalkable(b) && !w.isRouteSegmentClear(from: a, to: b) { return false }
+            if let g = w.rooms, g.routeCrossesWithoutDoor(from: a, to: b) { return false }
         }
         return true
     }
