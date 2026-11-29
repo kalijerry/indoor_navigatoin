@@ -44,7 +44,7 @@ public enum MapBearingEstimator {
     ///
     /// 磁力计用「原始 − App 标定的偏置」（`bias`，App 有偏置存档时实时定位就是这样喂惯导的）；没有偏置返回 nil。
     /// 房间图（办公室、小店）以前不估朝向（只用 heading.csv 估、而且只给有通道的商场图），冷启动只能整圆猜朝向，
-    /// 在磁场平、走直线的地方分不清来回两个方向（Tesco 2026-11-25：估计点和真人反着走）。
+    /// 在磁场平、走直线的地方分不清来回两个方向（门店 A 2026-11-25：估计点和真人反着走）。
     public static func estimateDeclination(session s: SurveySession, track: [(tMs: Int64, p: Point2)],
                                            bias: (Double, Double, Double)?) -> (deg: Double, devDeg: Double, n: Int)? {
         // 只在有 App 标定偏置时估：没有偏置的磁场（iOS 校准、公开数据集的 Android 校准值）罗盘不可靠，
@@ -82,7 +82,7 @@ public enum MapBearingEstimator {
     }
 
     /// 惯导罗盘估的（`estimateDeclination`）会话能接受的中位偏差（°）。罗盘稳的场地才给朝向：
-    /// Tesco（2026-11-25）6°，冷启动用罗盘后留一法 6.4 → 3.1 m；办公室 11～21°（各会话估的朝向差 37°），
+    /// 门店 A（2026-11-25）6°，冷启动用罗盘后留一法 6.4 → 3.1 m；办公室 11～21°（各会话估的朝向差 37°），
     /// 用罗盘时冷启动有的会话变差（2.5 → 3.4 m），整体不变，所以不给。只在这两个场地上量过，是经验值
     public static let roomMaxDevDeg = 10.0
 

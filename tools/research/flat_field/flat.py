@@ -32,7 +32,7 @@ def ambiguity(F,tol=3.0,minsep=300,cs=50):
         res.append((d&far).sum()/len(pts))
     return np.array(res)
 if __name__=="__main__":
-    for lab,name in [("site-f54b0f","办公室"),("site-c9ff6a","Tesco"),("site-83f196","10月门店")]:
+    for lab,name in [("site-f54b0f","办公室"),("site-c9ff6a","门店A"),("site-83f196","10月门店")]:
         F,S,cs=load(f"{lab}.full.json"); c,g=contrast(F,cs); a=ambiguity(F)
         m=~np.isnan(c); tot=F[:,:,0][~np.isnan(F[:,:,0])]
         sig=S[:,:,0][~np.isnan(S[:,:,0])]

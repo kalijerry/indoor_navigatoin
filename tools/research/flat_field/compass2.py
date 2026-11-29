@@ -4,7 +4,7 @@ import sys,math,glob,numpy as np
 import appbias, load
 from compass import circ_med
 W=os.environ.get("HPASS_PRIVATE","work/private")
-for site,name in [("site-f54b0f","办公室"),("site-c9ff6a","Tesco"),("site-83f196","10月门店")]:
+for site,name in [("site-f54b0f","办公室"),("site-c9ff6a","门店A"),("site-83f196","10月门店")]:
     E=[];B=[];D=[];S=[]
     for d in sorted(glob.glob(f"{W}/{site}/build/*")):
         s=load.load_session(d)
