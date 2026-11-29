@@ -198,10 +198,9 @@ public final class RoomGraph {
     // MARK: 查询
 
     func index(_ p: Point2) -> Int? {
-        guard p.x >= 0, p.y >= 0, p.x.isFinite, p.y.isFinite else { return nil }
-        let i = Int(p.x / cellCm), j = Int(p.y / cellCm)
-        guard i < cols, j < rows else { return nil }
-        return j * cols + i
+        let x = p.x / cellCm, y = p.y / cellCm
+        guard p.x >= 0, x < Double(cols), p.y >= 0, y < Double(rows) else { return nil }
+        return Int(y) * cols + Int(x)
     }
 
     /// 第 k 格能不能走
@@ -280,6 +279,74 @@ public final class RoomGraph {
             seen = dk >= 0 ? [dk] : []
         }
         return false
+    }
+
+    /// 从 a 直线走到 b，是否「换了房间却没经过连接这两个房间的门洞」。
+    ///
+    /// 按经过顺序检查每一格。只擦到格角不算经过侧面的门。连续两个房间之间必须经过连接两者的门。
+    /// 两端之一在没有房间编号的门洞里时，也要核对门与房间的连接。
+    func routeCrossesWithoutDoor(from a: Point2, to b: Point2) -> Bool {
+        guard let start = index(a) else {
+            // With one mapped endpoint, trace from that endpoint in either direction.
+            guard index(b) != nil else { return false }
+            return routeCrossesWithoutDoor(from: b, to: a)
+        }
+        let target: Point2
+        if let end = index(b) {
+            guard end != start else { return false }
+            target = b
+        } else {
+            target = clippedEndpoint(from: a, toward: b)
+            guard let end = index(target), end != start else { return false }
+        }
+        // 边缘门的房间信息可能不完整，沿用只认出 0 或 1 个房间时的宽松规则。
+        func connects(_ id: Int32, to room: Int32) -> Bool {
+            let rooms = doorRooms[Int(id)]
+            return rooms.count < 2 || rooms.contains(Int(room))
+        }
+        var previous = start, lastRoom = label[start]
+        var doorsSinceRoom: [Int32] = []
+        return !GridTraversal.allCells(from: a, to: target, cellCm: cellCm, cols: cols, rows: rows,
+                                       includeCornerSides: false) { k in
+            let r = label[k], d = door[k]
+            let previousRoom = label[previous], previousDoor = door[previous]
+            previous = k
+            if r < 0, d >= 0 {
+                if previousRoom >= 0, !connects(d, to: previousRoom) { return false }
+                if previousRoom < 0, previousDoor >= 0, previousDoor != d {
+                    let from = doorRooms[Int(previousDoor)], to = doorRooms[Int(d)]
+                    if from.count >= 2, to.count >= 2, !from.contains(where: to.contains) { return false }
+                }
+            } else if r >= 0, previousRoom < 0, previousDoor >= 0, !connects(previousDoor, to: r) {
+                return false
+            }
+            if d >= 0, doorsSinceRoom.last != d { doorsSinceRoom.append(d) }
+            guard r >= 0 else { return true }
+            if lastRoom >= 0, r != lastRoom,
+               !doorsSinceRoom.contains(where: { connects($0, to: lastRoom) && connects($0, to: r) }) {
+                return false
+            }
+            lastRoom = r
+            doorsSinceRoom.removeAll(keepingCapacity: true)
+            if d >= 0 { doorsSinceRoom.append(d) }
+            return true
+        }
+    }
+
+    /// Arrival targets can lie just outside the raster. Check the mapped part of the segment
+    /// for closed room boundaries; no room labels exist past the point where it exits.
+    private func clippedEndpoint(from inside: Point2, toward outside: Point2) -> Point2 {
+        guard outside.x.isFinite, outside.y.isFinite else { return inside }
+        let dx = outside.x - inside.x, dy = outside.y - inside.y
+        let right = (Double(cols).nextDown * cellCm).nextDown
+        let bottom = (Double(rows).nextDown * cellCm).nextDown
+        func exitFraction(_ start: Double, _ delta: Double, _ limit: Double) -> Double {
+            if delta > 0 { return (limit - start) / delta }
+            if delta < 0 { return -start / delta }
+            return 1
+        }
+        let t = max(0, min(1, exitFraction(inside.x, dx, right), exitFraction(inside.y, dy, bottom)))
+        return Point2(min(max(inside.x + t * dx, 0), right), min(max(inside.y + t * dy, 0), bottom))
     }
 
     // MARK: 内部
