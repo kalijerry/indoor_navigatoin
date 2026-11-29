@@ -31,3 +31,7 @@ python3 tools/lab/cold_start_replay.py --work "$WORK" \
 ```
 
 `$WORK` 是 Lab 已准备的数据目录。PR 档每会话每模式最多抽取两个固定的 2 m 网格起点，每个起点跑三个种子。全网格复跑可传 `--max-starts-per-session 0`。可用 `--only` 指定一个回放组，例如 `--only public/ilc-imu`。办公室可传 `--office-corridor` 指定以厘米为单位的 GeoJSON。默认优先使用地图标为走廊的单元，其次使用带明确宽度的通道线。训练与评分会话保持隔离，私有输出只有匿名试验编号和数值指标。
+
+## 办公室南北走廊
+
+Lab 仅对指定办公室使用 [用户标注后保守内缩的多边形](../tools/lab/office-corridor-mask.geojson)。用图片坐标轴和原图两处墙线核对坐标换算，保留标注内的南北走廊。适用于原图坐标系，地图尺寸不能容纳该区域时跳过。参考轨迹不做通道吸附，越出多边形的区间切开，定位仍搜索整张地图。

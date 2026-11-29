@@ -777,9 +777,19 @@ class Cohort:
 
 
 def private_mask(args, label, map_path):
-    if args.office_corridor is not None and label == args.office_site:
-        return CorridorMask(geojson_corridors(args.office_corridor)), "explicit_geojson"
     obj = map_root(map_path)
+    if args.office_corridor is not None and label == args.office_site:
+        try:
+            width, height = float(obj["width"]), float(obj["height"])
+            groups = geojson_corridors(args.office_corridor)
+            if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
+                return None, "invalid_corridor_mask_frame"
+            if any(not (0 <= x <= width and 0 <= y <= height)
+                   for group in groups for unit in group for x, y in unit.poly):
+                return None, "invalid_corridor_mask_frame"
+        except (KeyError, TypeError, ValueError, OSError):
+            return None, "invalid_corridor_mask_frame"
+        return CorridorMask(groups), "explicit_geojson"
     units = labeled_corridors(obj)
     if units:
         return CorridorMask([[unit] for unit in units]), "map_labeled_corridors"
@@ -821,7 +831,7 @@ def discover(args):
         mask, source = private_mask(args, label, map_path)
         if mask is None:
             yield Cohort(f"private/{label}/corridor", "anchor_aligned_arkit", map_path, (), (),
-                         unavailable="no_corridor_mask")
+                         unavailable=source or "no_corridor_mask")
             continue
         # One fixed held-out survey per site for PRs. The night tier adds another independent fold.
         surveyed = [path for path in build if all((path / name).is_file() for name in ("arkit_pose.csv", "anchors.csv", "imu.csv"))]

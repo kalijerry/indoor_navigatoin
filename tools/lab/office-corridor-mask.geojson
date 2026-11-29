@@ -1,0 +1,85 @@
+{
+  "type": "Feature",
+  "properties": {
+    "name": "User-marked office north–south corridor, inset",
+    "units": "cm",
+    "axis": "x right, y down",
+    "source": "docs/reports/office_20261126_coverage.png",
+    "selection": "User-marked outer boundary, inset for conservative scoring. Excludes right-hand room branches."
+  },
+  "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+      [
+        [
+          700,
+          225
+        ],
+        [
+          970,
+          225
+        ],
+        [
+          965,
+          685
+        ],
+        [
+          965,
+          1010
+        ],
+        [
+          940,
+          1115
+        ],
+        [
+          925,
+          1215
+        ],
+        [
+          930,
+          1430
+        ],
+        [
+          940,
+          1555
+        ],
+        [
+          975,
+          1745
+        ],
+        [
+          975,
+          2175
+        ],
+        [
+          1010,
+          2330
+        ],
+        [
+          700,
+          2330
+        ],
+        [
+          680,
+          2005
+        ],
+        [
+          710,
+          1695
+        ],
+        [
+          710,
+          1495
+        ],
+        [
+          690,
+          1165
+        ],
+        [
+          700,
+          225
+        ]
+      ]
+    ]
+  }
+}
