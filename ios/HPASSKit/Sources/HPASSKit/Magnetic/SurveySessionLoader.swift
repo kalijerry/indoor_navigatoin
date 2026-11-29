@@ -67,7 +67,7 @@ public enum SurveySessionLoader {
             guard r.count >= 7, let t = Int64(r[0]), let mx = Double(r[2]), let my = Double(r[3]),
                   let ax = Double(r[4]), let az = Double(r[5]) else { return nil }
             return SurveySession.Anchor(tMs: t, kind: String(r[1]), map: Point2(mx, my) + shift, ar: Point2(ax, az),
-                                        heading: Double(r[6]))
+                                        heading: Double(r[6]), note: r.count > 7 ? r[7...].joined(separator: ",") : "")
         }
         // App 0.1.22～0.1.23 的 ARKit 时间戳在手机睡眠后会慢几十秒（ARKitLogger 只在创建时算一次时钟差）：
         // 锚点里记着当时的 AR 坐标，按它把位姿时间对回来，磁场才落在正确位置

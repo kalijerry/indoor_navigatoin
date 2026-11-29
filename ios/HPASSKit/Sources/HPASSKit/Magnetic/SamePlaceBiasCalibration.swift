@@ -17,8 +17,11 @@ public enum SamePlaceBiasCalibration {
     public struct GroupReport: Codable {
         public let sessions: Int
         public var candidatePairs = 0
+        public var withinSessionPairs = 0
+        public var crossSessionPairs = 0
         public var supportPlaces = 0
         public var heldOutPlaces = 0
+        public var heldOutCrossSessionPlaces = 0
         public var conditionRatio: Double?
         public var baselineMedianUT: Double?
         public var correctedMedianUT: Double?
@@ -113,11 +116,12 @@ public enum SamePlaceBiasCalibration {
     }
 
     private static func pairPlaces(_ observations: [Observation],
-                                   canPair: (Point2, Point2) -> Bool) -> ([Place], Int) {
+                                   canPair: (Point2, Point2) -> Bool) -> ([Place], within: Int, across: Int) {
         let radius = 35.0
         var neighbors: [Cell: [Observation]] = [:]
         var byPlace: [Cell: [Pair]] = [:]
-        var count = 0
+        var within = 0
+        var across = 0
         for current in observations {
             let key = Cell(current.p, side: radius)
             let block = Cell(current.p, side: 240)
@@ -126,12 +130,13 @@ public enum SamePlaceBiasCalibration {
                     let neighbor = Cell(Point2(Double(key.x + dx) * radius, Double(key.y + dy) * radius), side: radius)
                     for old in neighbors[neighbor] ?? [] {
                         if current.session == old.session && abs(Double(current.tMs) - Double(old.tMs)) < 1_500 { continue }
-                        if let a = current.heightCm, let b = old.heightCm, abs(a - b) > 35 { continue }
+                        // ARKit vertical origins are local to each recording.
+                        if current.session == old.session, let a = current.heightCm, let b = old.heightCm, abs(a - b) > 35 { continue }
                         let distance = current.p.distance(to: old.p)
                         let tilt = (current.up - old.up).norm
                         guard distance <= radius, tilt >= 0.22, Cell(old.p, side: 240) == block,
                               canPair(current.p, old.p) else { continue }
-                        count += 1
+                        if current.session == old.session { within += 1 } else { across += 1 }
                         let pair = Pair(a: current, b: old, score: min(tilt, 1) - 0.6 * distance / radius)
                         let place = Cell(pair.center, side: 120)
                         var kept = byPlace[place] ?? []
@@ -160,13 +165,16 @@ public enum SamePlaceBiasCalibration {
                 }
             }
         }
-        return (byPlace.keys.sorted().compactMap { byPlace[$0].map { Place(pairs: $0) } }, count)
+        return (byPlace.keys.sorted().compactMap { byPlace[$0].map { Place(pairs: $0) } }, within, across)
     }
 
     private static func fitGroup(_ inputs: [Input], canPair: (Point2, Point2) -> Bool) -> (GroupReport, [Int: FusionVec3]) {
         var report = GroupReport(sessions: inputs.count)
-        let (places, pairCount) = pairPlaces(inputs.flatMap(\.observations), canPair: canPair)
-        report.candidatePairs = pairCount
+        let observations = inputs.flatMap(\.observations).sorted { $0.tMs < $1.tMs }
+        let (places, within, across) = pairPlaces(observations, canPair: canPair)
+        report.candidatePairs = within + across
+        report.withinSessionPairs = within
+        report.crossSessionPairs = across
         report.supportPlaces = places.count
         let initialHeldOut = places.filter(\.heldOut)
         report.heldOutPlaces = initialHeldOut.count
@@ -187,13 +195,14 @@ public enum SamePlaceBiasCalibration {
             !heldOut.contains { $0.center.distance(to: place.center) < 120 }
         }
         report.heldOutPlaces = heldOut.count
+        report.heldOutCrossSessionPlaces = heldOut.filter { place in place.pairs.contains { $0.a.session != $0.b.session } }.count
         guard heldOut.count >= 3, fitPlaces.count >= 6 else {
             report.reason = .insufficientHoldout
             return (report, [:])
         }
 
         let baseline = Dictionary(uniqueKeysWithValues: inputs.compactMap { input in
-            input.baseline.map { (input.index, $0) }
+            input.baseline.flatMap { $0.norm.isFinite ? (input.index, $0) : nil }
         })
         let origin = fitPlaces[0].pairs[0].a.raw
         func solve(_ places: [Place], startingAt seed: FusionVec3?, robust: Bool) -> (FusionVec3?, Double?) {
@@ -273,21 +282,22 @@ public enum SamePlaceBiasCalibration {
             return (report, [:])
         }
 
-        let applied = validatedSessions.sorted().filter { index in
-            Set(heldOut.indices.filter { i in heldOut[i].pairs.contains { $0.involves(index) } }).count >= 2
+        let applied = Set(scored.flatMap { [$0.a.session, $0.b.session] })
+        guard !applied.isEmpty, applied.allSatisfy({ index in
+            heldOut.lazy.filter { $0.pairs.contains { $0.involves(index) } }.prefix(2).count == 2
                 && inliers.contains { $0.pairs.contains { $0.involves(index) } }
-        }
-        guard !applied.isEmpty else {
+        }) else {
             report.reason = .insufficientHoldout
             return (report, [:])
         }
-        for index in applied {
-            let fields = scored.flatMap { [$0.a, $0.b] }.filter { $0.session == index }.map { ($0.raw - clean).norm }
-            guard HardIronCheck.plausibleUT.contains(percentile(fields, 0.5)) else {
+        for input in inputs where applied.contains(input.index) {
+            let fields = input.observations.map { ($0.raw - clean).norm }
+            let plausibleCount = fields.filter { (10...140).contains($0) }.count
+            guard HardIronCheck.plausibleUT.contains(percentile(fields, 0.5)), plausibleCount * 5 >= fields.count * 4 else {
                 report.reason = .implausibleField
                 return (report, [:])
             }
-            let comparable = scored.filter { $0.involves(index) && baseline[$0.a.session] != nil && baseline[$0.b.session] != nil }
+            let comparable = scored.filter { $0.involves(input.index) && baseline[$0.a.session] != nil && baseline[$0.b.session] != nil }
             guard !comparable.isEmpty else { continue }
             let old = comparable.map { $0.residual(baseline[$0.a.session]!, baseline[$0.b.session]!) }
             let new = comparable.map { $0.residual(clean, clean) }

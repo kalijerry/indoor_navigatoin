@@ -62,6 +62,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: dorny/paths-filter@v3
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        id: survey_qa_changes
+        with:
+          filters: |
+            replay:
+              - '.github/workflows/lab.yml'
+              - 'tools/lab/survey_qa_replay.py'
+              - 'tools/tests/test_survey_qa_replay.py'
+              - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/Survey*.swift'
+              - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/*Bias*.swift'
+              - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/MultiSessionFusion.swift'
+              - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/ProductionMapBuild.swift'
+              - 'ios/HPASSKit/Sources/hpass-build/main.swift'
+
+      - name: Test the aggregate survey replay adapter
+        if: steps.survey_qa_changes.outputs.replay == 'true' || (github.event_name == 'workflow_dispatch' && inputs.only == 'survey-qa')
+        run: python3 -m unittest discover -s tools/tests -p test_survey_qa_replay.py -v
+
       - uses: actions/cache@v4
         with:
           path: ios/HPASSKit/.build
@@ -107,6 +126,26 @@ jobs:
           python3 tools/lab/lab.py run --tier "$TIER" --work "$WORK" \
             --eval ios/HPASSKit/.build/release/hpass-eval --out lab-results.json ${ONLY:+--only "$ONLY"}
 
+      - name: Replay survey overlap and same-place calibration
+        id: survey_qa
+        if: steps.survey_qa_changes.outputs.replay == 'true' || (github.event_name == 'workflow_dispatch' && inputs.only == 'survey-qa')
+        run: |
+          if [ -f "$WORK/private/manifest.json" ]; then
+            swift build --package-path ios/HPASSKit -c release --product hpass-build
+          fi
+          status=0
+          python3 tools/lab/survey_qa_replay.py --private "$WORK/private" \
+            --build-exe ios/HPASSKit/.build/release/hpass-build --eval-exe ios/HPASSKit/.build/release/hpass-eval \
+            > lab-survey-qa.json || status=$?
+          {
+            echo '### Paired survey QA and same-place calibration'
+            echo 'The localization comparison uses a known start and unknown heading. Only aggregate statistics are retained.'
+            echo '```json'
+            cat lab-survey-qa.json
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "incomplete=$([ "$status" -ne 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       - name: Report
         id: report
         run: |
@@ -138,6 +177,7 @@ jobs:
           path: |
             lab-results.json
             lab-report.md
+            lab-survey-qa.json
           retention-days: 90
 
       - name: Upload to dashboard
@@ -174,4 +214,10 @@ jobs:
         if: steps.report.outputs.regressed == 'true'
         run: |
           echo "::error::定位精度有退步，见 PR 评论或本次运行的 Summary"
+          exit 1
+
+      - name: Flag incomplete paired survey replay
+        if: always() && steps.survey_qa.outputs.incomplete == 'true'
+        run: |
+          echo '::error::A paired survey replay failed on prepared data. See the aggregate survey QA summary.'
           exit 1

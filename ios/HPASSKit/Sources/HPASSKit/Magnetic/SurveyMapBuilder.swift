@@ -40,8 +40,10 @@ public struct SurveySession {
         public var map: Point2
         public var ar: Point2
         public var heading: Double?
-        public init(tMs: Int64, kind: String, map: Point2, ar: Point2, heading: Double?) {
+        public var note: String
+        public init(tMs: Int64, kind: String, map: Point2, ar: Point2, heading: Double?, note: String = "") {
             self.tMs = tMs; self.kind = kind; self.map = map; self.ar = ar; self.heading = heading
+            self.note = note
         }
     }
 
@@ -213,25 +215,47 @@ public final class SurveyMapBuilder {
         let anchorDistanceCm: Double
     }
 
-    private func mappedTrajectory(_ session: SurveySession, report: inout SurveySessionReport) -> [MappedPose]? {
+    private func mappedTrajectory(_ session: SurveySession, report: inout SurveySessionReport,
+                                  forCalibration: Bool = false) -> [MappedPose]? {
         let poses = session.poses.sorted { $0.tMs < $1.tMs }
         guard poses.count > 30 else { report.warnings.append("ARKit 位姿太少"); return nil }
-        let segs = segments(session.anchors.sorted { $0.tMs < $1.tMs }, poses, &report)
+        var anchors = session.anchors.sorted { $0.tMs < $1.tMs }
+        if forCalibration {
+            let inferred = anchors.filter { $0.kind == "align" }
+            anchors = anchors.filter { a in
+                guard a.kind != "align", !a.note.contains("罗盘"), !a.note.contains("自动起点"),
+                      !a.note.contains("视觉重定位") else { return false }
+                // Historical rows can omit the notes distinguishing auto alignment from a measured start.
+                return !inferred.contains { b in
+                    abs(Double(a.tMs) - Double(b.tMs)) <= 250 && a.ar.distance(to: b.ar) < 10 && a.map.distance(to: b.map) < 10
+                }
+            }
+        }
+        let segs = segments(anchors, poses, &report)
         guard !segs.isEmpty else { return nil }
         var cum = [0.0]
         for i in 1..<poses.count { cum.append(cum[i - 1] + poses[i].a.distance(to: poses[i - 1].a)) }
         var mapped: [MappedPose] = []
         var segIdx = 0
         let includeYaw = includeVectorFrames && poses.contains { $0.cameraRotation != nil }
+        func pathAtAnchor(_ t: Int64) -> Double {
+            guard let i = poses.firstIndex(where: { $0.tMs >= t && $0.normal }),
+                  Double(poses[i].tMs) - Double(t) <= 200 else { return .infinity }
+            return cum[i]
+        }
+        let anchorPaths = forCalibration ? segs.map { ($0.t0, $0.tail ? nil : $0.t1) }.map {
+            (pathAtAnchor($0.0), $0.1.map(pathAtAnchor) ?? .infinity)
+        } : []
         for (i, ps) in poses.enumerated() {
             while segIdx + 1 < segs.count && ps.tMs >= segs[segIdx + 1].t0 { segIdx += 1 }
             let sg = segs[segIdx]
             guard ps.tMs >= sg.t0, ps.tMs <= sg.t1 || sg.tail else { continue }
             if sg.tail, cum[i] - sg.path0 > tailMaxCm { continue }
-            let endDistance = sg.tail ? Double.infinity : ps.a.distance(to: sg.endAR)
+            let anchorDistance = forCalibration
+                ? min(abs(cum[i] - anchorPaths[segIdx].0), abs(cum[i] - anchorPaths[segIdx].1)) : .infinity
             mapped.append(MappedPose(t: ps.tMs, p: sg.toMap(ps.a, t: ps.tMs), path: cum[i], ok: ps.normal,
                                      yaw: includeYaw ? sg.phi : nil, segment: segIdx, heightCm: ps.heightCm,
-                                     anchorDistanceCm: min(ps.a.distance(to: sg.a), endDistance)))
+                                     anchorDistanceCm: anchorDistance))
         }
         return mapped
     }
@@ -262,16 +286,15 @@ public final class SurveyMapBuilder {
                           edits: SurveySegments.SessionEdits?) -> [SamePlaceBiasCalibration.Observation] {
         guard session.raw.count > 100 else { return [] }
         var report = SurveySessionReport(name: session.name)
-        guard let trajectory = mappedTrajectory(session, report: &report) else { return [] }
+        guard let trajectory = mappedTrajectory(session, report: &report, forCalibration: true) else { return [] }
         let imu = session.imu.sorted { $0.tMs < $1.tMs }
-        let referenceHeight = trajectory.first(where: { $0.ok && $0.heightCm != nil })?.heightCm
         var cursor = 0
         var last: Int64?
         var observations: [SamePlaceBiasCalibration.Observation] = []
         for sample in session.raw.sorted(by: { $0.tMs < $1.tMs }) {
             let t = sample.tMs
             guard last.map({ Double(t) - Double($0) >= 125 }) ?? true,
-                  !session.qualityDropped(t), edits?.deleted(t) != true,
+                  !session.qualityDropped(t), edits?.deleted(t) != true, edits?.pinned(t) == nil,
                   let pose = poseAt(t, in: trajectory, maxGapMs: 100),
                   pose.ok, pose.segment >= 0, pose.anchorDistanceCm <= 1_500,
                   pose.p.x >= 0, pose.p.x < field.widthCm, pose.p.y >= 0, pose.p.y < field.heightCm else { continue }
@@ -287,8 +310,7 @@ public final class SurveyMapBuilder {
             let spin = FusionVec3(motion.gx, motion.gy, motion.gz)
             let raw = FusionVec3(sample.v.0, sample.v.1, sample.v.2)
             guard (7...13).contains(up.norm), spin.norm <= 2.5, raw.norm.isFinite, raw.norm > 1, raw.norm < 16_000 else { continue }
-            let height = referenceHeight.flatMap { zero in pose.heightCm.map { $0 - zero } }
-            observations.append(.init(session: index, tMs: t, p: pose.p, heightCm: height, raw: raw, up: up.normalized))
+            observations.append(.init(session: index, tMs: t, p: pose.p, heightCm: pose.heightCm, raw: raw, up: up.normalized))
             last = t
         }
         return observations
@@ -320,7 +342,6 @@ public final class SurveyMapBuilder {
         var resid: Point2
         var tail: Bool
         var path0: Double = 0
-        var endAR: Point2 = .zero
 
         func toMap(_ ar: Point2, t: Int64) -> Point2 {
             let d = ar - a
@@ -366,7 +387,7 @@ public final class SurveyMapBuilder {
                 guard let ph = phi else { rep.warnings.append("缺少朝向，无法对齐第一段"); continue }
                 let c = cos(ph), s = sin(ph)
                 let end = Point2(da.x * c - da.y * s, da.x * s + da.y * c)
-                out.append(Segment(t0: a.tMs, t1: n.tMs, p: a.map, a: a.ar, phi: ph, resid: dm - end, tail: false, endAR: n.ar))
+                out.append(Segment(t0: a.tMs, t1: n.tMs, p: a.map, a: a.ar, phi: ph, resid: dm - end, tail: false))
                 phiPrev = ph
             } else {
                 guard let ph = phiPrev else { rep.warnings.append("缺少朝向（设朝向后要直走 1.5 m）"); continue }
