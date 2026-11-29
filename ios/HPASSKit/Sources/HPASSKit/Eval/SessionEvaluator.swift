@@ -229,6 +229,9 @@ public enum SessionEvaluator {
         public var converged: Bool
         public var uncertaintyCm: Double?
         public var reference: Point2
+        public var hasReference = true
+        public var published = false
+        public var forcedReset = false
         /// 估计的房间（打开 reportRoom 时）和房间置信度
         public var roomId: String? = nil
         public var roomMass: Double = 0
@@ -306,6 +309,16 @@ public enum SessionEvaluator {
         return atan2(far.p.x - r0.p.x, far.p.y - r0.p.y)
     }
 
+    public static func acceptanceReference(dir: URL, map: StoreMap) throws -> [(tMs: Int64, p: Point2)] {
+        if let truth = Self.loadTruth(dir) { return truth }
+        let session = try SurveySessionLoader.load(dir, mapOriginOffsetCm: map.originOffsetCm)
+        return SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: map.crosses).add(session).track
+    }
+
+    public enum BlindReplayError: Error {
+        case requiresUnseededIMU
+    }
+
     public static func evaluate(dir: URL, map: StoreMap, field: MagneticFieldMap, ble: BLEFingerprintMap?,
                                 walkable: WalkableMap?, crossCheck: Bool = true,
                                 configure: ((inout MagneticConfig) -> Void)? = nil, seed: UInt64 = 1,
@@ -316,16 +329,22 @@ public enum SessionEvaluator {
                                 carryMotion: Bool = false, stationaryFreeze: Bool = false,
                                 stepLengthScale: Double = 1, learnedStepScales: [CarryMode: Double] = [:],
                                 scaleDiagnostics: Bool = false, posteriorStepScale: Bool = false,
+                                blindTrack: Bool = false, resetAtMs: Int64? = nil,
                                 onTrack: ((TrackPoint) -> Void)? = nil) throws -> EvalReport {
         // 公开数据集基准 / 盲测会话：会话里有 truth.csv（t_ms,x_cm,y_cm）就直接当参考轨迹（位姿是合成的或根本没有，不能再对齐）；
         // 这时不需要 anchors.csv（盲测机不建图、没有锚点）
-        let truth = Self.loadTruth(dir)
-        let s = try SurveySessionLoader.load(dir, requireAnchors: truth == nil, mapOriginOffsetCm: map.originOffsetCm)
+        if blindTrack && (motion != .pdrIMU || oracleStart || ble != nil || wifi != nil) {
+            throw BlindReplayError.requiresUnseededIMU
+        }
+        if resetAtMs != nil && !blindTrack { throw BlindReplayError.requiresUnseededIMU }
+        let truth = blindTrack ? nil : Self.loadTruth(dir)
+        let s = try SurveySessionLoader.load(dir, requireAnchors: truth == nil && !blindTrack,
+                                             mapOriginOffsetCm: map.originOffsetCm, sensorOnly: blindTrack)
         // 参考轨迹：这个会话自己的对齐结果（只用它的锚点和贴通道，不用磁场）；给了标签位置时再用标签锚定修正一遍
         // （采集轨迹中途偏航时，不修正的参考本身就是错的）
         let refB = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: map.crosses)
-        var ref = truth ?? refB.add(s).track
-        if truth == nil, let tp = refTagPositions, !map.crosses.isEmpty,
+        var ref = blindTrack ? [] : (truth ?? refB.add(s).track)
+        if !blindTrack, truth == nil, let tp = refTagPositions, !map.crosses.isEmpty,
            let (fn, _) = TagTrajectoryCorrector(tagPositions: tp).solve(track: ref, ble: SurveySessionLoader.loadBLE(dir)) {
             let b2 = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: map.crosses)
             b2.correction = fn
@@ -372,7 +391,7 @@ public enum SessionEvaluator {
                 seedAt = (r0.p, h)
                 sh.localizer.config = oracleTrackingConfig(odometry: odometry, headingKnown: h != nil, configure: configure)
                 sh.localizer.reset(start: r0.p, spreadCm: Self.oracleStartSpreadCm ?? TrackingProfile.startSpreadCm, headingUnknown: h == nil)
-            } else if let decl = Self.coldCompassDeclinationDeg {
+            } else if !blindTrack, let decl = Self.coldCompassDeclinationDeg {
                 fusion = FusionEngine.live(corridors: [], start: Point2(map.width / 2, map.height / 2), headingRad: nil, compass: true,
                                            stepLengthScale: stepLengthScale, declinationDeg: decl, carryMotion: carryMotion)
                 sh.localizer.reset(start: nil, headingUnknown: true, priorFraction: 0.5)
@@ -433,11 +452,15 @@ public enum SessionEvaluator {
             if covered && est.converged { inMapErr.append(est.position.distance(to: r)) }
         }
         // 每个运动节拍（位姿 / 惯导输出）都写一行轨迹，滤波器这一拍没更新时用它最新的估计
-        func track(_ t: Int64, odometry: Point2? = nil) {
-            guard let cb = onTrack, let r = refAt(t) else { return }
+        func track(_ t: Int64, odometry: Point2? = nil, forcedReset: Bool = false) {
+            guard let cb = onTrack else { return }
+            let r = refAt(t)
+            guard blindTrack || r != nil else { return }
             let e = sh.estimate
             var tp = TrackPoint(tMs: t, estimate: e?.position, converged: e?.converged ?? false,
-                                uncertaintyCm: e?.uncertaintyCm, reference: r, roomId: e?.roomId, roomMass: e?.roomMass ?? 0,
+                                uncertaintyCm: e?.uncertaintyCm, reference: r ?? .zero, hasReference: r != nil,
+                                published: e.map { $0.converged && !$0.roomOnly } ?? false, forcedReset: forcedReset,
+                                roomId: e?.roomId, roomMass: e?.roomMass ?? 0,
                                 carryMode: fusion?.carryMode ?? .unknown, frozen: sh.localizer.stationaryFrozen, odometry: odometry)
             tp.confidence = e?.confidence
             if Self.trackDiagnostics {
@@ -460,6 +483,7 @@ public enum SessionEvaluator {
         }
         var lastFused: Point2?
         var lastRawV: (t: Int64, v: (Double, Double, Double))?
+        var resetPending = resetAtMs
         for (_, _, e) in evs {
             switch e {
             case .imu(var x):
@@ -469,6 +493,16 @@ public enum SessionEvaluator {
                     x.mx = r.v.0 - b.0; x.my = r.v.1 - b.1; x.mz = r.v.2 - b.2
                 }
                 guard let f = fusion, let out = f.process(x) else { continue }
+                if let pending = resetPending, out.tMs >= pending {
+                    resetPending = nil
+                    sh.forceReplayLoss()
+                    lastRawV = nil
+                    freezeDet = StationaryFreezeDetector()
+                    lastFused = out.position
+                    reachedRef = true
+                    track(out.tMs, odometry: out.position, forcedReset: true)
+                    continue
+                }
                 // 参考轨迹开始之前（盲测会话：开始敲击、把手机放进口袋那几秒）的位移不推粒子：已知起点是参考轨迹的第一个点
                 if let r0 = ref.first, out.tMs < r0.tMs { lastFused = out.position; continue }
                 if !reachedRef {

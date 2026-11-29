@@ -34,7 +34,8 @@ public enum SurveySessionLoader {
     /// requireAnchors = false：实时定位记录没有 anchors.csv
     /// mapOriginOffsetCm：地图现在的累计原点偏移（`StoreMap.originOffsetCm`）；和会话录制时不同时，锚点的地图坐标按差值平移，
     /// AR 坐标不动
-    public static func load(_ dir: URL, requireAnchors: Bool = true, mapOriginOffsetCm: Point2 = .zero) throws -> SurveySession {
+    public static func load(_ dir: URL, requireAnchors: Bool = true, mapOriginOffsetCm: Point2 = .zero,
+                            sensorOnly: Bool = false) throws -> SurveySession {
         let shift = mapShift(dir, mapOriginOffsetCm: mapOriginOffsetCm)
         func rows(_ name: String, required: Bool = true) throws -> [[Substring]] {
             let url = dir.appendingPathComponent(name)
@@ -49,6 +50,11 @@ public enum SurveySessionLoader {
         let raw = try rows("mag_raw.csv", required: false).compactMap { r -> (tMs: Int64, v: (Double, Double, Double))? in
             guard r.count >= 4, let t = Int64(r[0]), let x = Double(r[1]), let y = Double(r[2]), let z = Double(r[3]) else { return nil }
             return (t, (x, y, z))
+        }
+        if sensorOnly {
+            var session = SurveySession(name: dir.lastPathComponent, imu: imu, raw: raw, poses: [], anchors: [])
+            session.appBias = appBias(dir)
+            return session
         }
         var poses = try rows("arkit_pose.csv").compactMap { r -> SurveySession.Pose? in
             guard r.count >= 9, let t = Int64(r[0]), let x = Double(r[1]), let z = Double(r[3]) else { return nil }

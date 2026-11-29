@@ -37,6 +37,24 @@ func arg(_ name: String) -> String? {
     return CommandLine.arguments[i + 1]
 }
 
+let cli = CommandLine.arguments
+let blindTrack = cli.contains("--blind-track")
+let coldSequence = arg("--cold-sequence") ?? "0"
+let resetAtMs = arg("--reset-at-ms").flatMap(Int64.init)
+guard ["0", "1"].contains(coldSequence), !cli.contains("--cold-sequence") || arg("--cold-sequence") != nil else {
+    print("--cold-sequence requires 0 or 1")
+    exit(2)
+}
+guard !cli.contains("--reset-at-ms") || (resetAtMs != nil && blindTrack) else {
+    print("--reset-at-ms requires an integer timestamp with --blind-track")
+    exit(2)
+}
+if blindTrack && (arg("--motion") != "pdr-imu" || arg("--track-out") == nil || !cli.contains("--no-ble")
+    || ["--oracle-start", "--wifi", "--track-compass", "--cold-compass-deg", "--vio-k", "--dr-dump", "--residual-out"].contains(where: cli.contains)) {
+    print("--blind-track requires --motion pdr-imu, --no-ble, and --track-out, with no seeded or reference-based options")
+    exit(2)
+}
+
 func correlatedParameters() -> CorrelatedResidualModel.Parameters? {
     let args = CommandLine.arguments
     let enabled = args.contains("--correlated-likelihood")
@@ -83,6 +101,19 @@ guard let mapPath = arg("--map") else {
 do {
     let correlatedLikelihood = correlatedParameters()
     let map = try StoreDataLoader.loadMap(Data(contentsOf: URL(fileURLWithPath: mapPath)))
+    if let path = arg("--reference-out") {
+        let sessions = list(arg("--test"))
+        guard !blindTrack, !sessions.isEmpty else { print("--reference-out requires --test sessions"); exit(2) }
+        var rows = ["session,t_ms,x_cm,y_cm"]
+        for dir in sessions {
+            let label = "\"" + dir.lastPathComponent.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            let points = try SessionEvaluator.acceptanceReference(dir: dir, map: map)
+            guard points.count > 1 else { print("No reference path for \(dir.lastPathComponent)"); exit(2) }
+            rows += points.map { "\(label),\($0.tMs),\($0.p.x),\($0.p.y)" }
+        }
+        try (rows.joined(separator: "\n") + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+        exit(0)
+    }
     // 诊断：--test 的每个会话只跑纯计步推算（不建图、不定位），逐拍和参考轨迹一起写成 CSV（tools/bench/dr_decompose.py 拆误差）
     if let dp = arg("--dr-dump") {
         var lines = [DeadReckoningDump.csvHeader]
@@ -96,7 +127,9 @@ do {
     }
     let build = list(arg("--build")), test = list(arg("--test"))
     guard !build.isEmpty, !test.isEmpty else { print("--build 和 --test 都要给"); exit(2) }
-    let overlap = Set(build.map(\.standardizedFileURL)).intersection(test.map(\.standardizedFileURL))
+    let overlap = Set(build.map { $0.resolvingSymlinksInPath().standardizedFileURL })
+        .intersection(test.map { $0.resolvingSymlinksInPath().standardizedFileURL })
+    if blindTrack && !overlap.isEmpty { print("--blind-track requires disjoint build and test sessions"); exit(2) }
     if !overlap.isEmpty { print("⚠️ 有会话同时在建图和测试里：\(overlap.map(\.lastPathComponent))，结果会偏乐观") }
     // 标签位置表：建图时和 hpass-build 一样用来修正轨迹 / 质量筛选，测试时用来修正参考轨迹
     var refTags: [String: Point2]?
@@ -213,7 +246,7 @@ do {
     // 时惯导开罗盘、一半粒子信罗盘方向。这里从建图会话现估；--no-cold-compass = 老行为（整圆猜朝向）
     let trackCompass = CommandLine.arguments.contains("--track-compass")
     SessionEvaluator.oracleStartSpreadCm = arg("--start-spread").flatMap(Double.init)
-    if motion == .pdrIMU, map.crosses.isEmpty, trackCompass || !CommandLine.arguments.contains("--oracle-start"), !CommandLine.arguments.contains("--no-cold-compass") {
+    if !blindTrack, motion == .pdrIMU, map.crosses.isEmpty, trackCompass || !CommandLine.arguments.contains("--oracle-start"), !CommandLine.arguments.contains("--no-cold-compass") {
         var ests: [(deg: Double, devDeg: Double, n: Int)] = []
         for d in build {
             guard let s = try? SurveySessionLoader.load(d, mapOriginOffsetCm: map.originOffsetCm) else { continue }
@@ -241,7 +274,7 @@ do {
     if diagOut != nil { SessionEvaluator.trackDiagnostics = true }
     var diagLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,confidence,spread_cm,heading_spread_deg,scale_median,scale_sigma,odo_x,odo_y,heading_hist,spread_est_cm,mean_x,mean_y"]
     var odoLines = ["session,run,t_ms,odo_x,odo_y,ref_x,ref_y,est_x,est_y,converged,unc_cm,scale_med,scale_sigma,step_k"]
-    var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen"]
+    var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset"]
     let carryMotion = CommandLine.arguments.contains("--carry-motion")
     let stationaryFreeze = CommandLine.arguments.contains("--stationary-freeze")
     if motion == .pdrIMU && (carryMotion || stationaryFreeze) {
@@ -327,6 +360,7 @@ do {
                 if let v = arg("--uniform-inject").flatMap(Int.init) { cfg.uniformHeadingForInjection = v != 0 }
                 // 冷启动搜索的试验开关（默认按地图面积取，见 SmallMapColdStart）：粒子数、挑战者开关 / 门限 / 粒子数
                 if let v = arg("--cold-particles").flatMap(Int.init) { cfg.coldStartParticleCount = v }
+                cfg.coldSequenceValidation = coldSequence == "1"
                 if let v = arg("--challenger").flatMap(Int.init) { cfg.coldChallenger = v != 0 }
                 if let v = arg("--challenger-bf").flatMap(Double.init) { cfg.coldChallengerLogBayesFactor = v }
                 if let v = arg("--challenger-particles").flatMap(Int.init) { cfg.coldChallengerParticleCount = v }
@@ -340,25 +374,28 @@ do {
                                                   stepLengthScale: fixedStepScale, learnedStepScales: kIn,
                                                   scaleDiagnostics: odoOut != nil,
                                                   posteriorStepScale: CommandLine.arguments.contains("--posterior-k"),
+                                                  blindTrack: blindTrack, resetAtMs: resetAtMs,
                                                   onTrack: trackOut == nil && odoOut == nil && diagOut == nil ? nil : { p in
                 func f1(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? "" }
                 func f3(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }
+                let reference = p.hasReference ? p.reference : nil
                 if diagOut != nil {
                     diagLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),\(p.converged ? 1 : 0),"
-                                     + "\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(p.reference.x)),\(f1(p.reference.y)),"
+                                     + "\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(reference?.x)),\(f1(reference?.y)),"
                                      + "\(f3(p.confidence)),\(f1(p.spreadCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(p.headingSpreadDeg)),"
                                      + "\(f3(p.scaleMedian)),\(f3(p.scaleSigma)),\(f1(p.odometry?.x)),\(f1(p.odometry?.y)),"
                                      + (p.headingHistogram ?? []).map { String(format: "%.2f", $0) }.joined(separator: ";")
                                      + ",\(f1(p.spreadAroundEstimateCm)),\(f1(p.particleMean?.x)),\(f1(p.particleMean?.y))")
                 }
                 if odoOut != nil, let o = p.odometry {
-                    odoLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(o.x)),\(f1(o.y)),\(f1(p.reference.x)),\(f1(p.reference.y)),"
+                    odoLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(o.x)),\(f1(o.y)),\(f1(reference?.x)),\(f1(reference?.y)),"
                                     + "\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),"
                                     + [p.scaleMedian, p.scaleSigma, p.stepK].map { $0.map { String(format: "%.4f", $0) } ?? "" }.joined(separator: ","))
                 }
                 trackLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),"
-                                  + "\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(p.reference.x)),\(f1(p.reference.y)),"
-                                  + "\(p.roomId ?? ""),\(p.roomId == nil ? "" : String(format: "%.3f", p.roomMass)),\(p.carryMode.rawValue),\(p.frozen ? 1 : 0)")
+                                  + "\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(reference?.x)),\(f1(reference?.y)),"
+                                  + "\(p.roomId ?? ""),\(p.roomId == nil ? "" : String(format: "%.3f", p.roomMass)),\(p.carryMode.rawValue),\(p.frozen ? 1 : 0),"
+                                  + "\(p.published ? 1 : 0),\(p.forcedReset ? 1 : 0)")
             })
             if carryK {
                 r.sequenceIndex = kState.sessions + ti
