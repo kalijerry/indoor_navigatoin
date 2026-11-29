@@ -517,3 +517,35 @@ python3 relative_shape.py \
   --eval /tmp/hpass-office-relative-release/release/hpass-eval \
   --out relative-shape-repeat
 ```
+
+## office-v1 固定步幅倍率的跨会话检验
+
+协议 `office-v1-dev-stride-gain-r1` 用 7 条注册调查开发记录训练一个倍率，再在上节的 5 条相对会话冻结窗口上评估。训练采用一次校正时钟后的原始 ARKit 水平坐标、同一纯 IMU 推算和同一首个连续 10 m 窗选择。训练不应用地图或分段注册，仅用同步区间内 ARKit 100 ms 网格路径长度与原生惯导积分路径长度之比。7 条都可计算且各会话等权。各会话倍率最小值、第一四分位、中位数、第三四分位、最大值分别为 0.9982、1.0237、1.0919、1.1260、1.4491。冻结未经裁剪的中位倍率 **1.091879474** 后，再读取相对评估档案。
+
+评估逐条复现原来的窗口、基线误差、前 2 m 方向对齐和缺失原因，保持同一批三条可评分轨迹。对同步惯导地面位移乘以固定倍率，两个比较臂共享航向与步数。对参考路程 2–10 m 的八个同步区间，将每段位移误差平方分为长度项 `(lP − lA)²` 和方向项 `2(lP·lA − dot(P,A))`。方向项按两个长度加权，倍率变化会改变该项的数值，即使方向本身保持不变。以下各项是区间平方和，单位为 m²。
+
+| 配对窗口 | 10 m 末端误差（m） | 固定航向路径 RMS（m） | 长度项 | 方向项 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1.775 → 1.062 | 1.214 → 0.822 | 0.915 → 0.812 | 0.093 → 0.101 |
+| 2 | 2.522 → 2.355 | 1.770 → 1.818 | 2.680 → 2.966 | 0.891 → 0.972 |
+| 3 | 0.418 → 0.335 | 0.431 → 0.232 | 0.288 → 0.234 | 0.099 → 0.108 |
+
+三条末端误差都有所下降，跨过 1 m 门限的改善和倒退均为 0 条。预设继续条件要求至少两条原先超过 1 m 的会话达标、这些会话的长度项同时改善，并且原先达标的会话无倒退。该固定倍率未达到继续条件。一条转弯窗的整路径 RMS 和分段长度项变差，两个区间的原始惯导净位移不足 0.25 m（其余两窗均为 0/8，ARKit 各窗均为 0/8）。该数值用于描述采样分辨率。结果量化了本次倍率的跨会话表现，本轮无定位或惯导策略变更，封存验收仍未判定。
+
+本地使用上节的 evaluator 提交 `e9e896088e88fbba03e566084161c6c25a0bb862` 和冻结相对评估汇总。以下脚本和产物留在仓库外受保护目录 `.hpass-tools/office-v1-dev`。无远程 Lab 链接。
+
+| 本地脚本或结果 | SHA-256 |
+| --- | --- |
+| `stride_gain.py` | `9422ff256b53afc0844d4b984aeae8c13d3c8477407dc68c33e751dcece8c5f8` |
+| `test_stride_gain.py` | `42d722d9d841afd2a162caa2c7ba1f85a38e584943f11f1b3d3dbaafb86afb70` |
+| `stride-gain-fit/fit.json` | `7cdee6e513aba3918ff8a385077bbf3c3048621dc871fbf3c57c6d1550603061` |
+| `stride-gain-evaluation/summary.json` | `5602b5acda3e520a1336744f21db69cc4b7ce27fd0440fbb99f90e51438fd7bf` |
+| `stride_resolution.py` | `38614798775bf28f4d557612a611a08594891a515cb7fe6c7590dbdf6ab72eaf` |
+| `stride-gain-evaluation/resolution-qa.json` | `ea545ac3cb8ac1f153cf1991559dcc326edd60122d02746c7493b77835769b30` |
+
+```sh
+cd /workspace/.hpass-tools/office-v1-dev
+python3 -m unittest test_relative_shape test_stride_gain
+python3 stride_gain.py --fit /tmp/hpass-office-relative-release/release/hpass-eval --out gain-fit-new
+python3 stride_gain.py --evaluate gain-fit-new/fit.json --out gain-evaluation-new
+```
