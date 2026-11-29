@@ -26,6 +26,30 @@ def trial(ref=None, mode="cold", start=0):
 
 
 class ColdStartScoringTests(unittest.TestCase):
+    def test_retrieval_diagnostics_count_only_current_eligible_updates(self):
+        mode = trial()
+        update = replay.Update(10000, None, sequence_handoff=False, sequence_endpoint_count=28123,
+                               sequence_retrieval_status="budget_blocked", sequence_retrieval_method="none")
+        scored = replay.score_trial(mode, [update], lambda _: True)
+        summary = replay.summarize_acquisition([scored])
+        self.assertEqual(summary["sequence_retrieval_at10"], {
+            "n": 1, "sessions": 1, "status": {"budget_blocked": 1}, "method": {"none": 1},
+            "endpoints": {"n": 1, "median": 28123, "p90": 28123},
+        })
+        self.assertNotIn("sequence_retrieval_at20", summary)
+        self.assertFalse(scored["within1m_at10"])
+
+    def test_search_cost_deduplicates_repeated_track_rows(self):
+        score = replay.score_trial(trial(), [
+            replay.Update(8000, None, sequence_search=(1, 180000, 12.5)),
+            replay.Update(9000, None, sequence_search=(1, 180000, 12.5)),
+            replay.Update(10000, None, sequence_search=(2, 200000, 20.0)),
+        ], lambda _: True)
+        costs = replay.summarize_acquisition([score])["sequence_search_cost"]
+        self.assertEqual(costs["queries"], 2)
+        self.assertEqual(costs["max_poses"], 200000)
+        self.assertEqual(costs["elapsed_ms"]["p95"], 20.0)
+
     def test_handoff_filter_estimate_does_not_count_as_a_public_fix(self):
         scored = replay.score_trial(trial(), [replay.Update(10000, None, sequence_handoff=True,
                                                             filter_estimate=(1000, 0))], lambda _: True)
@@ -235,6 +259,7 @@ class GeometryAndWorkflowTests(unittest.TestCase):
             def fake_eval(args, command):
                 options = dict(zip(command, command[1:]))
                 self.assertEqual(options["--build"], str(build))
+                self.assertIn("--sequence-retrieval-diagnostics", command)
                 warmed = "--recovery-warm-start" in command
                 invocations.append((options["--cold-sequence"], "--blind-track" in command, warmed))
                 field = {"cellCm": 100, "cols": 40, "rows": 1, "cells": [[1, 1, 1]] * 40, "sigma": [[1, 1, 1]] * 40}
@@ -265,14 +290,15 @@ class GeometryAndWorkflowTests(unittest.TestCase):
                             writer.writerow((window.name, 1, t, x, y0, int(not reset), int(reset)))
 
             args = ["--work", str(root), "--eval", str(binary), "--out", str(output), "--seeds", "1",
-                    "--max-starts-per-session", "1", "--fail-on-regression"]
+                    "--max-starts-per-session", "1", "--fail-on-regression",
+                    "--baseline-sequence", "4", "--candidate-sequence", "5", "--sequence-retrieval-diagnostics"]
             with patch.object(replay, "evaluator", side_effect=fake_eval):
                 self.assertEqual(replay.main(args), 0)
             payload = output.read_text()
             self.assertNotIn("heldout-name", payload)
             self.assertNotIn("build-name", payload)
-            self.assertEqual(invocations, [("0", True, False), ("1", True, False)] * 2 +
-                             [("0", True, True), ("1", True, True), ("0", False, False), ("1", False, False)])
+            self.assertEqual(invocations, [("4", True, False), ("5", True, False)] * 2 +
+                             [("4", True, True), ("5", True, True), ("4", False, False), ("5", False, False)])
             report = json.loads(payload)["cohorts"][0]
             self.assertEqual(report["cold"]["existing"]["eligible10"], 1)
             self.assertEqual(report["reacquisition"]["matched_pre_loss_active_attempts"], 1)

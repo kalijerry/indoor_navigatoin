@@ -40,10 +40,11 @@ func arg(_ name: String) -> String? {
 let cli = CommandLine.arguments
 let blindTrack = cli.contains("--blind-track")
 let coldSequence = arg("--cold-sequence") ?? "0"
+let sequenceRetrievalDiagnostics = cli.contains("--sequence-retrieval-diagnostics")
 let resetAtMs = arg("--reset-at-ms").flatMap(Int64.init)
 let recoveryWarmStart = cli.contains("--recovery-warm-start")
-guard ["0", "1", "2", "3"].contains(coldSequence), !cli.contains("--cold-sequence") || arg("--cold-sequence") != nil else {
-    print("--cold-sequence requires 0, 1, 2, or 3")
+guard ["0", "1", "2", "3", "4", "5"].contains(coldSequence), !cli.contains("--cold-sequence") || arg("--cold-sequence") != nil else {
+    print("--cold-sequence requires 0, 1, 2, 3, 4, or 5")
     exit(2)
 }
 guard !cli.contains("--reset-at-ms") || (resetAtMs != nil && blindTrack) else {
@@ -280,7 +281,10 @@ do {
     if diagOut != nil { SessionEvaluator.trackDiagnostics = true }
     var diagLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,confidence,spread_cm,heading_spread_deg,scale_median,scale_sigma,odo_x,odo_y,heading_hist,spread_est_cm,mean_x,mean_y"]
     var odoLines = ["session,run,t_ms,odo_x,odo_y,ref_x,ref_y,est_x,est_y,converged,unc_cm,scale_med,scale_sigma,step_k"]
-    var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset,sequence_candidates,sequence_handoff"]
+    let retrievalColumns = sequenceRetrievalDiagnostics
+        ? ",sequence_endpoint_count,sequence_retrieval_status,sequence_retrieval_method,sequence_search_index,sequence_search_poses,sequence_search_elapsed_ms" : ""
+    var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset,sequence_candidates,sequence_handoff"
+                      + retrievalColumns]
     let carryMotion = CommandLine.arguments.contains("--carry-motion")
     let stationaryFreeze = CommandLine.arguments.contains("--stationary-freeze")
     if motion == .pdrIMU && (carryMotion || stationaryFreeze) {
@@ -368,7 +372,9 @@ do {
                 if let v = arg("--cold-particles").flatMap(Int.init) { cfg.coldStartParticleCount = v }
                 cfg.coldSequenceValidation = coldSequence == "1"
                 cfg.coldSequenceVeto = coldSequence == "2"
-                cfg.coldSequenceHandoff = coldSequence == "3"
+                cfg.coldSequenceHandoff = coldSequence == "3" || coldSequence == "5"
+                cfg.coldSequenceGlobalResetControl = coldSequence == "4"
+                cfg.coldSequenceLargeMapRetrieval = coldSequence == "5"
                 if let v = arg("--challenger").flatMap(Int.init) { cfg.coldChallenger = v != 0 }
                 if let v = arg("--challenger-bf").flatMap(Double.init) { cfg.coldChallengerLogBayesFactor = v }
                 if let v = arg("--challenger-particles").flatMap(Int.init) { cfg.coldChallengerParticleCount = v }
@@ -384,6 +390,7 @@ do {
                                                   posteriorStepScale: CommandLine.arguments.contains("--posterior-k"),
                                                   blindTrack: blindTrack, resetAtMs: resetAtMs,
                                                   recoveryWarmStart: recoveryWarmStart,
+                                                  sequenceRetrievalDiagnostics: sequenceRetrievalDiagnostics,
                                                   onTrack: trackOut == nil && odoOut == nil && diagOut == nil ? nil : { p in
                 func f1(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? "" }
                 func f3(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }
@@ -405,12 +412,21 @@ do {
                     if blindTrack { return v.flatMap { $0.isFinite ? String($0) : nil } ?? "" }
                     return f1(v)
                 }
+                let retrieval: String
+                if sequenceRetrievalDiagnostics {
+                    let index = p.sequenceSearchIndex.map { "\($0)" } ?? ""
+                    let elapsed = p.sequenceSearchElapsedMs.map { String(format: "%.3f", $0) } ?? ""
+                    retrieval = ",\(p.sequenceEndpointCount),\(p.sequenceRetrievalStatus),\(p.sequenceRetrievalMethod),"
+                        + "\(index),\(p.sequenceSearchPoses),\(elapsed)"
+                } else {
+                    retrieval = ""
+                }
                 trackLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(coordinate(p.estimate?.x)),\(coordinate(p.estimate?.y)),"
                                   + "\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(reference?.x)),\(f1(reference?.y)),"
                                   + "\(p.roomId ?? ""),\(p.roomId == nil ? "" : String(format: "%.3f", p.roomMass)),\(p.carryMode.rawValue),\(p.frozen ? 1 : 0),"
                                   + "\(p.published ? 1 : 0),\(p.forcedReset ? 1 : 0),"
                                   + p.sequenceCandidates.map { "\($0.x):\($0.y)" }.joined(separator: "|")
-                                  + ",\(p.sequenceHandoff ? 1 : 0)")
+                                  + ",\(p.sequenceHandoff ? 1 : 0)" + retrieval)
             })
             if carryK {
                 r.sequenceIndex = kState.sessions + ti

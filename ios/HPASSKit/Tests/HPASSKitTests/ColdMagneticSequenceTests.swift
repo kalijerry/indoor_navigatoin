@@ -164,4 +164,102 @@ final class ColdMagneticSequenceTests: XCTestCase {
             XCTAssertGreaterThan(localizer.weightedSpread().spreadCm, 300)
         }
     }
+
+    func testGlobalResetControlMatchesHandoffBeforeTheFirstSequence() {
+        var handoffConfig = MagneticConfig()
+        handoffConfig.coldSequenceHandoff = true
+        handoffConfig.coldStartParticleCount = 120
+        var controlConfig = handoffConfig
+        controlConfig.coldSequenceHandoff = false
+        controlConfig.coldSequenceGlobalResetControl = true
+        let handoff = MagneticLocalizer(field: field(), config: handoffConfig, seed: 22)
+        let control = MagneticLocalizer(field: field(), config: controlConfig, seed: 22)
+        for localizer in [handoff, control] {
+            localizer.reset(start: end, spreadCm: 0)
+            localizer.declareLost()
+            XCTAssertFalse(localizer.startedFromPrior)
+            XCTAssertFalse(localizer.isConverged)
+            XCTAssertEqual(localizer.searchPathCm, 0)
+        }
+        XCTAssertEqual(control.headingBiasHistogram(), handoff.headingBiasHistogram())
+        XCTAssertEqual(control.weightedSpread().mean, handoff.weightedSpread().mean)
+        XCTAssertEqual(control.weightedSpread().spreadCm, handoff.weightedSpread().spreadCm)
+    }
+
+    func testSearchDiagnosticsStayMonotonicAcrossResetAndCacheRepeatedQueries() {
+        let map = field()
+        var sequence = observations(from: map)
+        sequence.collectRanking = true
+        sequence.allowCoarseToFine = true
+        XCTAssertEqual(sequence.retrievalStatus, .waiting)
+        for _ in 0..<2 {
+            _ = sequence.proposals(field: map, endpoints: [end, other], walkable: nil, rooms: nil)
+            XCTAssertEqual(sequence.retrievalMethod, .exhaustive)
+            XCTAssertEqual(sequence.searchedPoses, 144)
+            XCTAssertEqual(sequence.searchIndex, 1)
+            XCTAssertNotNil(sequence.searchElapsedMs)
+        }
+        sequence.reset()
+        XCTAssertEqual(sequence.searchIndex, 1)
+        XCTAssertNil(sequence.searchElapsedMs)
+        XCTAssertEqual(sequence.retrievalStatus, .waiting)
+        XCTAssertEqual(sequence.retrievalMethod, .none)
+    }
+
+    func testBoundedLargeMapRetrievalRecallsTwoRemoteAliasesComparedWithExhaustive() {
+        compareLargeMapRetrieval(cellOffset: 0, heading: 0)
+    }
+
+    func testBoundedLargeMapRetrievalRecallsOffGridEndpointAndHeading() {
+        compareLargeMapRetrieval(cellOffset: 1, heading: .pi / 12)
+    }
+
+    private func compareLargeMapRetrieval(cellOffset: Int, heading: Double) {
+        let side = 80
+        let flat = MagneticFeature(total: 50, vertical: 30, horizontal: 26)
+        let sigma = MagneticFeature(total: 1, vertical: 1, horizontal: 1)
+        var cells = Array<MagneticFeature?>(repeating: flat, count: side * side)
+        let signal = [0.0, 4, -4, 9, 0, -7, 8, -6, 3]
+        let paths = [(x: 4 + cellOffset, y: 10 + cellOffset), (x: 60 + cellOffset, y: 70 + cellOffset)]
+        for path in paths {
+            for (offset, value) in signal.enumerated() {
+                cells[path.y * side + path.x + offset] = MagneticFeature(
+                    total: 50, vertical: 30 + value, horizontal: 26 + signal[signal.count - offset - 1])
+            }
+        }
+        let map = MagneticFieldMap(widthCm: 8000, heightCm: 8000, cellCm: 100, cells: cells,
+                                   sigmas: Array(repeating: sigma, count: cells.count))
+        let endpoints = cells.indices.map { Point2(Double($0 % side) * 100 + 50, Double($0 / side) * 100 + 50) }
+        var window = ColdMagneticSequence()
+        window.collectRanking = true
+        for offset in signal.indices {
+            let feature = cells[paths[0].y * side + paths[0].x + offset]
+            let delta = Point2(cos(heading) * 100, -sin(heading) * 100)
+            window.observe(delta: offset == 0 ? .zero : delta, feature: feature)
+        }
+        let aliases = paths.map { Point2(Double($0.x + 8) * 100 + 50, Double($0.y) * 100 + 50) }
+        var legacy = window
+        XCTAssertTrue(legacy.proposals(field: map, endpoints: endpoints, walkable: nil, rooms: nil).isEmpty)
+        XCTAssertEqual(legacy.retrievalStatus, .budgetBlocked)
+        XCTAssertEqual(legacy.searchedPoses, 0)
+
+        var coarse = window
+        coarse.allowCoarseToFine = true
+        let approximated = coarse.proposals(field: map, endpoints: endpoints, walkable: nil, rooms: nil)
+        XCTAssertEqual(coarse.retrievalMethod, .coarseToFine)
+        XCTAssertEqual(coarse.retrievalStatus, .ranked)
+        XCTAssertLessThanOrEqual(coarse.searchedPoses, 216_000)
+        XCTAssertFalse(coarse.agrees(with: aliases[0], field: map, endpoints: endpoints, walkable: nil, rooms: nil))
+
+        var exhaustive = window
+        exhaustive.exhaustiveEndpointLimit = endpoints.count
+        let reference = exhaustive.proposals(field: map, endpoints: endpoints, walkable: nil, rooms: nil)
+        XCTAssertEqual(exhaustive.retrievalMethod, .exhaustive)
+        for alias in aliases {
+            let exact = reference.first { $0.candidate.endpoint == alias }?.candidate.errorUT
+            let approximate = approximated.first { $0.candidate.endpoint == alias }?.candidate.errorUT
+            XCTAssertNotNil(exact)
+            XCTAssertEqual(approximate, exact)
+        }
+    }
 }

@@ -132,6 +132,10 @@ class Update:
     candidates: tuple[POINT, ...] = ()
     sequence_handoff: bool | None = None
     filter_estimate: POINT | None = None
+    sequence_endpoint_count: int | None = None
+    sequence_retrieval_status: str | None = None
+    sequence_retrieval_method: str | None = None
+    sequence_search: tuple[int, int, float] | None = None
 
 
 def distribution(values):
@@ -157,6 +161,20 @@ def load_track(path):
             handoff = row.get("sequence_handoff")
             if handoff not in (None, "0", "1"):
                 raise ValueError("invalid handoff state")
+            endpoint_count = row.get("sequence_endpoint_count")
+            status = row.get("sequence_retrieval_status")
+            method = row.get("sequence_retrieval_method")
+            endpoint_count = int(endpoint_count) if endpoint_count else None
+            if endpoint_count is not None and endpoint_count < 0:
+                raise ValueError("invalid sequence endpoint count")
+            search = None
+            if row.get("sequence_search_index") and int(row["sequence_search_index"]) > 0:
+                index = int(row["sequence_search_index"])
+                poses = int(row["sequence_search_poses"])
+                elapsed_ms = float(row["sequence_search_elapsed_ms"])
+                if poses < 0 or not math.isfinite(elapsed_ms) or elapsed_ms < 0:
+                    raise ValueError("invalid sequence search cost")
+                search = index, poses, elapsed_ms
             estimate = None
             if state == "1" or (handoff == "1" and row["est_x"] and row["est_y"]):
                 estimate = (float(row["est_x"]), float(row["est_y"]))
@@ -166,7 +184,7 @@ def load_track(path):
                                (row.get("sequence_candidates") or "").split("|") if pair)
             groups[row["session"], int(row["run"])].append(Update(
                 int(row["t_ms"]), estimate if state == "1" else None, reset == "1", candidates,
-                None if handoff is None else handoff == "1", estimate))
+                None if handoff is None else handoff == "1", estimate, endpoint_count, status or None, method or None, search))
     if any(any(a.t_ms > b.t_ms for a, b in zip(rows, rows[1:])) for rows in groups.values()):
         raise ValueError("unordered evaluator track")
     return groups
@@ -202,7 +220,13 @@ def score_trial(trial, updates, has_support):
     result["first_fix_m"] = None
     result["first_fix_error_m"] = None
     published = []
+    searches = {}
     after_end = min(trial.end_ms, ref.times[-1])
+    for update in updates:
+        if start <= update.t_ms <= after_end and update.sequence_search is not None:
+            index, poses, elapsed_ms = update.sequence_search
+            if poses > 0:
+                searches.setdefault(index, (poses, elapsed_ms))
     for update in updates:
         if update.position is None or not start <= update.t_ms <= after_end:
             continue
@@ -211,6 +235,8 @@ def score_trial(trial, updates, has_support):
         if distance > FOLLOWUP_CM:
             break
         published.append((update.t_ms, distance, math.dist(point, update.position)))
+    if searches:
+        result["sequence_search_costs"] = list(searches.values())
     if published:
         result["first_fix_m"] = published[0][1] / 100
         result["first_fix_error_m"] = published[0][2] / 100
@@ -241,11 +267,18 @@ def score_trial(trial, updates, has_support):
                 for k in (1, 3, 5):
                     result[f"sequence_top{k}_at{horizon}"] = any(
                         math.dist(candidate, point) <= 300 for candidate in candidates[:k])
+                    result[f"sequence_top{k}_within1m_at{horizon}"] = any(
+                        math.dist(candidate, point) <= 100 for candidate in candidates[:k])
             if current and current.sequence_handoff is not None:
                 result[f"sequence_handoff_at{horizon}"] = current.sequence_handoff
                 result[f"handoff_estimate_within1m_at{horizon}"] = (
                     current.filter_estimate is not None and math.dist(current.filter_estimate, point) <= 100
                 ) if current.sequence_handoff else None
+            if current and current.sequence_retrieval_status is not None:
+                result[f"sequence_retrieval_at{horizon}"] = {
+                    "status": current.sequence_retrieval_status, "method": current.sequence_retrieval_method,
+                    "endpoints": current.sequence_endpoint_count,
+                }
             position = active_at(updates, times, t, start)
             error = math.dist(point, position) / 100 if position is not None else None
             result[f"active{horizon}"] = position is not None
@@ -703,11 +736,20 @@ def summarize_acquisition(rows):
             "first_fix_m_survival_median": first_fix_km(rows),
             "first_correct_fix_m": distribution(row["first_correct_fix_m"] for row in rows if row["first_correct_fix_m"] is not None),
             "censored_first_fix": sum(row["first_fix_m"] is None for row in rows)}
+    costs = [cost for row in rows for cost in row.get("sequence_search_costs", ())]
+    if costs:
+        times = sorted(elapsed_ms for _, elapsed_ms in costs)
+        data["sequence_search_cost"] = {
+            "sessions": len({row["session"] for row in rows if "sequence_search_costs" in row}),
+            "queries": len(costs), "max_poses": max(poses for poses, _ in costs),
+            "elapsed_ms": {**distribution(times), "p95": times[math.ceil(0.95 * len(times)) - 1]},
+        }
     for horizon in HORIZONS:
         if any(f"sequence_available{horizon}" in row for row in rows):
             data[f"sequence_at{horizon}"] = {
                 "available": rate(rows, f"sequence_available{horizon}"),
                 **{f"top{k}": rate(rows, f"sequence_top{k}_at{horizon}") for k in (1, 3, 5)},
+                **{f"top{k}_within1m": rate(rows, f"sequence_top{k}_within1m_at{horizon}") for k in (1, 3, 5)},
             }
         data[f"eligible{horizon}"] = sum(row[f"eligible{horizon}"] for row in rows)
         data[f"inactive_at{horizon}"] = sum(row[f"active{horizon}"] is False for row in rows)
@@ -715,6 +757,15 @@ def summarize_acquisition(rows):
             field = f"{name}{horizon}"
             if any(field in row for row in rows):
                 data[field] = rate(rows, field)
+        key = f"sequence_retrieval_at{horizon}"
+        diagnosed = [row for row in rows if key in row]
+        if diagnosed:
+            data[key] = {
+                "n": len(diagnosed), "sessions": len({row["session"] for row in diagnosed}),
+                "status": dict(Counter(row[key]["status"] for row in diagnosed)),
+                "method": dict(Counter(row[key]["method"] for row in diagnosed if row[key]["method"] is not None)),
+                "endpoints": distribution(row[key]["endpoints"] for row in diagnosed if row[key]["endpoints"] is not None),
+            }
         for name in ("unique", "wrong", "nofix", "within1m_at", "within2m_at"):
             field = f"{name}{horizon}"
             data[field] = rate(rows, field)
@@ -783,7 +834,9 @@ def replay_mode(args, cohort, trials, mode, temp):
     for index, arm in enumerate(ARMS):
         track = temp / f"{mode}-{arm}.csv"
         sample = temp / f"{mode}-{arm}-field.json"
-        flags = ["--cold-sequence", args.candidate_sequence if index else "0"]
+        flags = ["--cold-sequence", args.candidate_sequence if index else args.baseline_sequence]
+        if args.sequence_retrieval_diagnostics:
+            flags += ["--sequence-retrieval-diagnostics"]
         if mode == "tracking":
             flags += ["--oracle-start", "--start-heading", "unknown"]
         else:
@@ -1024,7 +1077,11 @@ def main(argv=None):
     parser.add_argument("--work", type=Path, required=True, help="prepared Lab datasets")
     parser.add_argument("--eval", type=Path, required=True, help="hpass-eval with acceptance track support")
     parser.add_argument("--out", type=Path, required=True, help="aggregate and pseudonymous window JSON")
-    parser.add_argument("--candidate-sequence", choices=("1", "2", "3"), default="1")
+    parser.add_argument("--candidate-sequence", choices=("1", "2", "3", "4", "5"), default="1")
+    parser.add_argument("--baseline-sequence", choices=("0", "4"), default="0",
+                        help="mode 4 isolates handoff under the same experimental global reset")
+    parser.add_argument("--sequence-retrieval-diagnostics", action="store_true",
+                        help="record endpoint counts and retrieval state at scoring checkpoints")
     parser.add_argument("--tier", choices=("pr", "nightly"), default="pr")
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--max-starts-per-session", type=int, help="per mode, 0 runs the full 2 m lattice")
@@ -1040,6 +1097,8 @@ def main(argv=None):
     parser.add_argument("--require-public", action="store_true", help="fail on missing or incomplete public replay infrastructure")
     parser.add_argument("--fail-on-regression", action="store_true", help="fail for tracked regressions or incomplete required public run")
     args = parser.parse_args(argv)
+    if args.baseline_sequence == "4" and (args.candidate_sequence not in ("3", "5") or args.sealed_office_manifest):
+        parser.error("mode 4 is an exploratory reset control for candidate 3 or 5")
     args.sealed_office_sessions = None
     if args.sealed_office_manifest is not None:
         if args.office_corridor is None or args.only is not None or args.require_public:
@@ -1064,7 +1123,9 @@ def main(argv=None):
     args.limit = args.max_starts_per_session if args.max_starts_per_session is not None else (2 if args.tier == "pr" else 6)
     report = {"version": 1, "tier": args.tier, "seeds": args.seeds, "start_spacing_m": START_SPACING_CM / 100,
               "stage": "sealed_office" if args.sealed_office_sessions is not None else "exploratory",
-              "max_starts_per_session_per_mode": args.limit, "paired_arms": ARMS, "candidate_sequence": args.candidate_sequence,
+              "max_starts_per_session_per_mode": args.limit, "paired_arms": ARMS,
+              "baseline_sequence": args.baseline_sequence, "candidate_sequence": args.candidate_sequence,
+              "sequence_retrieval_diagnostics": args.sequence_retrieval_diagnostics,
               "state_max_age_ms": MAX_STATE_AGE_MS, "reference_max_gap_ms": MAX_REF_GAP_MS,
               "recovery_lead_ms": LOSS_MODES, "cohorts": []}
     if args.sealed_office_sessions is not None:

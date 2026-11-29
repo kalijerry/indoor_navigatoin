@@ -27,6 +27,10 @@ public struct MagneticConfig {
     public var coldSequenceVeto = false
     /// Experimental pose proposals for the particle filter's first blind fix after a global reset.
     public var coldSequenceHandoff = false
+    /// Experimental PF-only control using the same explicit global reset as sequence handoff.
+    public var coldSequenceGlobalResetControl = false
+    /// Use bounded retrieval on maps exceeding the exhaustive handoff budget.
+    public var coldSequenceLargeMapRetrieval = false
     /// 收敛判据：簇内不确定度小于该值（cm）、置信度大于 `convergedConfidence`，连续 3 次更新。
     public var convergedUncertaintyCm: Double = 200
     public var convergedConfidence: Double = 0.6
@@ -496,6 +500,19 @@ public final class MagneticLocalizer {
     private var sequenceHandoffAvailable = true
     private var sequenceHandoffAtCm: Double?
     private(set) var sequenceHandoffOccurred = false
+    var sequenceEndpointCount: Int { mappedCells.count }
+    var sequenceRetrievalStatus: String {
+        if sequenceHandoffOccurred { return "handed_off" }
+        guard usesColdSequence || usesSequenceHandoff || (coldSequenceDiagnostics && coldStart) else { return "inactive" }
+        return coldSequence.retrievalStatus.rawValue
+    }
+    var sequenceRetrievalMethod: String {
+        sequenceHandoffMethod?.rawValue ?? coldSequence.retrievalMethod.rawValue
+    }
+    var sequenceSearchIndex: Int? { coldSequence.searchElapsedMs.map { _ in coldSequence.searchIndex } }
+    var sequenceSearchPoses: Int { coldSequence.searchedPoses }
+    var sequenceSearchElapsedMs: Double? { coldSequence.searchElapsedMs }
+    private var sequenceHandoffMethod: ColdMagneticSequence.RetrievalMethod?
     private var usesSequenceHandoff: Bool {
         config.coldSequenceHandoff && coldStart && !hasConverged && !externalPriorApplied
             && (sequenceHandoffAvailable || sequenceHandoffAtCm != nil)
@@ -507,6 +524,10 @@ public final class MagneticLocalizer {
     }
     private var usesColdSequence: Bool {
         (config.coldSequenceValidation || config.coldSequenceVeto) && coldStart && !hasConverged && !externalPriorApplied
+    }
+    private var usesExplicitGlobalSequenceReset: Bool {
+        config.coldSequenceValidation
+            || ((config.coldSequenceHandoff || config.coldSequenceGlobalResetControl) && !externalPriorApplied)
     }
     private var convergedStreak = 0
     private var hasConverged = false
@@ -694,7 +715,7 @@ public final class MagneticLocalizer {
         walkable = w
         raycaster = rc
         mappedCells = Self.mappedCells(field: field, walkable: w)
-        coldSequence = ColdMagneticSequence()
+        coldSequence.reset()
         if sequenceHandoffAtCm != nil { sequenceHandoffAtCm = 0 }
         if let w {
             for i in xs.indices {
@@ -774,10 +795,11 @@ public final class MagneticLocalizer {
     ///   撒得很开（例如 Wi-Fi 粗定位，σ 8 m）时用：挪到最近可走点会把粒子堆在通道边上。
     public func reset(start: Point2?, spreadCm: Double = 150, headingUnknown: Bool = false, priorFraction: Double = 0,
                       walkableTries: Int = 0) {
-        coldSequence = ColdMagneticSequence()
+        coldSequence.reset()
         sequenceHandoffAvailable = true
         sequenceHandoffAtCm = nil
         sequenceHandoffOccurred = false
+        sequenceHandoffMethod = nil
         pathSinceResetCm = start == nil ? 0 : 3000     // 已知起点：不用等走够路
         sinceFixCm = 0
         stationaryFrozen = false
@@ -880,8 +902,8 @@ public final class MagneticLocalizer {
     }
 
     public func declareLost() {
-        if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence = ColdMagneticSequence() }
-        if config.coldSequenceValidation || (config.coldSequenceHandoff && !externalPriorApplied) {
+        if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence.reset() }
+        if usesExplicitGlobalSequenceReset {
             resetGlobalSequenceSearch()
             return
         }
@@ -1119,7 +1141,7 @@ public final class MagneticLocalizer {
                         lastGoodFix = nil
                         sinceGoodCm = 0
                         globalFallbackCount += 1
-                        if config.coldSequenceValidation || (config.coldSequenceHandoff && !externalPriorApplied) {
+                        if usesExplicitGlobalSequenceReset {
                             resetGlobalSequenceSearch()
                             return estimate()
                         }
@@ -1130,6 +1152,7 @@ public final class MagneticLocalizer {
 
         if (usesColdSequence || usesSequenceHandoff || (coldSequenceDiagnostics && coldStart)) && !stationaryFrozen {
             coldSequence.collectRanking = coldSequenceDiagnostics || usesSequenceHandoff
+            coldSequence.allowCoarseToFine = config.coldSequenceHandoff && config.coldSequenceLargeMapRetrieval
             let observation = magneticReadingFresh && trust.isFinite && trust >= 0.5 ? feature : nil
             coldSequence.observe(delta: delta, feature: observation)
         }
@@ -1504,6 +1527,7 @@ public final class MagneticLocalizer {
         sequenceHandoffAvailable = false
         sequenceHandoffAtCm = coldSequence.currentDistanceCm
         sequenceHandoffOccurred = true
+        sequenceHandoffMethod = coldSequence.retrievalMethod
         convergedStreak = 0
     }
 
@@ -1692,7 +1716,7 @@ public final class MagneticLocalizer {
 
     /// 自己判定丢了（置信度持续低）：退回没把握的状态；已知起点开始时保留最后一次可靠位置做局部找回。
     func loseTrack() {
-        if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence = ColdMagneticSequence() }
+        if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence.reset() }
         if config.correlatedLikelihood != nil { resetResidualHistory() }
         searchPathCm = 0
         hasConverged = false
@@ -1746,6 +1770,8 @@ public final class MagneticLocalizer {
         c.coldSequenceValidation = false
         c.coldSequenceVeto = false
         c.coldSequenceHandoff = false
+        c.coldSequenceGlobalResetControl = false
+        c.coldSequenceLargeMapRetrieval = false
         c.coldChallenger = false
         if let n = config.coldChallengerParticleCount { c.coldStartParticleCount = n }
         challengerSeed &+= 0x9E37_79B9_7F4A_7C15

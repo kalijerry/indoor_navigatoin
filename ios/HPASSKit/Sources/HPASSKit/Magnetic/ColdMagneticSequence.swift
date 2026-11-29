@@ -1,8 +1,20 @@
 import Foundation
+import Dispatch
 
 /// A bounded, independent full-map check of the particle filter's first global fix.
 /// The path uses only relative inertial motion, so neither map location nor yaw is assumed.
 struct ColdMagneticSequence {
+    enum RetrievalStatus: String {
+        case waiting, ranked
+        case budgetBlocked = "budget_blocked"
+        case noMatch = "no_match"
+    }
+
+    enum RetrievalMethod: String {
+        case none, exhaustive
+        case coarseToFine = "coarse_to_fine"
+    }
+
     struct Candidate {
         let endpoint: Point2
         let headingRad: Double
@@ -29,6 +41,8 @@ struct ColdMagneticSequence {
     private static let headings = 24
     private static let scales = [0.9, 1.0, 1.1]
     private static let maxHypotheses = 216_000
+    private static let coarseHeadings = 12
+    private static let coarseEndpointLimit = 6_000
     private static let separationCm = 300.0
     private static let agreementCm = 150.0
     private static let minimumVariationUT = 1.5
@@ -41,8 +55,33 @@ struct ColdMagneticSequence {
     private var searchedAtCm: Double?
     private var winner: Point2?
     private var ranked: [Candidate] = []
+    private var completedStatus = RetrievalStatus.waiting
+    private var completedMethod = RetrievalMethod.none
+    private(set) var searchedPoses = 0
+    private(set) var searchIndex = 0
+    private(set) var searchElapsedMs: Double?
     var collectRanking = false
+    var allowCoarseToFine = false
+    // Tests may compare against a larger offline exhaustive oracle.
+    var exhaustiveEndpointLimit = ColdMagneticSequence.maxHypotheses
+        / (ColdMagneticSequence.headings * ColdMagneticSequence.scales.count)
     var currentDistanceCm: Double { distanceCm }
+
+    private var readyDistanceCm: Double? {
+        guard let first = observations.first, let last = observations.last,
+              last.distanceCm - first.distanceCm >= Self.minimumSpanCm,
+              distanceCm - last.distanceCm < Self.spacingCm else { return nil }
+        return last.distanceCm
+    }
+
+    var retrievalStatus: RetrievalStatus { readyDistanceCm == searchedAtCm ? completedStatus : .waiting }
+    var retrievalMethod: RetrievalMethod { readyDistanceCm == searchedAtCm ? completedMethod : .none }
+
+    mutating func reset() {
+        let previousIndex = searchIndex
+        self = Self()
+        searchIndex = previousIndex
+    }
 
     func hasFreshConfirmation(since distance: Double) -> Bool {
         guard let last = observations.last, last.distanceCm - distance >= 100,
@@ -51,7 +90,7 @@ struct ColdMagneticSequence {
     }
 
     mutating func observe(delta: Point2, feature: MagneticFeature?) {
-        guard delta.x.isFinite, delta.y.isFinite else { self = Self(); return }
+        guard delta.x.isFinite, delta.y.isFinite else { reset(); return }
         distanceCm += delta.length
         position = position + delta
         if let last = observations.last, distanceCm - last.distanceCm > Self.maxGapCm {
@@ -67,12 +106,13 @@ struct ColdMagneticSequence {
 
     mutating func agrees(with point: Point2, field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?,
                          rooms: RoomGraph?, allowUnavailable: Bool = false) -> Bool {
-        guard let first = observations.first, let last = observations.last,
-              last.distanceCm - first.distanceCm >= Self.minimumSpanCm,
-              distanceCm - last.distanceCm < Self.spacingCm else { return allowUnavailable }
-        if searchedAtCm != last.distanceCm {
-            searchedAtCm = last.distanceCm
+        guard let readyDistanceCm else { return allowUnavailable }
+        if searchedAtCm != readyDistanceCm {
+            searchedAtCm = readyDistanceCm
+            let started = DispatchTime.now().uptimeNanoseconds
             winner = search(field: field, endpoints: endpoints, walkable: walkable, rooms: rooms)
+            searchElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+            searchIndex += 1
         }
         return winner.map { $0.distance(to: point) <= Self.agreementCm } ?? allowUnavailable
     }
@@ -113,8 +153,15 @@ struct ColdMagneticSequence {
 
     private mutating func search(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?, rooms: RoomGraph?) -> Point2? {
         ranked = []
-        let samplesPerEndpoint = Self.headings * Self.scales.count
-        guard let last = observations.last, endpoints.count <= Self.maxHypotheses / samplesPerEndpoint else { return nil }
+        searchedPoses = 0
+        completedMethod = .none
+        let needsCoarseSearch = endpoints.count > exhaustiveEndpointLimit
+        guard !needsCoarseSearch || allowCoarseToFine else {
+            completedStatus = .budgetBlocked
+            return nil
+        }
+        completedStatus = .noMatch
+        guard let last = observations.last else { return nil }
 
         let motion = observations.reversed().map { $0.position - last.position }
         let features = observations.reversed().map(\.feature)
@@ -122,38 +169,126 @@ struct ColdMagneticSequence {
         for f in features { variation.add(vertical: f.vertical, horizontal: f.horizontal) }
         guard variation.rms >= Self.minimumVariationUT else { return nil }
 
-        var errors = Array(repeating: Double.infinity, count: endpoints.count)
-        var headings = Array(repeating: 0.0, count: collectRanking ? endpoints.count : 0)
-        var scales = headings
-        for heading in 0..<Self.headings {
-            let angle = 2 * Double.pi * Double(heading) / Double(Self.headings)
-            for scale in Self.scales {
+        let exactEndpoints: [Point2]
+        if needsCoarseSearch {
+            completedMethod = .coarseToFine
+            let tiles = Self.coarseTiles(endpoints, initialSizeCm: field.cellCm)
+            let representatives = tiles.indices.map { endpoints[$0] }
+            searchedPoses = representatives.count * Self.coarseHeadings
+            let coarse = score(endpoints: representatives, motion: motion, features: features,
+                               headingCount: Self.coarseHeadings, scales: [1],
+                               field: field, walkable: walkable, rooms: rooms)
+            let refineLimit = (Self.maxHypotheses - searchedPoses) / (Self.headings * Self.scales.count)
+            exactEndpoints = Self.refinementEndpoints(endpoints, coarse: coarse, tileSizeCm: tiles.sizeCm,
+                                                      limit: refineLimit)
+        } else {
+            completedMethod = .exhaustive
+            exactEndpoints = endpoints
+        }
+        searchedPoses += exactEndpoints.count * Self.headings * Self.scales.count
+        let scores = score(endpoints: exactEndpoints, motion: motion, features: features,
+                           headingCount: Self.headings, scales: Self.scales,
+                           field: field, walkable: walkable, rooms: rooms)
+        if collectRanking {
+            for i in Self.rankedIndices(scores) where ranked.allSatisfy({ $0.endpoint.distance(to: scores[i].endpoint) >= Self.separationCm }) {
+                ranked.append(scores[i])
+                if ranked.count == 5 { break }
+            }
+        }
+        guard let best = scores.indices.min(by: { scores[$0].errorUT < scores[$1].errorUT }),
+              scores[best].errorUT <= Self.maximumErrorUT else { return nil }
+        completedStatus = .ranked
+        // A shortlist cannot establish that the best mode is globally unique.
+        guard !needsCoarseSearch else { return nil }
+        let winner = scores[best].endpoint
+        let runnerUp = scores.lazy.filter { $0.errorUT.isFinite && $0.endpoint.distance(to: winner) >= Self.separationCm }
+            .map(\.errorUT).min()
+        guard let runnerUp, runnerUp - scores[best].errorUT >= Self.minimumMarginUT else { return nil }
+        return winner
+    }
+
+    private func score(endpoints: [Point2], motion: [Point2], features: [MagneticFeature],
+                       headingCount: Int, scales: [Double], field: MagneticFieldMap,
+                       walkable: WalkableMap?, rooms: RoomGraph?) -> [Candidate] {
+        var scores = endpoints.map { Candidate(endpoint: $0, headingRad: 0, scale: 1, errorUT: .infinity) }
+        for heading in 0..<headingCount {
+            let angle = 2 * Double.pi * Double(heading) / Double(headingCount)
+            for scale in scales {
                 let c = cos(angle) * scale, s = sin(angle) * scale
                 let offsets = motion.map { Point2(c * $0.x - s * $0.y, s * $0.x + c * $0.y) }
                 for i in endpoints.indices {
                     if let score = error(at: endpoints[i], offsets: offsets, features: features, field: field,
-                                         walkable: walkable, rooms: rooms), score < errors[i] {
-                        errors[i] = score
-                        if collectRanking { headings[i] = angle; scales[i] = scale }
+                                         walkable: walkable, rooms: rooms), score < scores[i].errorUT {
+                        scores[i] = Candidate(endpoint: endpoints[i], headingRad: angle, scale: scale, errorUT: score)
                     }
                 }
             }
         }
-        if collectRanking {
-            let sorted = errors.indices.filter { errors[$0].isFinite }.sorted {
-                errors[$0] == errors[$1] ? $0 < $1 : errors[$0] < errors[$1]
+        return scores
+    }
+
+    private static func rankedIndices(_ scores: [Candidate]) -> [Int] {
+        scores.indices.filter { scores[$0].errorUT.isFinite }.sorted {
+            scores[$0].errorUT == scores[$1].errorUT ? $0 < $1 : scores[$0].errorUT < scores[$1].errorUT
+        }
+    }
+
+    private struct Tile: Hashable {
+        let x: Int
+        let y: Int
+    }
+
+    private static func coarseTiles(_ endpoints: [Point2], initialSizeCm: Double) -> (indices: [Int], sizeCm: Double) {
+        var size = initialSizeCm
+        while true {
+            var tiles: [Tile: (index: Int, distance: Double)] = [:]
+            for (index, point) in endpoints.enumerated() {
+                let tile = Tile(x: Int(floor(point.x / size)), y: Int(floor(point.y / size)))
+                let center = Point2((Double(tile.x) + 0.5) * size, (Double(tile.y) + 0.5) * size)
+                let distance = point.distance(to: center)
+                if distance < (tiles[tile]?.distance ?? .infinity) { tiles[tile] = (index, distance) }
             }
-            for i in sorted where ranked.allSatisfy({ $0.endpoint.distance(to: endpoints[i]) >= Self.separationCm }) {
-                ranked.append(Candidate(endpoint: endpoints[i], headingRad: headings[i], scale: scales[i], errorUT: errors[i]))
-                if ranked.count == 5 { break }
+            if tiles.count <= Self.coarseEndpointLimit {
+                return (tiles.values.map(\.index).sorted(), size)
+            }
+            size *= 2
+        }
+    }
+
+    private static func refinementEndpoints(_ endpoints: [Point2], coarse: [Candidate], tileSizeCm: Double,
+                                            limit: Int) -> [Point2] {
+        let radius = max(separationCm, tileSizeCm * 2)
+        var seeds: [Point2] = []
+        for index in rankedIndices(coarse) where seeds.allSatisfy({ $0.distance(to: coarse[index].endpoint) >= radius }) {
+            seeds.append(coarse[index].endpoint)
+            if seeds.count == 24 { break }
+        }
+        guard !seeds.isEmpty else { return [] }
+        var neighborhoods = Array(repeating: [(index: Int, distance: Double)](), count: seeds.count)
+        for (index, endpoint) in endpoints.enumerated() {
+            var nearest: Int?
+            var distance = radius
+            for seed in seeds.indices {
+                let candidate = endpoint.distance(to: seeds[seed])
+                if candidate < distance {
+                    nearest = seed
+                    distance = candidate
+                }
+            }
+            if let nearest { neighborhoods[nearest].append((index, distance)) }
+        }
+        for i in neighborhoods.indices {
+            neighborhoods[i].sort { $0.distance == $1.distance ? $0.index < $1.index : $0.distance < $1.distance }
+        }
+        var shortlisted: [Int] = []
+        // Give every retained basin refinement slots even when one basin contains a dense room.
+        for depth in 0..<(neighborhoods.map(\.count).max() ?? 0) {
+            for neighborhood in neighborhoods where depth < neighborhood.count {
+                shortlisted.append(neighborhood[depth].index)
+                if shortlisted.count == limit { return shortlisted.sorted().map { endpoints[$0] } }
             }
         }
-        guard let best = errors.indices.min(by: { errors[$0] < errors[$1] }), errors[best] <= Self.maximumErrorUT else { return nil }
-        let winner = endpoints[best]
-        let runnerUp = errors.indices.lazy.filter { errors[$0].isFinite && endpoints[$0].distance(to: winner) >= Self.separationCm }
-            .map { errors[$0] }.min()
-        guard let runnerUp, runnerUp - errors[best] >= Self.minimumMarginUT else { return nil }
-        return winner
+        return shortlisted.sorted().map { endpoints[$0] }
     }
 
     private func error(at endpoint: Point2, offsets: [Point2], features: [MagneticFeature], field: MagneticFieldMap,
