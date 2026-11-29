@@ -2,6 +2,7 @@ import csv
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import sys
 import unittest
 from unittest.mock import patch
@@ -25,6 +26,14 @@ def trial(ref=None, mode="cold", start=0):
 
 
 class ColdStartScoringTests(unittest.TestCase):
+    def test_handoff_filter_estimate_does_not_count_as_a_public_fix(self):
+        scored = replay.score_trial(trial(), [replay.Update(10000, None, sequence_handoff=True,
+                                                            filter_estimate=(1000, 0))], lambda _: True)
+        self.assertTrue(scored["sequence_handoff_at10"])
+        self.assertTrue(scored["handoff_estimate_within1m_at10"])
+        self.assertFalse(scored["within1m_at10"])
+        self.assertTrue(scored["nofix10"])
+
     def test_exact_arc_length_uses_past_state_and_includes_endpoint_wrong(self):
         ref = replay.Reference([(0, 0.0, 0.0), (10000, 995.0, 0.0), (10100, 1015.0, 0.0),
                                 (20000, 1999.0, 0.0), (20100, 2019.0, 0.0)])
@@ -111,6 +120,45 @@ class ColdStartScoringTests(unittest.TestCase):
 
 
 class GeometryAndWorkflowTests(unittest.TestCase):
+    def test_sealed_office_uses_only_frozen_members_and_full_map(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            site = root / "private" / "site-abc123"
+            site.mkdir(parents=True)
+            map_path = site / "map.json"
+            map_path.write_text("{}")
+            (site.parent / "manifest.json").write_text(json.dumps([{
+                "label": site.name, "build": ["training", "later"], "office": ["sealed", "exploration"]
+            }]))
+            args = SimpleNamespace(work=root, office_site=site.name, sealed_office_builds=["training"],
+                                   sealed_office_sessions=["sealed"])
+            mask = object()
+            with patch.object(replay, "private_mask", return_value=(mask, "approved")):
+                [cohort] = list(replay.discover(args))
+            self.assertEqual(cohort.map_path, map_path)
+            self.assertIs(cohort.mask, mask)
+            self.assertEqual(cohort.build, (site / "build" / "training",))
+            self.assertEqual(cohort.tests, (site / "office" / "sealed",))
+
+    def test_sealed_office_does_not_fall_back_to_exploration(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "eval"
+            binary.touch()
+            split = root / "sealed.json"
+            split.write_text(json.dumps({"build": ["training"], "test": ["sealed"]}))
+            report = root / "report.json"
+            args = ["--work", str(root), "--eval", str(binary), "--out", str(report),
+                    "--sealed-office-manifest", str(split), "--office-corridor", str(root / "mask.json")]
+            with patch.object(replay, "evaluator") as evaluator:
+                self.assertEqual(replay.main(args), 1)
+                evaluator.assert_not_called()
+            result = json.loads(report.read_text())
+            self.assertEqual(result["stage"], "sealed_office")
+            self.assertEqual(len(result["sealed_office_manifest_sha256"]), 64)
+            self.assertEqual([item["reason"] for item in result["cohorts"]], ["prepared_sealed_office_missing"])
+            self.assertEqual(len(result["sealed_missing_metrics"]), 4)
+
     def test_corridor_clips_segment_that_crosses_gap_despite_inside_endpoints(self):
         mask = replay.CorridorMask([[rectangle("a", 0, -50, 1000, 50)], [rectangle("b", 2000, -50, 3000, 50)]])
         ref = replay.Reference([(0, 500.0, 0.0), (100, 2500.0, 0.0)])

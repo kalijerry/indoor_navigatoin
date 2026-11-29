@@ -7,7 +7,7 @@ import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import hmac
 import json
@@ -130,6 +130,8 @@ class Update:
     position: POINT | None
     reset: bool = False
     candidates: tuple[POINT, ...] = ()
+    sequence_handoff: bool | None = None
+    filter_estimate: POINT | None = None
 
 
 def distribution(values):
@@ -152,13 +154,19 @@ def load_track(path):
             reset = row["forced_reset"]
             if state not in ("0", "1") or reset not in ("0", "1"):
                 raise ValueError("invalid publication state")
-            position = (float(row["est_x"]), float(row["est_y"])) if state == "1" else None
-            if position and not all(map(math.isfinite, position)):
-                raise ValueError("invalid published position")
+            handoff = row.get("sequence_handoff")
+            if handoff not in (None, "0", "1"):
+                raise ValueError("invalid handoff state")
+            estimate = None
+            if state == "1" or (handoff == "1" and row["est_x"] and row["est_y"]):
+                estimate = (float(row["est_x"]), float(row["est_y"]))
+                if not all(map(math.isfinite, estimate)):
+                    raise ValueError("invalid filter estimate")
             candidates = tuple(tuple(map(float, pair.split(":"))) for pair in
                                (row.get("sequence_candidates") or "").split("|") if pair)
             groups[row["session"], int(row["run"])].append(Update(
-                int(row["t_ms"]), position, reset == "1", candidates))
+                int(row["t_ms"]), estimate if state == "1" else None, reset == "1", candidates,
+                None if handoff is None else handoff == "1", estimate))
     if any(any(a.t_ms > b.t_ms for a, b in zip(rows, rows[1:])) for rows in groups.values()):
         raise ValueError("unordered evaluator track")
     return groups
@@ -225,13 +233,19 @@ def score_trial(trial, updates, has_support):
         result[f"nofix{horizon}"] = None
         if eligible:
             t, point = target
+            i = bisect_right(times, t) - 1
+            current = updates[i] if i >= 0 and times[i] >= max(start, t - MAX_STATE_AGE_MS) else None
             if trial.mode == "cold":
-                i = bisect_right(times, t) - 1
-                candidates = updates[i].candidates if i >= 0 and 0 <= t - times[i] <= MAX_STATE_AGE_MS else ()
+                candidates = current.candidates if current else ()
                 result[f"sequence_available{horizon}"] = bool(candidates)
                 for k in (1, 3, 5):
                     result[f"sequence_top{k}_at{horizon}"] = any(
                         math.dist(candidate, point) <= 300 for candidate in candidates[:k])
+            if current and current.sequence_handoff is not None:
+                result[f"sequence_handoff_at{horizon}"] = current.sequence_handoff
+                result[f"handoff_estimate_within1m_at{horizon}"] = (
+                    current.filter_estimate is not None and math.dist(current.filter_estimate, point) <= 100
+                ) if current.sequence_handoff else None
             position = active_at(updates, times, t, start)
             error = math.dist(point, position) / 100 if position is not None else None
             result[f"active{horizon}"] = position is not None
@@ -663,8 +677,10 @@ def write_trial(trial, directory):
 
 
 def rate(rows, field):
-    values = [row[field] for row in rows if row.get(field) is not None]
-    return {"n": len(values), "count": sum(values), "share": sum(values) / len(values) if values else None}
+    eligible = [row for row in rows if row.get(field) is not None]
+    count = sum(row[field] for row in eligible)
+    return {"n": len(eligible), "count": count, "share": count / len(eligible) if eligible else None,
+            "sessions": len({row["session"] for row in eligible})}
 
 
 def first_fix_km(rows):
@@ -695,6 +711,10 @@ def summarize_acquisition(rows):
             }
         data[f"eligible{horizon}"] = sum(row[f"eligible{horizon}"] for row in rows)
         data[f"inactive_at{horizon}"] = sum(row[f"active{horizon}"] is False for row in rows)
+        for name in ("sequence_handoff_at", "handoff_estimate_within1m_at"):
+            field = f"{name}{horizon}"
+            if any(field in row for row in rows):
+                data[field] = rate(rows, field)
         for name in ("unique", "wrong", "nofix", "within1m_at", "within2m_at"):
             field = f"{name}{horizon}"
             data[field] = rate(rows, field)
@@ -743,7 +763,9 @@ def evaluate_acquisition(before, after, mode):
             summary[arm]["reacquired"] = sum(row["first_fix_m"] is not None for row in rows)
             summary[arm]["first_reacquired_within3m"] = sum(
                 row["first_fix_error_m"] is not None and row["first_fix_error_m"] <= 3 for row in rows)
-    summary["paired_session_bootstrap"] = {field: paired_interval(pairs, field) for field in ("unique10", "wrong20", "nofix10")}
+    summary["paired_session_bootstrap"] = {
+        field: paired_interval(pairs, field) for field in ("within1m_at10", "unique10", "wrong20", "nofix10")
+    }
     return summary
 
 
@@ -818,6 +840,30 @@ def private_mask(args, label, map_path):
 
 
 def discover(args):
+    if args.sealed_office_sessions is not None:
+        base = args.work / "private"
+        label = args.office_site
+        path = base / label
+        manifest = base / "manifest.json"
+        site = next((item for item in read_json(manifest) if item.get("label") == label), None) if manifest.is_file() else None
+        name = f"private/{label}/sealed-companion"
+        source = "synchronized_arkit_companion"
+        map_path = path / "map.json"
+        if site is None or not map_path.is_file():
+            yield Cohort(name, source, map_path, (), (), unavailable="prepared_sealed_office_missing")
+            return
+        available_builds = set(members(site, "build"))
+        builds = args.sealed_office_builds
+        available = set(members(site, "office"))
+        selected = args.sealed_office_sessions
+        if not set(builds) <= available_builds or set(selected) & available_builds or not set(selected) <= available:
+            yield Cohort(name, source, map_path, (), (), unavailable="invalid_sealed_office_split")
+            return
+        mask, mask_source = private_mask(args, label, map_path)
+        yield Cohort(name, source, map_path, tuple(path / "build" / n for n in builds),
+                     tuple(path / "office" / n for n in selected), mask, mask_source,
+                     unavailable=None if mask is not None else mask_source or "no_corridor_mask")
+        return
     base = args.work / "public" / "ilc-imu"
     manifest = base / "manifest.json"
     if manifest.is_file() and (base / "map.json").is_file():
@@ -862,7 +908,7 @@ def discover(args):
                              tuple(other for other in build if other != path), (path,), mask, source)
         blind = tuple(base / label / "office" / name for name in members(site, "office")
                       if name not in {path.name for path in build})
-        if blind:
+        if blind and args.include_office_companion:
             yield Cohort(f"private/{label}/companion", "synchronized_arkit_companion", map_path, build, blind, mask, source)
         if not surveyed and not blind:
             yield Cohort(f"private/{label}/corridor", "anchor_aligned_arkit", map_path, build, (), mask, source,
@@ -923,27 +969,36 @@ def run_cohort(args, cohort, temp):
             result[mode] = {"status": "unavailable", "reason": "no_eligible_windows"}
             continue
         variants = replay_mode(args, cohort, current, mode, temp)
-        plans = {trial.name: tuple(tracking_plan(trial, geometry)) for trial in current} if mode == "tracking" else {}
+        strata = TRACK_STRATA if mode == "tracking" else ("turn",) if mode == "cold" else ()
+        plans = {trial.name: tuple(tracking_plan(trial, geometry)) for trial in current} if strata else {}
         scored = []
+        tracking = []
         for arm, (updates, has_support) in zip(ARMS, variants):
             aggregate = defaultdict(list)
+            contributing = defaultdict(set)
             rows = []
             for trial in current:
                 for seed in range(1, args.seeds + 1):
-                    original = [Update(item.t_ms - trial.offset, item.position, item.reset, item.candidates) for item in updates[trial.name, seed]]
-                    if mode == "tracking":
-                        for stratum, values in tracking_scores(plans[trial.name], trial, original).items():
+                    original = [replace(item, t_ms=item.t_ms - trial.offset) for item in updates[trial.name, seed]]
+                    if strata:
+                        samples = tracking_scores(plans[trial.name], trial, original)
+                        for stratum in strata:
+                            values = samples[stratum]
                             aggregate[stratum].extend(values)
-                    else:
+                            if values:
+                                contributing[stratum].add(trial.session.label)
+                    if mode != "tracking":
                         rows.append({**score_trial(trial, original, has_support), "seed": seed, "arm": arm})
-            scored.append(aggregate if mode == "tracking" else rows)
+            scored.append(rows)
+            tracking.append({stratum: {**tracking_metrics(aggregate[stratum]), "sessions": len(contributing[stratum])}
+                             for stratum in strata})
             result["attempts"].extend(rows)
-        if mode == "tracking":
-            for stratum in TRACK_STRATA:
-                baseline, candidate = (tracking_metrics(arm[stratum]) for arm in scored)
-                result["tracking"][stratum] = {"existing": baseline, "candidate": candidate,
-                                               **tracking_gate(baseline, candidate, baseline["points"])}
-        else:
+        for stratum in strata:
+            baseline, candidate = (arm[stratum] for arm in tracking)
+            key = f"cold_{stratum}" if mode == "cold" else stratum
+            result["tracking"][key] = {"existing": baseline, "candidate": candidate,
+                                       **tracking_gate(baseline, candidate, baseline["points"])}
+        if mode != "tracking":
             result[mode] = evaluate_acquisition(*scored, mode)
     return result
 
@@ -969,7 +1024,7 @@ def main(argv=None):
     parser.add_argument("--work", type=Path, required=True, help="prepared Lab datasets")
     parser.add_argument("--eval", type=Path, required=True, help="hpass-eval with acceptance track support")
     parser.add_argument("--out", type=Path, required=True, help="aggregate and pseudonymous window JSON")
-    parser.add_argument("--candidate-sequence", choices=("1", "2"), default="1")
+    parser.add_argument("--candidate-sequence", choices=("1", "2", "3"), default="1")
     parser.add_argument("--tier", choices=("pr", "nightly"), default="pr")
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--max-starts-per-session", type=int, help="per mode, 0 runs the full 2 m lattice")
@@ -977,11 +1032,30 @@ def main(argv=None):
     parser.add_argument("--all-office-survey-folds", action="store_true", help="run every survey fold of --office-site only")
     parser.add_argument("--office-site", default="site-f54b0f", help="prepared site label for explicit GeoJSON")
     parser.add_argument("--office-corridor", type=Path, help="office corridor GeoJSON in map centimeters")
+    companion = parser.add_mutually_exclusive_group()
+    companion.add_argument("--include-office-companion", action="store_true", help="also score unsealed companion sessions for exploration")
+    companion.add_argument("--sealed-office-manifest", type=Path, help="JSON with frozen 'build' and 'test' arrays of prepared session names")
     parser.add_argument("--only", help="evaluate cohorts whose label contains this string")
     parser.add_argument("--eval-timeout-s", type=int, default=1800)
     parser.add_argument("--require-public", action="store_true", help="fail on missing or incomplete public replay infrastructure")
     parser.add_argument("--fail-on-regression", action="store_true", help="fail for tracked regressions or incomplete required public run")
     args = parser.parse_args(argv)
+    args.sealed_office_sessions = None
+    if args.sealed_office_manifest is not None:
+        if args.office_corridor is None or args.only is not None or args.require_public:
+            parser.error("sealed office replay requires an approved corridor and runs only the frozen office split")
+        try:
+            serialized = args.sealed_office_manifest.read_bytes()
+            data = json.loads(serialized)
+            if not isinstance(data, dict) or any(not isinstance(data.get(key), list) for key in ("build", "test")):
+                raise ValueError("manifest must have build and test arrays")
+            builds, selected = (members(data, key) for key in ("build", "test"))
+            if not builds or not selected or len(builds) != len(data["build"]) or len(selected) != len(data["test"]):
+                raise ValueError("invalid sealed membership")
+            args.sealed_office_builds, args.sealed_office_sessions = builds, selected
+            args.sealed_office_hash = hashlib.sha256(serialized).hexdigest()
+        except (OSError, TypeError, ValueError) as exc:
+            parser.error(f"invalid sealed office manifest ({type(exc).__name__})")
     if args.seeds <= 0 or args.eval_timeout_s <= 0 or (args.max_starts_per_session is not None and args.max_starts_per_session < 0):
         parser.error("use positive seeds and timeout, and a nonnegative start cap")
     if not args.eval.is_file():
@@ -989,9 +1063,12 @@ def main(argv=None):
     args.eval = args.eval.resolve()
     args.limit = args.max_starts_per_session if args.max_starts_per_session is not None else (2 if args.tier == "pr" else 6)
     report = {"version": 1, "tier": args.tier, "seeds": args.seeds, "start_spacing_m": START_SPACING_CM / 100,
+              "stage": "sealed_office" if args.sealed_office_sessions is not None else "exploratory",
               "max_starts_per_session_per_mode": args.limit, "paired_arms": ARMS, "candidate_sequence": args.candidate_sequence,
               "state_max_age_ms": MAX_STATE_AGE_MS, "reference_max_gap_ms": MAX_REF_GAP_MS,
               "recovery_lead_ms": LOSS_MODES, "cohorts": []}
+    if args.sealed_office_sessions is not None:
+        report["sealed_office_manifest_sha256"] = args.sealed_office_hash
     for cohort in discover(args):
         if args.only and args.only not in cohort.label:
             continue
@@ -1010,6 +1087,20 @@ def main(argv=None):
     report["tracking_regressions"] = regressions
     report["failed_cohorts"] = failed
     report["private_corridor_site_summaries"] = private_summaries(report["cohorts"])
+    sealed_incomplete = False
+    if args.sealed_office_sessions is not None:
+        entry = report["cohorts"][0]
+        cold = entry.get("cold", {}).get("existing", {})
+        recovery = entry.get("recovery_controlled", {}).get("existing", {})
+        turning = entry.get("tracking", {}).get("cold_turn", {})
+        missing = [label for label, present in (
+            ("cold_within1m_at10", cold.get("within1m_at10", {}).get("n")),
+            ("cold_wrong20", cold.get("wrong20", {}).get("n")),
+            ("controlled_recovery_within1m_at10", recovery.get("within1m_at10", {}).get("n")),
+            ("cold_turn_tracking", turning.get("status") in ("within_tolerance", "regression")),
+        ) if not present]
+        report["sealed_missing_metrics"] = missing
+        sealed_incomplete = bool(missing)
     args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     public_complete = any(entry["cohort"] == "public/ilc-imu" and entry["status"] == "completed"
                           and entry.get("cold", {}).get("all_attempts", 0)
@@ -1017,7 +1108,7 @@ def main(argv=None):
                           and entry.get("recovery_controlled", {}).get("all_injected_attempts", 0)
                           and entry.get("tracking", {}).get("all", {}).get("existing", {}).get("points", 0)
                           for entry in report["cohorts"])
-    return int(not report["cohorts"] or (args.require_public and not public_complete)
+    return int(not report["cohorts"] or sealed_incomplete or (args.require_public and not public_complete)
                or (args.fail_on_regression and bool(regressions or failed)))
 
 

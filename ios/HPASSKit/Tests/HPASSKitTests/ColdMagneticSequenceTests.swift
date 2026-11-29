@@ -86,4 +86,82 @@ final class ColdMagneticSequenceTests: XCTestCase {
         XCTAssertGreaterThan(localizer.weightedSpread().spreadCm, 300)
         XCTAssertTrue(localizer.headingBiasHistogram().allSatisfy { $0 > 0.03 })
     }
+
+    func testHandoffPreservesAliasedModesAndProjectsPoseToCurrentOdometry() {
+        let map = field(alias: true)
+        var sequence = observations(from: map)
+        sequence.collectRanking = true
+        sequence.observe(delta: Point2(0, 45), feature: nil)
+        let proposals = sequence.proposals(field: map, endpoints: [end, other], walkable: nil, rooms: nil)
+            .sorted { $0.candidate.endpoint.y < $1.candidate.endpoint.y }
+        XCTAssertEqual(proposals.count, 2)
+        for (proposal, endpoint) in zip(proposals, [end, other]) {
+            XCTAssertEqual(proposal.candidate.endpoint, endpoint)
+            XCTAssertEqual(proposal.position.x, endpoint.x + 45, accuracy: 0.01)
+            XCTAssertEqual(proposal.position.y, endpoint.y, accuracy: 0.01)
+            XCTAssertEqual(proposal.candidate.headingRad, 3 * .pi / 2, accuracy: 0.01)
+            XCTAssertEqual(proposal.candidate.scale, 1, accuracy: 0.01)
+            XCTAssertEqual(proposal.offset.vertical, 13, accuracy: 0.01)
+        }
+        sequence.observe(delta: Point2(0, 40), feature: nil)
+        XCTAssertTrue(sequence.proposals(field: map, endpoints: [end, other], walkable: nil, rooms: nil).isEmpty)
+    }
+
+    func testHandoffKeepsTheTurnInTheRelativePath() throws {
+        let path = [
+            Point2(150, 150), Point2(250, 150), Point2(350, 150), Point2(450, 150),
+            Point2(450, 250), Point2(450, 350), Point2(450, 450), Point2(450, 550)
+        ]
+        let cells: [MagneticFeature?] = (0..<64).map { index in
+            MagneticFeature(total: 50, vertical: 27 + Double(index * 13 % 17),
+                            horizontal: 18 + Double(index * 7 % 11))
+        }
+        let sigma = MagneticFeature(total: 1, vertical: 1, horizontal: 1)
+        let map = MagneticFieldMap(widthCm: 800, heightCm: 800, cellCm: 100, cells: cells,
+                                   sigmas: Array(repeating: sigma, count: cells.count))
+        var sequence = ColdMagneticSequence()
+        sequence.collectRanking = true
+        var previous = path[0]
+        for point in path {
+            let delta = point - previous
+            sequence.observe(delta: Point2(-delta.y, delta.x), feature: map.sample(at: point)?.mean)
+            previous = point
+        }
+        let endpoint = try XCTUnwrap(path.last)
+        let proposal = try XCTUnwrap(sequence.proposals(field: map, endpoints: [endpoint, Point2(650, 650)],
+                                                        walkable: nil, rooms: nil).first)
+        XCTAssertEqual(proposal.position, endpoint)
+        XCTAssertEqual(proposal.candidate.headingRad, 3 * .pi / 2, accuracy: 0.01)
+        XCTAssertEqual(proposal.candidate.errorUT, 0, accuracy: 0.01)
+    }
+
+    func testParticleHandoffWaitsForFreshObservationsAndRepeatsAfterGlobalReset() {
+        let map = field()
+        var config = MagneticConfig()
+        config.coldSequenceHandoff = true
+        config.coldStartParticleCount = 360
+        config.particleCount = 120
+        config.coldMinPathCm = 600
+        config.hybridOffset = true
+        config.roughenCm = 10
+        let localizer = MagneticLocalizer(field: map, config: config, seed: 23)
+        let offset = MagneticFeature(total: 3, vertical: 13, horizontal: -9)
+        for trial in 0..<2 {
+            for i in 0...11 {
+                let point = Point2(150 + Double(i) * 100, 50)
+                let feature = map.sample(at: point)!.mean + offset
+                // Past the first sequence-ready window, reused readings cannot confirm it.
+                localizer.step(delta: Point2(0, i == 0 ? 0 : 100), feature: feature, magneticReadingFresh: i != 7)
+                XCTAssertEqual(localizer.sequenceHandoffOccurred, i >= 6, "trial \(trial), step \(i)")
+                if i < 9 { XCTAssertFalse(localizer.isConverged, "trial \(trial), step \(i)") }
+            }
+            XCTAssertTrue(localizer.isConverged, "trial \(trial)")
+            XCTAssertLessThan(localizer.estimate().position.distance(to: Point2(1_250, 50)), 100)
+            localizer.declareLost()
+            XCTAssertFalse(localizer.sequenceHandoffOccurred)
+            XCTAssertFalse(localizer.isConverged)
+            XCTAssertEqual(localizer.searchPathCm, 0)
+            XCTAssertGreaterThan(localizer.weightedSpread().spreadCm, 300)
+        }
+    }
 }

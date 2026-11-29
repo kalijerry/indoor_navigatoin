@@ -37,6 +37,11 @@ on:
       only:
         description: "只跑 id 含这个字符串的场景（留空 = 全部）"
         required: false
+      cold_candidate:
+        description: "冷启动对照候选（仅用于 cold-start）"
+        type: choice
+        options: ["1", "2", "3"]
+        default: "3"
       update_baseline:
         description: "把这次结果提成新基线（推一个分支并尝试开 PR）"
         type: boolean
@@ -177,11 +182,13 @@ jobs:
 
       - name: Replay cold-start and loss recovery
         if: steps.cold_start_changes.outputs.replay == 'true' || (github.event_name == 'workflow_dispatch' && inputs.only == 'cold-start')
+        env:
+          COLD_CANDIDATE: ${{ inputs.cold_candidate || '3' }}
         run: |
           set +e
           python3 tools/lab/cold_start_replay.py --work "$WORK" \
             --eval ios/HPASSKit/.build/release/hpass-eval --tier "$TIER" --out cold-start-replay.json \
-            --require-public --all-office-survey-folds --candidate-sequence 2 \
+            --require-public --all-office-survey-folds --candidate-sequence "$COLD_CANDIDATE" \
             --office-corridor tools/lab/office-corridor-mask.geojson
           status=$?
           set -e

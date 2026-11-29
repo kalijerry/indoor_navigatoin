@@ -233,6 +233,7 @@ public enum SessionEvaluator {
         public var published = false
         public var forcedReset = false
         public var sequenceCandidates: [Point2] = []
+        public var sequenceHandoff = false
         /// 估计的房间（打开 reportRoom 时）和房间置信度
         public var roomId: String? = nil
         public var roomMass: Double = 0
@@ -510,6 +511,7 @@ public enum SessionEvaluator {
                                 carryMode: fusion?.carryMode ?? .unknown, frozen: sh.localizer.stationaryFrozen, odometry: odometry)
             tp.confidence = e?.confidence
             tp.sequenceCandidates = sh.localizer.sequenceDiagnostics()
+            tp.sequenceHandoff = sh.localizer.sequenceHandoffOccurred
             if Self.trackDiagnostics {
                 let ws = sh.localizer.weightedSpread(), ss = sh.localizer.scaleStatistics()
                 tp.spreadCm = ws.spreadCm
