@@ -200,6 +200,10 @@ from them.
 
 ---
 
+## License
+
+Proprietary. Copyright (c) 2026 Dawei Zhang. All rights reserved. See [LICENSE](LICENSE).
+
 ## 中文说明
 
 HPASS 是只用手机、不装硬件的室内定位与导航系统，全部自研。核心是**地磁指纹 + 惯导（PDR）+ 地图墙体约束**的粒子滤波；
@@ -236,3 +240,7 @@ Android：`cd android && ./gradlew assembleDebug`；Python 工具：`python -m u
 ### 图标
 
 原创：红白双色的导航箭头，形似指南针针头（地磁 + 导航），背后是淡淡的磁场同心圈。源文件在 `docs/assets/`，iOS 和 Android 的图标都由它导出。
+
+### 许可证
+
+专有软件，版权归 Dawei Zhang 所有，保留所有权利；未经书面授权不得使用、复制、修改或分发。见 [LICENSE](LICENSE)。
