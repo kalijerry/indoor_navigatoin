@@ -77,3 +77,16 @@ npx wrangler dev        # http://localhost:8787
 | PUT/GET | `/api/packages/<地图编号>` | 地图包（App 打包：地图 + 磁场 + 蓝牙 + 视觉特征地图，zlib 压缩）；上传头 `X-Map-Name`（URL 编码）、`X-Map-Kind`、`X-Map-Version`（毫秒），比云端旧的版本返回 409 |
 
 所有接口都要口令：`Authorization: Bearer <TOKEN>`，WebSocket 用 `?token=`。没配 TOKEN 时全部拒绝。
+
+### 只读口令（给外部工具 / agent）
+
+可以另加只读口令：Worker secret 名字是 `READ_TOKEN_<名字>`（比如 `READ_TOKEN_AGENT`），每个 secret 一个口令，至少 16 个字符。
+只读口令只能 `GET`/`HEAD` `/api/…` 下的数据（会话、地图、地图包、报告、分段、配置、日志）；不能写、不能连 WebSocket、不能看 `/api/builds` 安装包，其余返回 403。
+主口令 `TOKEN` 不受影响。部署（`wrangler deploy`）不会动这些 secret。
+
+```bash
+openssl rand -hex 32                              # 在自己电脑上生成口令，别发到聊天里
+npx wrangler secret put READ_TOKEN_AGENT          # 粘贴进去；或 Cloudflare 后台 Workers → hpass-telemetry → Settings → Variables and Secrets → Add（类型 Secret）
+npx wrangler secret delete READ_TOKEN_AGENT       # 吊销：只影响这一个
+```
+

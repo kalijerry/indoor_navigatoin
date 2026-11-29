@@ -175,4 +175,4 @@ jobs:
           node --check /tmp/dash.js
       - name: Test route-vector diagnostics
         working-directory: server/telemetry
-        run: node --test test/routes-vector.test.mjs
+        run: node --test test/routes-vector.test.mjs test/read-token.test.mjs

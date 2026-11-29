@@ -15,6 +15,7 @@
 //                                    不可猜链接代替；签名只在登录后的 /api/builds 列表里给出）
 //
 // 鉴权：所有接口都要口令（secret TOKEN），放在 Authorization: Bearer … 或 ?token=…（WebSocket 用后者）。
+//       另可加只读口令（secret READ_TOKEN_<名字>，可多个、各自吊销），只能 GET /api/…（不含 /api/builds），见 README。
 
 import { Hub } from "./hub.js";
 import DASHBOARD from "./dashboard.html";
@@ -25,15 +26,35 @@ export { Hub };
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
 
-function authorized(request, env, url) {
-  if (!env.TOKEN) return false; // 没配口令就全部拒绝，防止裸奔
+// 定长比较
+function sameToken(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// 返回 "full"（主口令 TOKEN）、"read"（只读口令）或 null。
+// 只读口令：Worker secret 名字是 READ_TOKEN 或 READ_TOKEN_<随便>（如 READ_TOKEN_AGENT），每个一个口令，
+// 删掉那个 secret 就单独吊销，不影响主口令和别的只读口令。
+function authorize(request, env, url) {
+  if (!env.TOKEN) return null; // 没配口令就全部拒绝，防止裸奔
   const h = request.headers.get("authorization") || "";
   const t = h.startsWith("Bearer ") ? h.slice(7) : url.searchParams.get("token");
-  if (!t || t.length !== env.TOKEN.length) return false;
-  // 定长比较
-  let diff = 0;
-  for (let i = 0; i < t.length; i++) diff |= t.charCodeAt(i) ^ env.TOKEN.charCodeAt(i);
-  return diff === 0;
+  if (!t) return null;
+  if (sameToken(t, env.TOKEN)) return "full";
+  for (const [k, v] of Object.entries(env)) {
+    if (/^READ_TOKEN(_[A-Za-z0-9_]+)?$/.test(k) && typeof v === "string" && v.length >= 16 && sameToken(t, v)) return "read";
+  }
+  return null;
+}
+
+// 只读口令能做的：GET/HEAD 采集会话、地图、报告、分段、配置、日志、包。
+// 不能：任何写（PUT/POST/DELETE）、WebSocket（设备端能往里发）、安装包（/api/builds 会给出安装链接）。
+function readAllowed(request, path) {
+  if (request.method !== "GET" && request.method !== "HEAD") return false;
+  if (path === "/ws" || path.startsWith("/api/builds")) return false;
+  return path.startsWith("/api/");
 }
 
 const safeName = (s) => /^[A-Za-z0-9._\-]{1,120}$/.test(s);
@@ -111,7 +132,9 @@ export default {
       return new Response(plist, { headers: { "content-type": "application/xml; charset=utf-8" } });
     }
 
-    if (!authorized(request, env, url)) return json({ error: "口令不对" }, 401);
+    const role = authorize(request, env, url);
+    if (!role) return json({ error: "口令不对" }, 401);
+    if (role === "read" && !readAllowed(request, path)) return json({ error: "只读口令不能做这个" }, 403);
 
     // WebSocket → Hub（全局一个实例）
     if (path === "/ws") {
