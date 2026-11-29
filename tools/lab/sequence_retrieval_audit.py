@@ -81,14 +81,16 @@ def score_query(audit, truth, supported):
     }
 
 
+def public_alias(cohort, source_id):
+    return "route-" + hmac.new(b"cold-replay-v1", f"{cohort.label}/{source_id}".encode(), hashlib.sha256).hexdigest()[:12]
+
+
 def frozen_trials(args, cohort, temp):
     sessions, _ = replay.session_references(args, cohort, temp)
     map_data = replay.map_root(cohort.map_path)
     bounds = (float(map_data["width"]), float(map_data["height"]))
     # Freeze the public route aliases independently of any environment-specific private salt.
-    aliases = {session.directory.name: "route-" + hmac.new(
-        b"cold-replay-v1", f"{cohort.label}/{session.directory.name}".encode(), hashlib.sha256
-    ).hexdigest()[:12] for session in sessions}
+    aliases = {session.directory.name: public_alias(cohort, session.directory.name) for session in sessions}
     return {
         trial_name: replay.Trial(trial_name, session, reference, mode, start, end)
         for session in sessions
@@ -97,20 +99,21 @@ def frozen_trials(args, cohort, temp):
     }
 
 
-def capture(args, cohort, trials, temp, *, lossless_field=False):
+def capture(args, cohort, trials, temp, *, lossless_field=False, legacy_ilc_rooms=True, minimum_distance_cm=0):
     audit_path, field_path = temp / "audit.json", temp / "field.json"
     directories = []
     for name, trial in sorted(trials.items()):
         path = temp / name
         replay.write_trial(trial, path)
         directories.append(path)
+    distance_flags = ["--sequence-audit-min-cm", str(minimum_distance_cm)] if minimum_distance_cm else []
     replay.evaluator(args, [
         "--map", str(cohort.map_path), "--build", ",".join(map(str, cohort.build)),
         "--test", ",".join(map(str, directories)), "--map-build", "fusion",
         "--blind-track", "--cold-sequence", "0", "--runs", "1",
         "--sequence-audit-out", str(audit_path),
         "--sequence-audit-field-out" if lossless_field else "--field-out", str(field_path),
-        *replay.BASIC_FLAGS, *replay.geometry_flags(cohort, legacy_ilc_rooms=True),
+        *replay.BASIC_FLAGS, *replay.geometry_flags(cohort, legacy_ilc_rooms=legacy_ilc_rooms), *distance_flags,
     ])
     data = audit_path.read_bytes()
     entries = {entry["session"]: entry for entry in json.loads(data)}

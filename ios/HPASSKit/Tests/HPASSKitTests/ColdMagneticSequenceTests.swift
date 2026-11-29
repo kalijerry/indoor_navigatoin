@@ -267,6 +267,51 @@ final class ColdMagneticSequenceTests: XCTestCase {
         XCTAssertEqual(auditCells.first, [feature.total, feature.vertical, feature.horizontal])
     }
 
+    func testOffsetAuditScoresBothLossesOnTheSameFeasiblePoses() throws {
+        let original = field(alias: true)
+        let cells = original.cells.enumerated().map { index, value in
+            index / original.cols == 6 ? value.map { $0 + MagneticFeature(total: 0, vertical: 12, horizontal: -8) } : value
+        }
+        let map = MagneticFieldMap(widthCm: original.widthCm, heightCm: original.heightCm, cellCm: original.cellCm,
+                                   cells: cells, sigmas: original.sigmas)
+        let samples = try (0...8).map { i -> SequenceRetrievalAudit.Sample in
+            let feature = try XCTUnwrap(original.sample(at: Point2(250 + Double(i) * 100, 50))).mean
+            return .init(position: Point2(0, Double(i) * 100), distanceCm: Double(i) * 100, vertical: feature.vertical,
+                         horizontal: feature.horizontal, motionMs: Int64(i * 500 + 100), magneticMs: Int64(i * 500 + 80))
+        }
+        let request = SequenceOffsetAudit.Request(tauVerticalUT: 5, tauHorizontalUT: 5,
+                                                  windows: [.init(id: "aliases", samples: samples)])
+        let result = try XCTUnwrap(SequenceOffsetAudit.evaluate(request, field: map, walkable: nil).first)
+        XCTAssertTrue(result.passesVariationGate)
+        XCTAssertGreaterThan(result.feasiblePoses, 0)
+        XCTAssertEqual(result.centered.endpoints, result.shrinkage.endpoints)
+        XCTAssertEqual(result.centered.poses, result.shrinkage.poses)
+        XCTAssertEqual(result.centered.errorsUT.map { $0 == nil }, result.shrinkage.errorsUT.map { $0 == nil })
+        let trueIndex = try XCTUnwrap(result.centered.endpoints.firstIndex(of: end))
+        let aliasIndex = try XCTUnwrap(result.centered.endpoints.firstIndex(of: other))
+        XCTAssertEqual(try XCTUnwrap(result.centered.errorsUT[trueIndex]), 0, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(result.centered.errorsUT[aliasIndex]), 0, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(result.shrinkage.errorsUT[trueIndex]), 0, accuracy: 0.001)
+        XCTAssertGreaterThan(try XCTUnwrap(result.shrinkage.errorsUT[aliasIndex]), 3)
+        XCTAssertEqual(result.shrinkage.topFive.first, end)
+    }
+
+    func testAuditMinimumDistanceStillCapturesFlatFirstReadyWindow() throws {
+        let map = field()
+        let localizer = MagneticLocalizer(field: map)
+        localizer.coldSequenceDiagnostics = true
+        let flat = MagneticFeature(total: 50, vertical: 25, horizontal: 26)
+        for i in 0...8 {
+            localizer.step(delta: Point2(i == 0 ? 0 : 100, 0), feature: flat)
+        }
+        XCTAssertNotNil(localizer.sequenceAudit())
+        XCTAssertNil(localizer.sequenceAudit(minimumDistanceCm: 900))
+        localizer.step(delta: Point2(100, 0), feature: flat)
+        let first = try XCTUnwrap(localizer.sequenceAudit(minimumDistanceCm: 900))
+        XCTAssertEqual(first.distanceCm, 900)
+        XCTAssertEqual(first.exhaustive.poses, 0)
+    }
+
     func testBoundedLargeMapRetrievalRecallsTwoRemoteAliasesComparedWithExhaustive() {
         compareLargeMapRetrieval(cellOffset: 0, heading: 0)
     }

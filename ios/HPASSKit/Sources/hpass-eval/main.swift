@@ -11,8 +11,10 @@ import HPASSKit
 //   --start-heading truth|unknown 已知起点（--oracle-start）的起步朝向：真值前 1.5 m 方向（默认）/ 整圆撒开
 //   --track-out track.csv         每个运动节拍一行估计 + 参考（tools/lab/office_metrics.py 用）
 //   --sequence-audit-out audit.json  盲测首个就绪地磁窗口的限额检索和离线穷举
+//   --sequence-audit-min-cm cm  只在指定累积惯导路程后取首个就绪窗口
 //   --sequence-audit-field-out field.json  审计专用的全精度地磁图
 //   --sequence-geometry-in windows.json --sequence-geometry-out scores.json  离线形状对照，地图须含 magField
+//   --sequence-offset-audit-in windows.json --sequence-offset-audit-out scores.json  离线固定整图位姿的偏移先验对照
 //   --magnetic-waypoint-in timestamps.json --magnetic-waypoint-out features.json  只回放传感器与地磁特征
 //   --carry-motion                pdr-imu 时打开携带无关的运动模型 + 粒子按携带模式重撒 + 步长 K 在线标定（App 同一套接法）
 //   --stationary-freeze           pdr-imu 时打开静止冻结（惯导说没在动就算静止；办公室坐着不动用，配合 --rooms）
@@ -46,6 +48,7 @@ let blindTrack = cli.contains("--blind-track")
 let coldSequence = arg("--cold-sequence") ?? "0"
 let sequenceRetrievalDiagnostics = cli.contains("--sequence-retrieval-diagnostics")
 let sequenceAuditOut = arg("--sequence-audit-out")
+let sequenceAuditMinimumDistance = arg("--sequence-audit-min-cm").flatMap(Double.init)
 let resetAtMs = arg("--reset-at-ms").flatMap(Int64.init)
 let recoveryWarmStart = cli.contains("--recovery-warm-start")
 guard ["0", "1", "2", "3", "4", "5"].contains(coldSequence), !cli.contains("--cold-sequence") || arg("--cold-sequence") != nil else {
@@ -63,6 +66,11 @@ guard !recoveryWarmStart || (blindTrack && resetAtMs != nil) else {
 guard !cli.contains("--sequence-audit-out") || (sequenceAuditOut.map { !$0.hasPrefix("--") } == true
        && blindTrack && coldSequence == "0" && resetAtMs == nil && (arg("--runs") ?? "1") == "1") else {
     print("--sequence-audit-out requires a path, --blind-track, --cold-sequence 0, one run, and no forced reset")
+    exit(2)
+}
+guard !cli.contains("--sequence-audit-min-cm") || (sequenceAuditOut != nil
+    && sequenceAuditMinimumDistance.map { $0.isFinite && $0 >= 0 } == true) else {
+    print("--sequence-audit-min-cm requires a nonnegative finite distance and --sequence-audit-out")
     exit(2)
 }
 if blindTrack && (arg("--motion") != "pdr-imu" || (arg("--track-out") == nil && sequenceAuditOut == nil) || !cli.contains("--no-ble")
@@ -137,6 +145,20 @@ do {
     let correlatedLikelihood = correlatedParameters()
     let mapData = try Data(contentsOf: URL(fileURLWithPath: mapPath))
     let map = try StoreDataLoader.loadMap(mapData)
+    if let input = arg("--sequence-offset-audit-in") {
+        guard !blindTrack, let output = arg("--sequence-offset-audit-out"),
+              let field = try StoreDataLoader.loadMagneticField(mapData) else {
+            print("--sequence-offset-audit-in requires --sequence-offset-audit-out and an offline map with magField")
+            exit(2)
+        }
+        let request = try JSONDecoder().decode(SequenceOffsetAudit.Request.self,
+                                              from: Data(contentsOf: URL(fileURLWithPath: input)))
+        let result = try SequenceOffsetAudit.evaluate(request, field: field, walkable: SessionEvaluator.walkable(map))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(result).write(to: URL(fileURLWithPath: output), options: .atomic)
+        exit(0)
+    }
     if let input = arg("--sequence-geometry-in") {
         guard !blindTrack, let output = arg("--sequence-geometry-out"),
               let field = try StoreDataLoader.loadMagneticField(mapData) else {
@@ -448,6 +470,7 @@ do {
                                                   blindTrack: blindTrack, resetAtMs: resetAtMs,
                                                   recoveryWarmStart: recoveryWarmStart,
                                                   sequenceRetrievalDiagnostics: sequenceRetrievalDiagnostics,
+                                                  sequenceAuditMinimumDistanceCm: sequenceAuditMinimumDistance ?? 0,
                                                   onSequenceAudit: sequenceAuditOut == nil ? nil : { tMs, magneticSampleMs, audit in
                 auditEntry = SequenceAuditEntry(session: t.lastPathComponent, observationMs: tMs,
                                                 magneticSampleMs: magneticSampleMs, audit: audit)

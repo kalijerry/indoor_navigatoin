@@ -257,10 +257,7 @@ struct ColdMagneticSequence {
                            field: field, walkable: walkable, rooms: rooms)
         if captureAuditScores { auditScores = scores }
         if collectRanking {
-            for i in Self.rankedIndices(scores) where ranked.allSatisfy({ $0.endpoint.distance(to: scores[i].endpoint) >= Self.separationCm }) {
-                ranked.append(scores[i])
-                if ranked.count == 5 { break }
-            }
+            ranked = Self.separatedRanking(scores)
         }
         guard let best = scores.indices.min(by: { scores[$0].errorUT < scores[$1].errorUT }),
               scores[best].errorUT <= Self.maximumErrorUT else { return nil }
@@ -281,8 +278,7 @@ struct ColdMagneticSequence {
         for heading in 0..<headingCount {
             let angle = 2 * Double.pi * Double(heading) / Double(headingCount)
             for scale in scales {
-                let c = cos(angle) * scale, s = sin(angle) * scale
-                let offsets = motion.map { Point2(c * $0.x - s * $0.y, s * $0.x + c * $0.y) }
+                let offsets = Self.poseOffsets(motion, angle: angle, scale: scale)
                 for i in endpoints.indices {
                     if let score = error(at: endpoints[i], offsets: offsets, features: features, field: field,
                                          walkable: walkable, rooms: rooms), score < scores[i].errorUT {
@@ -294,10 +290,24 @@ struct ColdMagneticSequence {
         return scores
     }
 
+    private static func poseOffsets(_ motion: [Point2], angle: Double, scale: Double) -> [Point2] {
+        let c = cos(angle) * scale, s = sin(angle) * scale
+        return motion.map { Point2(c * $0.x - s * $0.y, s * $0.x + c * $0.y) }
+    }
+
     private static func rankedIndices(_ scores: [Candidate]) -> [Int] {
         scores.indices.filter { scores[$0].errorUT.isFinite }.sorted {
             scores[$0].errorUT == scores[$1].errorUT ? $0 < $1 : scores[$0].errorUT < scores[$1].errorUT
         }
+    }
+
+    private static func separatedRanking(_ scores: [Candidate]) -> [Candidate] {
+        var ranked: [Candidate] = []
+        for i in rankedIndices(scores) where ranked.allSatisfy({ $0.endpoint.distance(to: scores[i].endpoint) >= separationCm }) {
+            ranked.append(scores[i])
+            if ranked.count == 5 { break }
+        }
+        return ranked
     }
 
     private struct Tile: Hashable {
@@ -360,6 +370,11 @@ struct ColdMagneticSequence {
 
     private func error(at endpoint: Point2, offsets: [Point2], features: [MagneticFeature], field: MagneticFieldMap,
                        walkable: WalkableMap?, rooms: RoomGraph?) -> Double? {
+        residual(at: endpoint, offsets: offsets, features: features, field: field, walkable: walkable, rooms: rooms)?.rms
+    }
+
+    private func residual(at endpoint: Point2, offsets: [Point2], features: [MagneticFeature], field: MagneticFieldMap,
+                          walkable: WalkableMap?, rooms: RoomGraph?) -> CenteredError? {
         var previous = endpoint
         var residual = CenteredError()
         for (offset, measured) in zip(offsets, features) {
@@ -370,7 +385,7 @@ struct ColdMagneticSequence {
             residual.add(vertical: measured.vertical - mapped.vertical, horizontal: measured.horizontal - mapped.horizontal)
             previous = point
         }
-        return residual.rms
+        return residual
     }
 
     /// Welford's update for the RMS of the two channels after fitting constant bias in each channel.
@@ -387,7 +402,8 @@ struct ColdMagneticSequence {
             sumOfSquares += dv * (vertical - verticalMean) + dh * (horizontal - horizontalMean)
         }
 
-        var rms: Double { sqrt(max(0, sumOfSquares) / (2 * count)) }
+        var meanSquared: Double { max(0, sumOfSquares) / (2 * count) }
+        var rms: Double { sqrt(meanSquared) }
     }
 
     private static func variation(_ features: [MagneticFeature]) -> Double {
@@ -459,6 +475,101 @@ public struct SequenceGeometryAudit {
             return ColdMagneticSequence.compareGeometry(window, field: field, endpoints: endpoints, nearby: nearby,
                                                        walkable: walkable, rooms: rooms)
         }
+    }
+}
+
+public struct SequenceOffsetAudit {
+    public struct Window: Decodable {
+        let id: String
+        let samples: [SequenceRetrievalAudit.Sample]
+    }
+
+    public struct Request: Decodable {
+        let tauVerticalUT: Double
+        let tauHorizontalUT: Double
+        let windows: [Window]
+    }
+
+    public struct Result: Encodable {
+        public let id: String
+        public let variationUT: Double
+        public let passesVariationGate: Bool
+        public let feasiblePoses: Int
+        public let centered: SequenceRetrievalAudit.Arm
+        public let shrinkage: SequenceRetrievalAudit.Arm
+    }
+
+    public enum InputError: Error { case invalidPrior, invalidWindow(String) }
+
+    public static func evaluate(_ request: Request, field: MagneticFieldMap,
+                                walkable: WalkableMap?) throws -> [Result] {
+        guard [request.tauVerticalUT, request.tauHorizontalUT].allSatisfy({ $0.isFinite && $0 >= 1 }) else {
+            throw InputError.invalidPrior
+        }
+        let endpoints = MagneticLocalizer.mappedCells(field: field, walkable: walkable)
+        return try request.windows.map { window in
+            guard (2...11).contains(window.samples.count),
+                  window.samples.allSatisfy({ $0.position.x.isFinite && $0.position.y.isFinite
+                      && $0.vertical.isFinite && $0.horizontal.isFinite }) else {
+                throw InputError.invalidWindow(window.id)
+            }
+            return ColdMagneticSequence().compareOffset(window, request: request,
+                                                         field: field, endpoints: endpoints, walkable: walkable)
+        }
+    }
+}
+
+extension ColdMagneticSequence {
+    fileprivate func compareOffset(_ window: SequenceOffsetAudit.Window, request: SequenceOffsetAudit.Request,
+                                    field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?)
+        -> SequenceOffsetAudit.Result {
+        let observations = window.samples.reversed()
+        let features = observations.map { MagneticFeature(total: 0, vertical: $0.vertical, horizontal: $0.horizontal) }
+        let variationUT = Self.variation(features)
+        guard let last = observations.first, variationUT >= Self.minimumVariationUT else {
+            let ignored = SequenceRetrievalAudit.Arm(status: "no_match", method: "none", poses: 0, elapsedMs: nil,
+                                                      endpoints: [], errorsUT: [], topFive: [])
+            return .init(id: window.id, variationUT: variationUT, passesVariationGate: false, feasiblePoses: 0,
+                         centered: ignored, shrinkage: ignored)
+        }
+        let motion = observations.map { $0.position - last.position }
+        let sigma = Self.maximumErrorUT
+        // The prefix supplies one effective offset observation because it is correlated.
+        let verticalWeight = 1 / (2 * (1 + pow(request.tauVerticalUT / sigma, 2)))
+        let horizontalWeight = 1 / (2 * (1 + pow(request.tauHorizontalUT / sigma, 2)))
+        var centered = endpoints.map { Candidate(endpoint: $0, headingRad: 0, scale: 1, errorUT: .infinity) }
+        var shrinkage = centered
+        var feasible = 0
+        for heading in 0..<Self.headings {
+            let angle = 2 * Double.pi * Double(heading) / Double(Self.headings)
+            for scale in Self.scales {
+                let offsets = Self.poseOffsets(motion, angle: angle, scale: scale)
+                for i in endpoints.indices {
+                    let p = endpoints[i]
+                    guard let r = residual(at: p, offsets: offsets, features: features, field: field,
+                                           walkable: walkable, rooms: nil) else { continue }
+                    feasible += 1
+                    let centeredError = r.rms
+                    let shrinkageError = sqrt(r.meanSquared + verticalWeight * r.verticalMean * r.verticalMean
+                                              + horizontalWeight * r.horizontalMean * r.horizontalMean)
+                    if centeredError < centered[i].errorUT {
+                        centered[i] = Candidate(endpoint: p, headingRad: angle, scale: scale, errorUT: centeredError)
+                    }
+                    if shrinkageError < shrinkage[i].errorUT {
+                        shrinkage[i] = Candidate(endpoint: p, headingRad: angle, scale: scale, errorUT: shrinkageError)
+                    }
+                }
+            }
+        }
+        func arm(_ scores: [Candidate]) -> SequenceRetrievalAudit.Arm {
+            let ranking = Self.separatedRanking(scores)
+            return .init(status: ranking.first.map { $0.errorUT <= Self.maximumErrorUT } == true ? "ranked" : "no_match",
+                         method: "exhaustive", poses: endpoints.count * Self.headings * Self.scales.count,
+                         elapsedMs: nil, endpoints: endpoints, errorsUT: scores.map { $0.errorUT.isFinite ? $0.errorUT : nil },
+                         topFive: ranking.map(\.endpoint))
+        }
+        return .init(id: window.id, variationUT: variationUT, passesVariationGate: true, feasiblePoses: feasible,
+                     centered: arm(centered), shrinkage: arm(shrinkage))
     }
 }
 

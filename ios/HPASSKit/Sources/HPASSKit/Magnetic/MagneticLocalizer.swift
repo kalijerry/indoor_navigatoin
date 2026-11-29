@@ -523,8 +523,9 @@ public final class MagneticLocalizer {
         return coldSequence.diagnostics(field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph)
     }
 
-    func sequenceAudit() -> SequenceRetrievalAudit? {
-        coldSequence.audit(field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph)
+    func sequenceAudit(minimumDistanceCm: Double = 0) -> SequenceRetrievalAudit? {
+        guard coldSequence.currentDistanceCm >= minimumDistanceCm else { return nil }
+        return coldSequence.audit(field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph)
     }
 
     func stampSequenceObservation(motionMs: Int64, magneticMs: Int64) {

@@ -367,6 +367,7 @@ public enum SessionEvaluator {
                                 scaleDiagnostics: Bool = false, posteriorStepScale: Bool = false,
                                 blindTrack: Bool = false, resetAtMs: Int64? = nil, recoveryWarmStart: Bool = false,
                                 sequenceRetrievalDiagnostics: Bool = false,
+                                sequenceAuditMinimumDistanceCm: Double = 0,
                                 onSequenceAudit: ((Int64, Int64?, SequenceRetrievalAudit) -> Void)? = nil,
                                 onTrack: ((TrackPoint) -> Void)? = nil) throws -> EvalReport {
         // 公开数据集基准 / 盲测会话：会话里有 truth.csv（t_ms,x_cm,y_cm）就直接当参考轨迹（位姿是合成的或根本没有，不能再对齐）；
@@ -511,7 +512,8 @@ public enum SessionEvaluator {
         // 每个运动节拍（位姿 / 惯导输出）都写一行轨迹，滤波器这一拍没更新时用它最新的估计
         var auditedSequence = false
         func track(_ t: Int64, odometry: Point2? = nil, forcedReset: Bool = false) {
-            if !auditedSequence, let onSequenceAudit, let audit = sh.localizer.sequenceAudit() {
+            if !auditedSequence, let onSequenceAudit,
+               let audit = sh.localizer.sequenceAudit(minimumDistanceCm: sequenceAuditMinimumDistanceCm) {
                 auditedSequence = true
                 onSequenceAudit(t, sh.lastSequenceSampleMs, audit)
             }
