@@ -892,12 +892,12 @@ public final class MagneticLocalizer {
             for k in order.prefix(m) {
                 var p = Point2(center.x + rng.normal() * sigmaCm, center.y + rng.normal() * sigmaCm)
                 if let w = walkable, !w.isWalkable(p) { p = w.nearestWalkable(to: p, radiusCm: 300) ?? p }
-                forgetResidual(at: k)
                 xs[k] = min(max(p.x, 0), field.widthCm)
                 ys[k] = min(max(p.y, 0), field.heightCm)
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
                 scale[k] = 1 + rng.normal() * config.initialScaleSigma
                 logw[k] = floorW - 2          // 新粒子先给一个中等偏低的权重，靠后面的地磁观测说话
+                forgetResidual(at: k)
                 if k < ema0.count { ema0[k] = .nan; ema1[k] = .nan; ema2[k] = .nan }
                 if k < off0.count { off0[k] = .nan; off1[k] = .nan; off2[k] = .nan }
             }
@@ -983,12 +983,12 @@ public final class MagneticLocalizer {
                 let a = rng.uniform() * 2 * Double.pi, r = best.rangeCm * rng.uniform().squareRoot()
                 var p = Point2(best.position.x + cos(a) * r, best.position.y + sin(a) * r)
                 if let w = walkable, !w.isWalkable(p) { p = w.nearestWalkable(to: p, radiusCm: 300) ?? p }
-                forgetResidual(at: k)
                 xs[k] = min(max(p.x, 0), field.widthCm)
                 ys[k] = min(max(p.y, 0), field.heightCm)
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
                 scale[k] = 1 + rng.normal() * config.initialScaleSigma
                 logw[k] = floorW - 2
+                forgetResidual(at: k)
                 if k < ema0.count { ema0[k] = .nan; ema1[k] = .nan; ema2[k] = .nan }
                 if k < off0.count { off0[k] = .nan; off1[k] = .nan; off2[k] = .nan }
             }
@@ -1024,12 +1024,12 @@ public final class MagneticLocalizer {
             for k in order.prefix(m) {
                 var p = sample()
                 if let w = walkable, !w.isWalkable(p) { p = w.nearestWalkable(to: p, radiusCm: 200) ?? p }
-                forgetResidual(at: k)
                 xs[k] = min(max(p.x, 0), field.widthCm)
                 ys[k] = min(max(p.y, 0), field.heightCm)
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
                 scale[k] = 1 + rng.normal() * config.initialScaleSigma
                 logw[k] = top - 1
+                forgetResidual(at: k)
                 if k < ema0.count { ema0[k] = .nan; ema1[k] = .nan; ema2[k] = .nan }
                 if k < off0.count { off0[k] = .nan; off1[k] = .nan; off2[k] = .nan }
             }
