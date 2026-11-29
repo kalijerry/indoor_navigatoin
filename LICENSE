@@ -1,0 +1,21 @@
+Copyright (c) 2026 Dawei Zhang. All rights reserved.
+
+This software, including its source code, object code, algorithms, documentation,
+data, maps and reports (the "Software"), is proprietary and confidential.
+
+No license or other right is granted, expressly or by implication, to use, copy,
+modify, merge, publish, distribute, sublicense, sell, reverse engineer, decompile
+or disassemble the Software, in whole or in part, except under a separate written
+agreement signed by the copyright holder.
+
+Any unauthorized use, reproduction or distribution of the Software is strictly
+prohibited.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR ITS USE.
+
+Third-party components included in this repository (for example the Gradle wrapper)
+remain under their own licenses.
