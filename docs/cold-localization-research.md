@@ -299,3 +299,34 @@ python3 tools/lab/magnetic_waypoint_repeatability.py --work "$WORK" \
 | --- | --- |
 | `ilc-imu-build-waypoint-repeatability.json` | `732d44cfd315f67b3bdd5d0ecab96e6ad5ba79d238aca907495f0fbeb4f61f84` |
 | `ilc-imu-build-waypoint-repeatability-raw.json` | `823d39f4966aa0f2ec011ab1d30b1dc031ee20e8f237ed70441e9fc9ebd6ba02` |
+
+## 同向相邻路标边的地磁变化
+
+冻结程序提交 `87c36ad3919088e33cf3e807966db24ed16e1ae1`，数据提交 `8ab177cd7be2700442714b7d13fa452bedc685f5`。沿用公开建图集、同一 5 折和上一轮已导出的因果地磁特征。查询边由相邻实测路标组成，长度 3–15 m。其他折中，同一供体取起终点各在 1 m 内的近边，允许反向。再配一个同供体的远边，中点距查询边 5–15 m，长度比 0.65–1.35，调向后夹角 ≤60°，远边端点同查询端点均相距超过 1 m，且远近边节点各自独立。选择顺序和打破并列的规则在特征读取前固定。
+
+497 条查询边中，44 条有近边，来自 32 个查询会话，共 56 个近边配对。近远均匹配的 27 条查询边来自 21 个查询会话及 16 个供体会话，共 34 个配对。冻结配对计划 SHA-256 为 `ad77893964a3df62c69d091879a556a43dafa316dedc128a848ded8d3aec5b30`。
+
+两种评分共享每个配对的全部六个观测。绝对值评分取起点和终点的 Bz／Bh RMS 距离再平均，变化量评分比较按边方向计算的终点减起点。22/34 个配对缺少有效读数，其中 13 次涉及查询起点。完整样本为 12 个配对、12 条查询边、10 个查询会话及 9 个供体会话，两角色重叠 3 个会话。有效特征年龄 0–18 ms。完整配对中近端点均重合，近边 5 次、远边 3 次反向；远边中位方向差 40.10°。
+
+| 完整配对指标 | 绝对值 | 有向变化量 |
+| --- | ---: | ---: |
+| 近点胜数，逐配对 | 8/12 | 8/12 |
+| 会话等权近点胜率 | 60% | 65% |
+| 会话差值中位数的总体中位数，µT | +0.663 | +1.368 |
+| 会话差值为正／负 | 6/10，4/10 | 7/10，3/10 |
+
+两种方法共同判近点胜 6 次，共同判远点胜 2 次，各有 2 次向另一方向改判。按预先规则，任一角色少于 10 个已计分会话时只记录可行性；本轮只有 9 个供体会话。保留该诊断，定位继续使用基线。
+
+```sh
+python3 tools/lab/magnetic_edge_repeatability.py --work "$WORK" --geometry-only --out ilc-imu-build-edge-geometry.json
+python3 tools/lab/magnetic_edge_repeatability.py --work "$WORK" \
+  --features ilc-imu-build-waypoint-repeatability-raw.json \
+  --out ilc-imu-build-edge-repeatability.json --raw-out ilc-imu-build-edge-repeatability-raw.json
+```
+
+本地运行的输入特征文件 SHA-256 为 `823d39f4966aa0f2ec011ab1d30b1dc031ee20e8f237ed70441e9fc9ebd6ba02`，两次评分生成了字节一致的文件。
+
+| 本地结果文件 | SHA-256 |
+| --- | --- |
+| `ilc-imu-build-edge-repeatability.json` | `2b4c70a6c3414ece1b83380389fd2427461528240cc243ca94d12bf81bc6186e` |
+| `ilc-imu-build-edge-repeatability-raw.json` | `8b03abf0836fd2c7c49f8f603f009ed5d841e5914faadb33763237da8781e7b5` |
