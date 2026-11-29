@@ -489,7 +489,13 @@ public final class MagneticLocalizer {
     private var lastEffectiveRatio = 1.0
     private var coldStart = false
     var stableClusterTies = false
+    var coldSequenceDiagnostics = false
     private var coldSequence = ColdMagneticSequence()
+
+    func sequenceDiagnostics() -> [Point2] {
+        guard coldSequenceDiagnostics else { return [] }
+        return coldSequence.diagnostics(field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph)
+    }
     private var usesColdSequence: Bool {
         (config.coldSequenceValidation || config.coldSequenceVeto) && coldStart && !hasConverged && !externalPriorApplied
     }
@@ -860,7 +866,7 @@ public final class MagneticLocalizer {
     }
 
     public func declareLost() {
-        if config.coldSequenceVeto { coldSequence = ColdMagneticSequence() }
+        if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence = ColdMagneticSequence() }
         if config.coldSequenceValidation {
             resetGlobalSequenceSearch()
             return
@@ -1108,7 +1114,8 @@ public final class MagneticLocalizer {
             }
         }
 
-        if usesColdSequence && !stationaryFrozen {
+        if (usesColdSequence || (coldSequenceDiagnostics && coldStart)) && !stationaryFrozen {
+            coldSequence.collectRanking = coldSequenceDiagnostics
             let observation = magneticReadingFresh && trust.isFinite && trust >= 0.5 ? feature : nil
             coldSequence.observe(delta: delta, feature: observation)
         }
@@ -1614,7 +1621,7 @@ public final class MagneticLocalizer {
 
     /// 自己判定丢了（置信度持续低）：退回没把握的状态；已知起点开始时保留最后一次可靠位置做局部找回。
     func loseTrack() {
-        if config.coldSequenceVeto { coldSequence = ColdMagneticSequence() }
+        if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence = ColdMagneticSequence() }
         if config.correlatedLikelihood != nil { resetResidualHistory() }
         searchPathCm = 0
         hasConverged = false

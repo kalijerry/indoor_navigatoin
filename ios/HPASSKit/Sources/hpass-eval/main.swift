@@ -280,7 +280,7 @@ do {
     if diagOut != nil { SessionEvaluator.trackDiagnostics = true }
     var diagLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,confidence,spread_cm,heading_spread_deg,scale_median,scale_sigma,odo_x,odo_y,heading_hist,spread_est_cm,mean_x,mean_y"]
     var odoLines = ["session,run,t_ms,odo_x,odo_y,ref_x,ref_y,est_x,est_y,converged,unc_cm,scale_med,scale_sigma,step_k"]
-    var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset"]
+    var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset,sequence_candidates"]
     let carryMotion = CommandLine.arguments.contains("--carry-motion")
     let stationaryFreeze = CommandLine.arguments.contains("--stationary-freeze")
     if motion == .pdrIMU && (carryMotion || stationaryFreeze) {
@@ -407,7 +407,8 @@ do {
                 trackLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(coordinate(p.estimate?.x)),\(coordinate(p.estimate?.y)),"
                                   + "\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(reference?.x)),\(f1(reference?.y)),"
                                   + "\(p.roomId ?? ""),\(p.roomId == nil ? "" : String(format: "%.3f", p.roomMass)),\(p.carryMode.rawValue),\(p.frozen ? 1 : 0),"
-                                  + "\(p.published ? 1 : 0),\(p.forcedReset ? 1 : 0)")
+                                  + "\(p.published ? 1 : 0),\(p.forcedReset ? 1 : 0),"
+                                  + p.sequenceCandidates.map { "\($0.x):\($0.y)" }.joined(separator: "|"))
             })
             if carryK {
                 r.sequenceIndex = kState.sessions + ti

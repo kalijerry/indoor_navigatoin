@@ -232,6 +232,7 @@ public enum SessionEvaluator {
         public var hasReference = true
         public var published = false
         public var forcedReset = false
+        public var sequenceCandidates: [Point2] = []
         /// 估计的房间（打开 reportRoom 时）和房间置信度
         public var roomId: String? = nil
         public var roomMass: Double = 0
@@ -401,6 +402,7 @@ public enum SessionEvaluator {
         } else {
             sh.fixedBias = Self.usableAppBias(s)
         }
+        sh.localizer.coldSequenceDiagnostics = blindTrack && resetAtMs == nil && onTrack != nil
         sh.bleMap = ble
         sh.crossCheckEnabled = crossCheck
         // 真实计步：惯导引擎和 App 实时定位页同一份配置（FusionEngine.live，罗盘关）。
@@ -507,6 +509,7 @@ public enum SessionEvaluator {
                                 roomId: e?.roomId, roomMass: e?.roomMass ?? 0,
                                 carryMode: fusion?.carryMode ?? .unknown, frozen: sh.localizer.stationaryFrozen, odometry: odometry)
             tp.confidence = e?.confidence
+            tp.sequenceCandidates = sh.localizer.sequenceDiagnostics()
             if Self.trackDiagnostics {
                 let ws = sh.localizer.weightedSpread(), ss = sh.localizer.scaleStatistics()
                 tp.spreadCm = ws.spreadCm

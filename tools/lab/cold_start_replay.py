@@ -129,6 +129,7 @@ class Update:
     t_ms: int
     position: POINT | None
     reset: bool = False
+    candidates: tuple[POINT, ...] = ()
 
 
 def distribution(values):
@@ -154,7 +155,10 @@ def load_track(path):
             position = (float(row["est_x"]), float(row["est_y"])) if state == "1" else None
             if position and not all(map(math.isfinite, position)):
                 raise ValueError("invalid published position")
-            groups[row["session"], int(row["run"])].append(Update(int(row["t_ms"]), position, reset == "1"))
+            candidates = tuple(tuple(map(float, pair.split(":"))) for pair in
+                               (row.get("sequence_candidates") or "").split("|") if pair)
+            groups[row["session"], int(row["run"])].append(Update(
+                int(row["t_ms"]), position, reset == "1", candidates))
     if any(any(a.t_ms > b.t_ms for a, b in zip(rows, rows[1:])) for rows in groups.values()):
         raise ValueError("unordered evaluator track")
     return groups
@@ -220,6 +224,13 @@ def score_trial(trial, updates, has_support):
         result[f"nofix{horizon}"] = None
         if eligible:
             t, point = target
+            if trial.mode == "cold":
+                i = bisect_right(times, t) - 1
+                candidates = updates[i].candidates if i >= 0 and 0 <= t - times[i] <= MAX_STATE_AGE_MS else ()
+                result[f"sequence_available{horizon}"] = bool(candidates)
+                for k in (1, 3, 5):
+                    result[f"sequence_top{k}_at{horizon}"] = any(
+                        math.dist(candidate, point) <= 300 for candidate in candidates[:k])
             position = active_at(updates, times, t, start)
             error = math.dist(point, position) / 100 if position is not None else None
             result[f"active{horizon}"] = position is not None
@@ -650,7 +661,7 @@ def write_trial(trial, directory):
 
 
 def rate(rows, field):
-    values = [row[field] for row in rows if row[field] is not None]
+    values = [row[field] for row in rows if row.get(field) is not None]
     return {"n": len(values), "count": sum(values), "share": sum(values) / len(values) if values else None}
 
 
@@ -675,6 +686,11 @@ def summarize_acquisition(rows):
             "first_correct_fix_m": distribution(row["first_correct_fix_m"] for row in rows if row["first_correct_fix_m"] is not None),
             "censored_first_fix": sum(row["first_fix_m"] is None for row in rows)}
     for horizon in HORIZONS:
+        if any(f"sequence_available{horizon}" in row for row in rows):
+            data[f"sequence_at{horizon}"] = {
+                "available": rate(rows, f"sequence_available{horizon}"),
+                **{f"top{k}": rate(rows, f"sequence_top{k}_at{horizon}") for k in (1, 3, 5)},
+            }
         data[f"eligible{horizon}"] = sum(row[f"eligible{horizon}"] for row in rows)
         data[f"inactive_at{horizon}"] = sum(row[f"active{horizon}"] is False for row in rows)
         for name in ("unique", "wrong", "nofix", "within2m_at"):
@@ -912,7 +928,7 @@ def run_cohort(args, cohort, temp):
             rows = []
             for trial in current:
                 for seed in range(1, args.seeds + 1):
-                    original = [Update(item.t_ms - trial.offset, item.position, item.reset) for item in updates[trial.name, seed]]
+                    original = [Update(item.t_ms - trial.offset, item.position, item.reset, item.candidates) for item in updates[trial.name, seed]]
                     if mode == "tracking":
                         for stratum, values in tracking_scores(plans[trial.name], trial, original).items():
                             aggregate[stratum].extend(values)

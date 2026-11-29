@@ -27,6 +27,8 @@ struct ColdMagneticSequence {
     private var position = Point2.zero
     private var searchedAtCm: Double?
     private var winner: Point2?
+    private(set) var ranked: [Point2] = []
+    var collectRanking = false
 
     mutating func observe(delta: Point2, feature: MagneticFeature?) {
         guard delta.x.isFinite, delta.y.isFinite else { self = Self(); return }
@@ -35,6 +37,7 @@ struct ColdMagneticSequence {
         if let last = observations.last, distanceCm - last.distanceCm > Self.maxGapCm {
             observations.removeAll(keepingCapacity: true)
             winner = nil
+            ranked = []
         }
         if let last = observations.last, distanceCm - last.distanceCm < Self.spacingCm { return }
         guard let f = feature, f.vertical.isFinite, f.horizontal.isFinite else { return }
@@ -54,7 +57,16 @@ struct ColdMagneticSequence {
         return winner.map { $0.distance(to: point) <= Self.agreementCm } ?? allowUnavailable
     }
 
-    private func search(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?, rooms: RoomGraph?) -> Point2? {
+    mutating func diagnostics(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?,
+                              rooms: RoomGraph?) -> [Point2] {
+        _ = agrees(with: .zero, field: field, endpoints: endpoints, walkable: walkable, rooms: rooms)
+        guard let last = observations.last, searchedAtCm == last.distanceCm,
+              distanceCm - last.distanceCm < Self.spacingCm else { return [] }
+        return ranked
+    }
+
+    private mutating func search(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?, rooms: RoomGraph?) -> Point2? {
+        ranked = []
         let samplesPerEndpoint = Self.headings * Self.scales.count
         guard let last = observations.last, endpoints.count <= Self.maxHypotheses / samplesPerEndpoint else { return nil }
 
@@ -76,6 +88,15 @@ struct ColdMagneticSequence {
                         errors[i] = min(errors[i], score)
                     }
                 }
+            }
+        }
+        if collectRanking {
+            let sorted = errors.indices.filter { errors[$0].isFinite }.sorted {
+                errors[$0] == errors[$1] ? $0 < $1 : errors[$0] < errors[$1]
+            }
+            for i in sorted where ranked.allSatisfy({ $0.distance(to: endpoints[i]) >= Self.separationCm }) {
+                ranked.append(endpoints[i])
+                if ranked.count == 5 { break }
             }
         }
         guard let best = errors.indices.min(by: { errors[$0] < errors[$1] }), errors[best] <= Self.maximumErrorUT else { return nil }
