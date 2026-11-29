@@ -10,6 +10,8 @@ name: Lab
 on:
   pull_request:
     paths:
+      - "tools/research/flat_field/vecseq.py"
+      - "tools/research/flat_field/test_vecseq.py"
       - "ios/HPASSKit/Sources/**"
       - "ios/HPASSKit/Package.swift"
       - "tools/lab/**"
@@ -62,6 +64,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: dorny/paths-filter@v3
+        if: github.event_name == 'pull_request'
+        id: sequence
+        with:
+          filters: |
+            audit:
+              - 'tools/research/flat_field/vecseq.py'
+              - 'tools/research/flat_field/test_vecseq.py'
+
+      - name: Test magnetic sequence decisions
+        if: steps.sequence.outputs.audit == 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/vecseq"
+          "$RUNNER_TEMP/vecseq/bin/python" -m pip install -q "numpy>=2,<3"
+          "$RUNNER_TEMP/vecseq/bin/python" -m unittest discover -s tools/research/flat_field -p test_vecseq.py -v
+
       - uses: actions/cache@v4
         with:
           path: ios/HPASSKit/.build
@@ -99,6 +117,26 @@ jobs:
           # 自采数据：有后台口令才拉（fork 来的 PR 没有，自动跳过）；日志里只出现站点哈希代号
           python3 tools/lab/lab.py prepare-private --work "$WORK" \
             || echo "::warning::拉自采数据失败，这次只跑公开数据"
+
+      - name: Replay the 10 m office survey-shape experiment
+        if: steps.sequence.outputs.audit == 'true'
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          export HPASS_PRIVATE="$WORK/private"
+          if [ ! -d "$HPASS_PRIVATE/site-f54b0f/build" ]; then
+            echo "Office survey data unavailable; sequence audit skipped." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          "$RUNNER_TEMP/vecseq/bin/python" tools/research/flat_field/vecseq.py site-f54b0f --lengths 10 --json \
+            | tee "$RUNNER_TEMP/office-sequence.json"
+          {
+            echo '### Office survey-shape replay (10 m, leave-one-session-out)'
+            echo 'The matcher uses survey geometry and attitude. Counts below describe the held-out survey windows.'
+            echo '```json'
+            cat "$RUNNER_TEMP/office-sequence.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run lab
         env:
