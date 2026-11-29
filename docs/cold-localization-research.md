@@ -452,3 +452,34 @@ export HPASS_OFFICE_REPLAY_DIRECTORY=replay-repeat
 python3 replay.py
 python3 summarize.py
 ```
+
+## office-v1 开发集的候选持续性
+
+协议 `office-v1-dev-persistence-r1` 复用 `c4fb837d7c592d48ba3917350912b0106fdc3de7` 的七个留一折。每折只使用已冻结的第一个盲冷启动窗口及种子 1，以累积惯导 ≥9 m 后首个就绪磁观测为前缀结尾。重放逐项复现了原前缀样本、地图候选格心、原始穷举分数和前五次序。超过现有 3.5 µT 门限的排名可进入离线比较，单独保留门限状态。
+
+固定原前五候选的位置、航向、步幅倍率，以及前缀内拟合的 Bz 和 Bh 常量偏移。沿后续惯导位移投影候选，只使用前缀后 ≥1 m 且 ≥1 s 的首个新鲜磁采样，以及随后再前进 ≥1 m 的首个新鲜采样。两个采样须在前缀后 4 m 内及原窗口内，沿其间各个磁采样位置核验地图覆盖、墙体和门。第一个检查点计算该数据包的两通道 RMS，第二个使用两个后续数据包的累计 RMS。两次检查必须都至少有两个可行候选，且同一个候选在两次检查均领先至少 1.0 µT，才记作稳定报告。参考只用于检查点的离线评分。
+
+七折中两折没有原就绪前缀，一折没有足够后续采样，两折到第二检查点只剩一个可行候选。其余两折均产生稳定报告。以下分母保留七个预定窗口，原首选与前五上限仅在同样两个有完整对照的窗口计分。
+
+| 最终检查点指标 | 持续性筛选 | 原首选投影 | 原前五投影的参考上限 |
+| --- | ---: | ---: | ---: |
+| 误差 ≤1 m | 1/7 | 2/7 | 2/7 |
+| 误差 ≤3 m | 1/7 | 2/7 | 2/7 |
+| 任一检查点误差 >5 m | 0/7 | 0/7 | — |
+
+一个窗口保留原首选，最终误差 0.27 m。另一个窗口的新排序两次选中原第三名，领先 5.71 和 4.79 µT，最终误差由原首选的 0.60 m 增至 3.15 m。完整对照里仅一个原前缀通过 3.5 µT 门限，两种方法均在该窗口达到 1 m。预设继续条件为至少三折完整对照、至少两折稳定报告达到 1 m、较原首选净增至少一折，且稳定报告均无 >5 m 误差。此方案未达到继续条件。离线候选未发布或回写粒子，封存验收仍未判定。
+
+本地 evaluator 提交 `b18d0cd6e0b20ed38342f05965eefb2e15cdaa8a`。开发输入沿用上节的质量审计后回放产物。原始观测捕获使用上节 evaluator，新 evaluator 只计算离线续段残差。以下脚本和产物位于工作区仓库外的受保护目录 `.hpass-tools/office-v1-dev`。无远程 Lab 运行链接。
+
+| 本地脚本或结果 | SHA-256 |
+| --- | --- |
+| `persistence.py` | `8ea12af07da7aa0ea8447036038b5f5e420afecfc23a87596f3bfb30cf04c7f7` |
+| `persistence/summary.json` | `1437a949d37af5a3fb1b5e61eb29c603d874993a2fd38ef732d9bbc7080605fc` |
+| 离线 evaluator Linux x86-64 Swift 6.2.4 release | `38f2504490a3d542d3f2a59579436f29fc79b69580a92a9e3e48de77b0b61db4` |
+
+```sh
+cd /workspace/.hpass-tools/office-v1-dev
+EVAL=/tmp/hpass-office-persistence-release/release/hpass-eval
+python3 persistence.py --workspace persistence-repeat --eval "$EVAL" --capture-only
+python3 persistence.py --workspace persistence-repeat --eval "$EVAL"
+```
