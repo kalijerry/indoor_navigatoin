@@ -7,6 +7,7 @@ import HPASSKit
 //   hpass-build --map map.json --sessions 目录1,目录2,… [--test 测试会话,…] [--tag-ids 标签名单.txt]
 //               --id 地图编号 --name 名字 [--kind store|room] [--bearing 316]
 //               [--tag-locations 标签位置表.csv（也打进包里）] --out 包.hpmp --report 报告.json [--runs 3]
+//               [--same-place-bias]  实验：用同机、同地点多姿态观测校准原始磁场
 //               [--worldmap 视觉特征地图文件（房间；打进包里，≤15 MB，>8 MB 报告里警告）]
 //               [--edits 手动分段修改.json（看板「路线」页存的，见 SurveySegments.EditSet）] [--segments-out 分段导出.json（给看板画、着色）]
 //               [--live 实时定位记录目录1,目录2,…]  地图自愈：普通定位记录里可信的路段低权重并进磁场图（见 LiveRunLoader / LiveFieldMerger）
@@ -54,6 +55,8 @@ struct Report: Encodable {
     /// 磁场平坦度（`MagneticFieldMap.flatness`）：1 m 起伏中位（µT）、起伏 < 2 µT 的格子占比
     var fieldContrastMedianUT: Double?
     var fieldFlatShare: Double?
+    /// 同机跨路线标定的汇总；不含设备标识和原始传感器数据。
+    var samePlaceBias: SamePlaceBiasCalibration.Report?
 }
 
 guard let mapPath = arg("--map"), let out = arg("--out"), let id = arg("--id") else {
@@ -101,9 +104,14 @@ do {
         print("手动分段修改：\(es.edits.filter { !$0.isDeleted }.count) 段摆过、\(es.edits.filter(\.isDeleted).count) 段删掉（涉及 \(sessionEdits.count) 遍）")
     }
     /// 分段导出 + 一致性着色（看板「路线」页）：全部没过质量筛选也导出，用户才能在看板上看到哪段不对、改了再建
-    func exportSegments(rigid: [SessionRegistration.Rigid?], autoRigid: [SessionRegistration.Rigid?]? = nil, segmentAuto: [String: [SurveySegments.Edit]] = [:], quality: [SessionQualityGate.Report]) throws -> [String: Int]? {
+    func exportSegments(rigid: [SessionRegistration.Rigid?], autoRigid: [SessionRegistration.Rigid?]? = nil,
+                        segmentAuto: [String: [SurveySegments.Edit]] = [:], quality: [SessionQualityGate.Report],
+                        samePlaceBiases: [Int: (Double, Double, Double)] = [:]) throws -> [String: Int]? {
         guard let so = arg("--segments-out") else { return nil }
-        let ex = SurveySegmentExport.build(mapId: id, fusion: fusion, sessions: sessions, rigid: rigid, autoRigid: autoRigid, segmentAuto: segmentAuto, quality: quality, edits: editSet, walkable: SessionEvaluator.walkable(map))
+        let ex = SurveySegmentExport.build(mapId: id, fusion: fusion, sessions: sessions, rigid: rigid,
+                                           autoRigid: autoRigid, segmentAuto: segmentAuto, quality: quality,
+                                           edits: editSet, walkable: SessionEvaluator.walkable(map),
+                                           samePlaceBiases: samePlaceBiases)
         let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
         try enc.encode(ex).write(to: URL(fileURLWithPath: so))
         print("路线分段：\(ex.segments.count) 段，" + ["green": "绿", "yellow": "黄", "red": "红", "gray": "灰（没和别的路线重叠）", "deleted": "已删"]
@@ -115,8 +123,11 @@ do {
         return ex.counts
     }
     var rejectedReports: [SessionQualityGate.Report] = []
+    let buildOptions = MultiSessionFusion.ProductionOptions(
+        samePlaceBias: CommandLine.arguments.contains("--same-place-bias") ? true : nil
+    )
     guard let pb = fusion.buildProduction(sessions, ble: bleSamples, signs: signSamples, tagPositions: tagPos,
-                                          edits: sessionEdits,
+                                          options: buildOptions, edits: sessionEdits,
                                           onAllRejected: { reports in
         rejectedReports = reports
         for q in reports {
@@ -151,7 +162,8 @@ do {
     }
     let quality = pb.quality
     let corrStats = pb.corrections
-    let segmentCounts = try exportSegments(rigid: pb.rigid, autoRigid: pb.autoRigid, segmentAuto: pb.segmentAuto, quality: pb.quality)
+    let segmentCounts = try exportSegments(rigid: pb.rigid, autoRigid: pb.autoRigid, segmentAuto: pb.segmentAuto,
+                                           quality: pb.quality, samePlaceBiases: pb.samePlaceBiases)
     for q in quality {
         let ble = q.bleMedianM.map { String(format: "标签 %.1f m（最差 %.1f）", $0, q.bleWorstM ?? 0) } ?? "标签 -"
         let mag = q.magResidualUT.map { String(format: "磁场残差 %.1f µT（最差 %.1f）", $0, q.magWorstUT ?? 0) } ?? "磁场 -"
@@ -358,7 +370,8 @@ do {
                          registration: pb.registration.isEmpty ? nil : pb.registration,
                          segments: segmentCounts, segmentEdits: editSet?.edits.count,
                          fieldContrastMedianUT: flat.map { ($0.contrastMedianUT * 100).rounded() / 100 },
-                         fieldFlatShare: flat.map { ($0.flatShare * 1000).rounded() / 1000 })
+                         fieldFlatShare: flat.map { ($0.flatShare * 1000).rounded() / 1000 },
+                         samePlaceBias: pb.samePlaceBias)
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try enc.encode(rep).write(to: URL(fileURLWithPath: rp))
     }

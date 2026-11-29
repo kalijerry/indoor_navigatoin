@@ -53,11 +53,13 @@ public final class MultiSessionFusion {
     public func fuse(_ sessions: [SurveySession], filters: [((Int64) -> Bool)?]? = nil,
                      corrections: [((Int64) -> Point2)?]? = nil,
                      rigid: [SessionRegistration.Rigid?]? = nil,
-                     edits: [SurveySegments.SessionEdits?]? = nil) -> Result {
+                     edits: [SurveySegments.SessionEdits?]? = nil,
+                     includeVectorFrames: Bool = false) -> Result {
         // 1. 每个会话：对齐、算样本、单独统计
         var prepared: [(rep: SurveySessionReport, samples: [(Point2, MagneticFeature)], snap: MagneticFieldBuilder.Snapshot)] = []
         for (si, s) in sessions.enumerated() {
             let b = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: map.crosses, cellCm: cellCm)
+            b.includeVectorFrames = includeVectorFrames
             if let fs = filters, si < fs.count { b.sampleFilter = fs[si] }
             if let cs = corrections, si < cs.count { b.correction = cs[si] }
             // 手动分段修改（看板上拖过 / 删过的段）：删掉的段不用；摆过的段按手动位置，不再套自动对齐

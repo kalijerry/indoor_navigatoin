@@ -223,6 +223,7 @@ public enum SurveySegments {
         /// 建议挪动要「唯一」：离最优位置超过 probeCm 的地方残差不能和最优差不多（≤ 最优 × ambiguity），
         /// 最优也不能在搜索范围边上（说明真正的最低点在范围外或者根本没有明显的最低点）
         public var ambiguity = 1.1
+        public var vector = VectorConfig()
         public init() {}
     }
 
@@ -234,8 +235,13 @@ public enum SurveySegments {
         public var deleted: Bool
         /// 这段中点离这遍最近一个真值点（起点 / 途中长按修正）走了多远（m）：越远 ARKit 累积漂移越大，越可能画偏
         public var driftM: Double?
-        public init(id: String, session: String, samples: [(p: Point2, t: Double, v: Double)], deleted: Bool, driftM: Double? = nil) {
+        public var vectors: [VectorSample]
+        public var vectorReferenceEligible: Bool
+        public init(id: String, session: String, samples: [(p: Point2, t: Double, v: Double)], deleted: Bool, driftM: Double? = nil,
+                    vectors: [VectorSample] = [], vectorReferenceEligible: Bool = true) {
             self.id = id; self.session = session; self.samples = samples; self.deleted = deleted; self.driftM = driftM
+            self.vectors = vectors
+            self.vectorReferenceEligible = vectorReferenceEligible
         }
     }
 
@@ -259,6 +265,7 @@ public enum SurveySegments {
         public var flat: Bool? = nil
         /// 能验证的重叠长度（m）：和这段对得上、而且挪 probeCm 残差会明显变大的那几段的重叠
         public var verifiableM: Double? = nil
+        public var vectorCheck: VectorCheck? = nil
     }
 
     /// 每段的评定（和输入一一对应；删掉的段也评，方便看删得对不对，但它不当别人的参考）
@@ -339,11 +346,13 @@ public enum SurveySegments {
             guard rs.count >= 4 else { return 0 }
             return median(rs) - r0.r
         }
+        let vectorChecks = vectorConsistency(pieces, config: config.vector)
         return pieces.indices.map { k in
             guard let r0 = residual(k, dx: 0, dy: 0), Double(r0.n) * step >= config.minOverlapM else {
                 let n = residual(k, dx: 0, dy: 0)?.n ?? 0
                 return Verdict(grade: .gray, overlapM: (Double(n) * step * 10).rounded() / 10, residualUT: nil, conflicts: [:],
-                               suggestDx: nil, suggestDy: nil, suggestResidualUT: nil, driftM: pieces[k].driftM.map { ($0 * 10).rounded() / 10 })
+                               suggestDx: nil, suggestDy: nil, suggestResidualUT: nil, driftM: pieces[k].driftM.map { ($0 * 10).rounded() / 10 },
+                               vectorCheck: vectorChecks[k])
             }
             // 和每一段单独比（重叠够的）。评定用「至少和一半（按重叠长度算）对得上」：
             // 按残差从小到大，取累计重叠到一半的那个（加权下中位）。所以两条对不上时两条都红；
@@ -415,7 +424,7 @@ public enum SurveySegments {
             return Verdict(grade: grade, overlapM: (Double(r0.n) * step * 10).rounded() / 10, residualUT: (score * 100).rounded() / 100,
                            conflicts: conf, suggestDx: sug?.dx, suggestDy: sug?.dy, suggestResidualUT: sug.map { ($0.r * 100).rounded() / 100 },
                            likelyWrong: likely, driftM: pieces[k].driftM.map { ($0 * 10).rounded() / 10 },
-                           flat: flat, verifiableM: (Double(verifiableN) * step * 10).rounded() / 10)
+                           flat: flat, verifiableM: (Double(verifiableN) * step * 10).rounded() / 10, vectorCheck: vectorChecks[k])
         }
     }
 
