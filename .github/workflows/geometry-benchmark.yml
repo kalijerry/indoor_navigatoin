@@ -1,0 +1,82 @@
+name: Grid geometry benchmark
+
+on:
+  pull_request:
+    paths:
+      - ios/HPASSKit/Sources/HPASSKit/Magnetic/GridTraversal.swift
+      - ios/HPASSKit/Sources/HPASSKit/Magnetic/WalkableMap.swift
+      - ios/HPASSKit/Sources/HPASSKit/Routing/GridRouter.swift
+      - ios/HPASSKit/Tests/HPASSKitTests/GridGeometryReplayTests.swift
+      - .github/workflows/geometry-benchmark.yml
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Build both revisions with the same fixture
+        run: |
+          testfile=ios/HPASSKit/Tests/HPASSKitTests/GridGeometryReplayTests.swift
+          cp "candidate/$testfile" "base/$testfile"
+          for revision in base candidate; do
+            swift build --package-path "$revision/ios/HPASSKit" -c release --build-tests
+          done
+      - name: Replay on one host
+        shell: bash
+        env:
+          HPASS_GEOMETRY_TIMING: "1"
+        run: |
+          set -eo pipefail
+          for round in 1 2 3; do
+            for revision in base candidate; do
+              filter=GridGeometryReplayTests
+              if [[ $revision == base ]]; then filter+=/testRouteTiming; fi
+              swift test --package-path "$revision/ios/HPASSKit" -c release --skip-build --filter "$filter" \
+                | tee "$RUNNER_TEMP/geometry-$revision-$round.log"
+            done
+          done
+      - name: Report median elapsed times
+        shell: python
+        run: |
+          import os
+          import re
+          from pathlib import Path
+          from statistics import median
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          def times(revision, label):
+              values = []
+              for run in (1, 2, 3):
+                  log = (root / f"geometry-{revision}-{run}.log").read_text()
+                  match = re.search(rf"^{label}: [^\n]*, ([0-9.eE+\-]+) ms$", log, re.M)
+                  if not match:
+                      raise ValueError(f"Missing '{label}' timing for {revision} run {run}")
+                  values.append(float(match[1]))
+              return median(values)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print("Release build on one macOS runner. Median of three runs. Times are informational.\n", file=out)
+              print("| Workload | Baseline (ms) | Candidate (ms) |", file=out)
+              print("| --- | ---: | ---: |", file=out)
+              for route in ("direct", "detour"):
+                  label = "GridRouter " + route
+                  print(f"| 100 {route} routes | {times('base', label):.3f} | {times('candidate', label):.3f} |", file=out)
+              for motion in ("short motion", "long sightline"):
+                  old = times("candidate", motion + " legacy")
+                  new = times("candidate", motion + " current")
+                  print(f"| 12,000 {motion} checks | {old:.3f} | {new:.3f} |", file=out)
+              print("\nSegment baseline uses the fixture's copy of the half-cell sampler. "
+                    "Route timings use each revision's production router.", file=out)

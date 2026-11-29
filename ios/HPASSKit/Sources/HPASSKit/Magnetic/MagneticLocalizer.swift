@@ -640,31 +640,37 @@ public final class MagneticLocalizer {
         return out
     }
 
-    /// 定位中途地图几何变了（挪了货架 / 墙 / 门、改了通道，NAV-001）：换成新的可走区域和射线模型，不重新开始。
-    /// 冷启动撒粒子的范围按新可走区域重算；落进新障碍物里的粒子挪到 2 m 内最近的可走处，挪不了的大幅降权。
-    /// 后台挑战者一起换。
+    /// 更新可走区域、射线模型及后台挑战者。落进障碍物的粒子投影到 2 m 内最近的可走点，投影失败则权重归零。
+    /// 新图没有保留任何有效权重时重搜；上一个定位点失效时撤回定位。
     public func replaceGeometry(walkable w: WalkableMap?, raycaster rc: ShelfRaycaster?) {
         walkable = w
         raycaster = rc
         mappedCells = Self.mappedCells(field: field, walkable: w)
-        if let w {
-            var hasWalkableParticle = false
+        if let w, w.walkableCellCount > 0 {
             for i in xs.indices {
                 let p = Point2(xs[i], ys[i])
-                if w.isWalkable(p) { hasWalkableParticle = true; continue }
+                if w.isWalkable(p) { continue }
                 if let q = w.nearestWalkable(to: p, radiusCm: 200) {
                     xs[i] = q.x; ys[i] = q.y
-                    hasWalkableParticle = true
                 } else {
-                    logw[i] -= 20
+                    logw[i] = -.infinity
                 }
             }
-            if !hasWalkableParticle, w.walkableCellCount > 0 {
-                // 新图与粒子云完全不重叠。旧位置已经失效，直接重搜，避免粒子永久困在障碍物里。
+            if !logw.contains(where: { $0.isFinite }) {
                 reset(start: nil)
             } else {
                 normalize()
+                if let p = committed, !w.isWalkable(p) {
+                    declareLost()
+                    lastCenter = nil
+                    stationaryFrozen = false
+                    frozenBuffer.removeAll()
+                } else if let p = lastGoodFix, !w.isWalkable(p) {
+                    lastGoodFix = nil
+                }
             }
+        } else if w != nil {
+            reset(start: nil)
         }
         challenger?.replaceGeometry(walkable: w, raycaster: rc)
     }
@@ -697,8 +703,15 @@ public final class MagneticLocalizer {
     ///   其余在整圆上均匀。惯导方向来自罗盘 + 地图朝向时设 0.5 左右；完全没有参考时设 0。
     /// - Parameter walkableTries: 给了 start 时，撒到不可走区域的粒子重新抽几次（0 = 原有行为：直接挪到 3 m 内最近的可走点）。
     ///   撒得很开（例如 Wi-Fi 粗定位，σ 8 m）时用：挪到最近可走点会把粒子堆在通道边上。
-    public func reset(start: Point2?, spreadCm: Double = 150, headingUnknown: Bool = false, priorFraction: Double = 0,
+    public func reset(start requestedStart: Point2?, spreadCm: Double = 150, headingUnknown: Bool = false, priorFraction: Double = 0,
                       walkableTries: Int = 0) {
+        var start = requestedStart
+        if let s = start, let w = walkable, w.walkableCellCount > 0 {
+            start = w.nearestWalkable(to: s, radiusCm: 300)
+        }
+        // 粗先验的中心可能在障碍物里，误差范围仍可覆盖通道。保留重抽可走粒子的机会，
+        // 但只有能放上地图的中心才可作为已知起点。
+        let sampleCenter = walkableTries > 0 && spreadCm > 0 ? requestedStart : start
         pathSinceResetCm = start == nil ? 0 : 3000     // 已知起点：不用等走够路
         sinceFixCm = 0
         stationaryFrozen = false
@@ -724,7 +737,7 @@ public final class MagneticLocalizer {
         logw = [Double](repeating: 0, count: n)
         for i in 0..<n {
             var p: Point2
-            if let s = start {
+            if let s = sampleCenter {
                 p = Point2(s.x + rng.normal() * spreadCm, s.y + rng.normal() * spreadCm)
                 if let w = walkable {
                     var k = 0
@@ -732,15 +745,7 @@ public final class MagneticLocalizer {
                         p = Point2(s.x + rng.normal() * spreadCm, s.y + rng.normal() * spreadCm)
                         k += 1
                     }
-                    if !w.isWalkable(p) {
-                        if let near = w.nearestWalkable(to: p, radiusCm: 300) {
-                            p = near
-                        } else if w.isWalkable(s) {
-                            p = s
-                        } else {
-                            p = w.nearestWalkable(to: s, radiusCm: 300) ?? randomPosition()
-                        }
-                    }
+                    if !w.isWalkable(p) { p = w.nearestWalkable(to: p, radiusCm: 300) ?? start ?? randomPosition() }
                 }
             } else {
                 p = randomPosition()
@@ -1152,10 +1157,12 @@ public final class MagneticLocalizer {
             }
             var np = Point2(nx, ny)
             if let w = walkable {
-                if !w.isSegmentClear(from: old, to: np) {
+                if !w.isSegmentClear(from: old, to: np, includingEndpointCorners: true) {
                     // 贴墙滑：整步走不过去时先试只走 x、再试只走 y（人沿墙 / 店铺边走，推算的方向偏了一点）
                     let slide = config.wallSlide
-                        ? [Point2(np.x, old.y), Point2(old.x, np.y)].first { $0 != old && w.isSegmentClear(from: old, to: $0) }
+                        ? [Point2(np.x, old.y), Point2(old.x, np.y)].first {
+                            $0 != old && w.isSegmentClear(from: old, to: $0, includingEndpointCorners: true)
+                        }
                         : nil
                     if let sp = slide, !(roomGraph?.crossesWithoutDoor(from: old, to: sp) ?? false) {
                         np = sp
@@ -1738,7 +1745,7 @@ public final class MagneticLocalizer {
             if let w = walkable {
                 if src[i] >= 0 {
                     let origin = Point2(xs[src[i]], ys[src[i]])
-                    if !w.isSegmentClear(from: origin, to: p) || roomGraph?.crossesWithoutDoor(from: origin, to: p) == true {
+                    if !w.isSegmentClear(from: origin, to: p, includingEndpointCorners: true) || roomGraph?.crossesWithoutDoor(from: origin, to: p) == true {
                         p = origin
                     }
                 } else if !w.isWalkable(p) {
@@ -2010,7 +2017,7 @@ public final class MagneticLocalizer {
             let old = Point2(xs[i], ys[i]), c = cs[i]
             var p = Point2(c.x + (old.x - c.x) * factor, c.y + (old.y - c.y) * factor)
             p = Point2(min(max(p.x, 0), field.widthCm), min(max(p.y, 0), field.heightCm))
-            if let w = walkable, !w.isSegmentClear(from: old, to: p) { continue }
+            if let w = walkable, !w.isSegmentClear(from: old, to: p, includingEndpointCorners: true) { continue }
             if let g, g.roomIndex(at: p) != g.roomIndex(at: old) { continue }
             if roomGraph?.crossesWithoutDoor(from: old, to: p) == true { continue }
             xs[i] = p.x

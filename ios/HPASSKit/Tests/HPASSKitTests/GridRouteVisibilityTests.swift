@@ -63,5 +63,8 @@ final class GridRouteVisibilityTests: XCTestCase {
         XCTAssertTrue(walk.isWalkable(vertex))
         XCTAssertNil(router.path(from: vertex, to: target))
         XCTAssertNil(router.path(from: target, to: vertex))
+        let planner = RoutePlanner(shelves: [], crosses: [], walkable: walk)
+        XCTAssertFalse(planner.isLineClear(from: vertex, to: target))
+        XCTAssertFalse(planner.isLineClear(from: target, to: vertex))
     }
 }
