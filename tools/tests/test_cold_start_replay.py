@@ -34,6 +34,7 @@ class ColdStartScoringTests(unittest.TestCase):
         self.assertTrue(score["unique10"])
         self.assertTrue(score["wrong20"])
         self.assertFalse(score["nofix10"])
+        self.assertEqual(score["post_first_correct_error_m"]["n"], 3)
 
     def test_endpoint_holding_can_be_wrong_even_when_all_prior_frames_were_in_range(self):
         score = replay.score_trial(trial(), [replay.Update(19999, (1499.95, 0.0))], lambda _: True)
@@ -111,6 +112,14 @@ class GeometryAndWorkflowTests(unittest.TestCase):
             self.assertEqual(len(bands), 1)
             self.assertTrue(bands[0].contains(1000, 99))
             self.assertFalse(bands[0].contains(1000, 101))
+
+    def test_private_map_supports_wrapped_service_shape(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "map.json"
+            obj = {"units": [{"id": "a", "category": "walkway", "polygon": ["0", "0", "400", "0", "400", "110", "0", "110"]}]}
+            path.write_text(json.dumps(json.dumps({"success": True, "data": json.dumps(obj)})))
+            self.assertEqual(replay.map_root(path), obj)
+            self.assertTrue(replay.labeled_corridors(replay.map_root(path))[0].contains(200, 50))
 
     def test_turn_and_separated_corridor_strata_are_observable(self):
         ref = replay.Reference([(0, 100, 50), (100, 300, 50), (200, 300, 250), (300, 300, 450)])

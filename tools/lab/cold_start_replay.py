@@ -197,6 +197,10 @@ def score_trial(trial, updates, has_support):
         result["first_fix_error_m"] = published[0][2] / 100
     result["first_fix_censored_m"] = None if published else min(FOLLOWUP_CM, ref.at(after_end)[1] - start_distance) / 100
     result["post_fix_error_m"] = distribution(error / 100 for _, _, error in published)
+    first_correct = next((time for time, _, error in published if error <= 300), None)
+    result["first_correct_fix_m"] = next((distance / 100 for _, distance, error in published if error <= 300), None)
+    continuation = [error / 100 for time, _, error in published if first_correct is not None and time >= first_correct]
+    result["post_first_correct_error_m"] = distribution(continuation)
     for horizon in HORIZONS:
         target = ref.at_distance(start_distance + 100 * horizon)
         eligible = target is not None and target[0] <= trial.end_ms
@@ -245,13 +249,27 @@ def coverage_sampler(path):
 
 def map_root(path):
     obj = read_json(path)
-    return obj.get("data", obj)
+    if isinstance(obj, str):
+        obj = json.loads(obj)
+    if isinstance(obj, dict) and "data" in obj:
+        obj = obj["data"]
+        if isinstance(obj, str):
+            obj = json.loads(obj)
+    if not isinstance(obj, dict):
+        raise ValueError("unsupported map JSON")
+    return obj
 
 
 def polygon(identifier, vertices):
     if len(vertices) < 6 or len(vertices) % 2:
         return None
-    return Unit(identifier, list(zip(vertices[::2], vertices[1::2])))
+    try:
+        coords = list(map(float, vertices))
+    except (TypeError, ValueError):
+        return None
+    if not all(map(math.isfinite, coords)):
+        return None
+    return Unit(identifier, list(zip(coords[::2], coords[1::2])))
 
 
 def labeled_corridors(obj):
@@ -267,7 +285,7 @@ def passage_bands(obj):
         if item.get("shapeType") != "MapCross":
             continue
         try:
-            ax, ay, bx, by = map(float, item["points"])
+            ax, ay, bx, by = map(float, item["points"][:4])
             width = float(item["lineWidth"])
         except (ValueError, TypeError, KeyError):
             continue
@@ -632,6 +650,7 @@ def summarize_acquisition(rows):
             "attempts": len(rows), "start_map_supported": rate(rows, "start_map_supported"),
             "first_fix_m": distribution(row["first_fix_m"] for row in rows if row["first_fix_m"] is not None),
             "first_fix_m_survival_median": first_fix_km(rows),
+            "first_correct_fix_m": distribution(row["first_correct_fix_m"] for row in rows if row["first_correct_fix_m"] is not None),
             "censored_first_fix": sum(row["first_fix_m"] is None for row in rows)}
     for horizon in HORIZONS:
         data[f"eligible{horizon}"] = sum(row[f"eligible{horizon}"] for row in rows)
