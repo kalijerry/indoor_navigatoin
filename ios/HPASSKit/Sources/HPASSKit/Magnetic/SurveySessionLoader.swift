@@ -36,7 +36,6 @@ public enum SurveySessionLoader {
     /// AR 坐标不动
     public static func load(_ dir: URL, requireAnchors: Bool = true, mapOriginOffsetCm: Point2 = .zero,
                             sensorOnly: Bool = false) throws -> SurveySession {
-        let shift = mapShift(dir, mapOriginOffsetCm: mapOriginOffsetCm)
         func rows(_ name: String, required: Bool = true) throws -> [[Substring]] {
             let url = dir.appendingPathComponent(name)
             guard let text = try? String(contentsOf: url, encoding: .utf8) else {
@@ -53,9 +52,10 @@ public enum SurveySessionLoader {
         }
         if sensorOnly {
             var session = SurveySession(name: dir.lastPathComponent, imu: imu, raw: raw, poses: [], anchors: [])
-            session.appBias = appBias(dir)
+            session.appBias = recordedAppBias(dir)
             return session
         }
+        let shift = mapShift(dir, mapOriginOffsetCm: mapOriginOffsetCm)
         var poses = try rows("arkit_pose.csv").compactMap { r -> SurveySession.Pose? in
             guard r.count >= 9, let t = Int64(r[0]), let x = Double(r[1]), let z = Double(r[3]) else { return nil }
             var rotation: SurveySession.Pose.CameraRotation?
@@ -96,14 +96,19 @@ public enum SurveySessionLoader {
     /// 老会话没有，就从 log.txt 里找「开始录制：<会话名>」之前最近一次「存下本机磁力计偏置（…）：x, y, z µT」
     /// （中间作废过存档就不算）。都没有 = nil（建图退回「原始 − iOS 校准」的中位数）。
     public static func appBias(_ dir: URL) -> (Double, Double, Double)? {
+        if let bias = recordedAppBias(dir) { return bias }
+        guard let text = try? String(contentsOf: dir.appendingPathComponent("log.txt"), encoding: .utf8) else { return nil }
+        return appBias(log: text, session: dir.lastPathComponent)
+    }
+
+    private static func recordedAppBias(_ dir: URL) -> (Double, Double, Double)? {
         if let d = try? Data(contentsOf: dir.appendingPathComponent("meta.json")),
            let m = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
            let b = m["mag_bias_ut"] as? [Any], b.count >= 3,
            let x = MapGeometry.num(b[0]), let y = MapGeometry.num(b[1]), let z = MapGeometry.num(b[2]) {
             return (x, y, z)
         }
-        guard let text = try? String(contentsOf: dir.appendingPathComponent("log.txt"), encoding: .utf8) else { return nil }
-        return appBias(log: text, session: dir.lastPathComponent)
+        return nil
     }
 
     static func appBias(log text: String, session: String) -> (Double, Double, Double)? {

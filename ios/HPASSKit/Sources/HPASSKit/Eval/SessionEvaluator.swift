@@ -333,7 +333,7 @@ public enum SessionEvaluator {
                                 onTrack: ((TrackPoint) -> Void)? = nil) throws -> EvalReport {
         // 公开数据集基准 / 盲测会话：会话里有 truth.csv（t_ms,x_cm,y_cm）就直接当参考轨迹（位姿是合成的或根本没有，不能再对齐）；
         // 这时不需要 anchors.csv（盲测机不建图、没有锚点）
-        if blindTrack && (motion != .pdrIMU || oracleStart || ble != nil || wifi != nil) {
+        if blindTrack && (motion != .pdrIMU || oracleStart || ble != nil || wifi != nil || !learnedStepScales.isEmpty) {
             throw BlindReplayError.requiresUnseededIMU
         }
         if resetAtMs != nil && !blindTrack { throw BlindReplayError.requiresUnseededIMU }
@@ -359,10 +359,16 @@ public enum SessionEvaluator {
         let pdr = motion == .pdrIMU
         // 冷启动配置档按地图外框面积取（和 App 实时定位页一样：小场地的搜索更强，见 SmallMapColdStart）；
         // 已知起点下面马上换成跟踪档，不传（不多撒一遍冷启动粒子，随机数序列和原来一样）
-        let sh = ShadowLocalizer(field: field, walkable: walkable, useRawMag: !s.raw.isEmpty, configure: configure, seed: seed,
+        let sh = ShadowLocalizer(field: field, walkable: walkable, useRawMag: blindTrack || !s.raw.isEmpty, configure: configure, seed: seed,
                                 coldStartGate: coldStartGate, visualOdometry: !pdr,
                                 mapAreaM2: oracleStart ? nil : map.width * map.height / 10_000)
-        sh.fixedBias = Self.usableAppBias(s)
+        if blindTrack {
+            // Start-of-recording calibration is available causally. Avoid a plausibility
+            // check over the full held-out trace; without metadata the shadow learns online.
+            sh.fixedBias = s.appBias.flatMap { b in b.0.isFinite && b.1.isFinite && b.2.isFinite ? b : nil }
+        } else {
+            sh.fixedBias = Self.usableAppBias(s)
+        }
         sh.bleMap = ble
         sh.crossCheckEnabled = crossCheck
         // 真实计步：惯导引擎和 App 实时定位页同一份配置（FusionEngine.live，罗盘关）。
@@ -487,7 +493,7 @@ public enum SessionEvaluator {
         for (_, _, e) in evs {
             switch e {
             case .imu(var x):
-                sh.imu(x)
+                sh.imu(x, useCalibratedBeforeRaw: blindTrack)
                 // App 有偏置存档时喂惯导的磁场 = 原始 − 偏置（不是 iOS 校准值）
                 if let b = sh.fixedBias, let r = lastRawV, abs(r.t - x.tMs) <= 30 {
                     x.mx = r.v.0 - b.0; x.my = r.v.1 - b.1; x.mz = r.v.2 - b.2

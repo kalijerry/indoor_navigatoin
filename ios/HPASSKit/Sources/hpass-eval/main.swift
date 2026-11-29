@@ -50,7 +50,8 @@ guard !cli.contains("--reset-at-ms") || (resetAtMs != nil && blindTrack) else {
     exit(2)
 }
 if blindTrack && (arg("--motion") != "pdr-imu" || arg("--track-out") == nil || !cli.contains("--no-ble")
-    || ["--oracle-start", "--wifi", "--track-compass", "--cold-compass-deg", "--vio-k", "--dr-dump", "--residual-out"].contains(where: cli.contains)) {
+    || ["--oracle-start", "--wifi", "--track-compass", "--cold-compass-deg", "--carry-k", "--k-state", "--vio-k",
+        "--dr-dump", "--residual-out"].contains(where: cli.contains)) {
     print("--blind-track requires --motion pdr-imu, --no-ble, and --track-out, with no seeded or reference-based options")
     exit(2)
 }
@@ -378,7 +379,7 @@ do {
                                                   onTrack: trackOut == nil && odoOut == nil && diagOut == nil ? nil : { p in
                 func f1(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? "" }
                 func f3(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }
-                let reference = p.hasReference ? p.reference : nil
+                let reference: Point2? = p.hasReference ? p.reference : nil
                 if diagOut != nil {
                     diagLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),\(p.converged ? 1 : 0),"
                                      + "\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(reference?.x)),\(f1(reference?.y)),"
@@ -392,7 +393,11 @@ do {
                                     + "\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),"
                                     + [p.scaleMedian, p.scaleSigma, p.stepK].map { $0.map { String(format: "%.4f", $0) } ?? "" }.joined(separator: ","))
                 }
-                trackLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),"
+                func coordinate(_ v: Double?) -> String {
+                    if blindTrack { return v.flatMap { $0.isFinite ? String($0) : nil } ?? "" }
+                    return f1(v)
+                }
+                trackLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(coordinate(p.estimate?.x)),\(coordinate(p.estimate?.y)),"
                                   + "\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(reference?.x)),\(f1(reference?.y)),"
                                   + "\(p.roomId ?? ""),\(p.roomId == nil ? "" : String(format: "%.3f", p.roomMass)),\(p.carryMode.rawValue),\(p.frozen ? 1 : 0),"
                                   + "\(p.published ? 1 : 0),\(p.forcedReset ? 1 : 0)")

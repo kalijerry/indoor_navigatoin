@@ -65,6 +65,58 @@ final class EvalMotionTests: XCTestCase {
         return (map, built, t, root)
     }
 
+    func testBlindReplayWorksWithSensorsAloneAndEmitsOneLossEvent() throws {
+        let (map, built, t, root) = try setup()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.removeItem(at: t.appendingPathComponent("truth.csv"))
+        try FileManager.default.removeItem(at: t.appendingPathComponent("arkit_pose.csv"))
+        let reset: Int64 = 1_700_000_104_000
+        for enabled in [false, true] {
+            var track: [SessionEvaluator.TrackPoint] = []
+            let report = try SessionEvaluator.evaluate(dir: t, map: map, field: built.field, ble: nil, walkable: nil,
+                configure: {
+                    $0.coldSequenceValidation = enabled
+                    $0.coldStartParticleCount = 300
+                }, motion: .pdrIMU,
+                blindTrack: true, resetAtMs: reset, onTrack: { track.append($0) })
+            XCTAssertEqual(report.refPoints, 0)
+            XCTAssertGreaterThan(track.count, 20)
+            XCTAssertTrue(track.allSatisfy { !$0.hasReference })
+            let losses = track.filter(\.forcedReset)
+            XCTAssertEqual(losses.count, 1)
+            let loss = try XCTUnwrap(losses.first)
+            XCTAssertGreaterThanOrEqual(loss.tMs, reset)
+            XCTAssertFalse(loss.published)
+            XCTAssertNil(loss.estimate)
+        }
+    }
+
+    func testBlindReplayPrefixDoesNotDependOnFutureRawReadings() throws {
+        let (map, built, t, root) = try setup()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "{\"mag_bias_ut\":[4,5,6]}".write(to: t.appendingPathComponent("meta.json"), atomically: true, encoding: .utf8)
+        let t0: Int64 = 1_700_000_100_000
+        let prefixEnd = t0 + 4_000
+        func prefix(futureX: Int) throws -> [SessionEvaluator.TrackPoint] {
+            var raw = "t_ms,mx,my,mz\n"
+            for i in 0...550 {
+                let now = t0 + Int64(i * 20)
+                raw += "\(now),\(now <= prefixEnd ? 47 : futureX),12,24\n"
+            }
+            try raw.write(to: t.appendingPathComponent("mag_raw.csv"), atomically: true, encoding: .utf8)
+            var track: [SessionEvaluator.TrackPoint] = []
+            _ = try SessionEvaluator.evaluate(dir: t, map: map, field: built.field, ble: nil, walkable: nil,
+                configure: { $0.coldStartParticleCount = 300 }, motion: .pdrIMU, blindTrack: true,
+                onTrack: { if $0.tMs <= prefixEnd { track.append($0) } })
+            return track
+        }
+        let a = try prefix(futureX: 47), b = try prefix(futureX: 2_000)
+        XCTAssertTrue(a.contains { $0.estimate != nil })
+        XCTAssertEqual(a.map(\.tMs), b.map(\.tMs))
+        XCTAssertEqual(a.map(\.estimate), b.map(\.estimate))
+        XCTAssertEqual(a.map(\.published), b.map(\.published))
+    }
+
     func testPdrIMUTracksFromRealIMUWithoutPoses() throws {
         let (map, built, t, root) = try setup()
         defer { try? FileManager.default.removeItem(at: root) }

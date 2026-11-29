@@ -1,0 +1,191 @@
+import csv
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
+import cold_start_replay as replay
+
+
+def rectangle(name, x0, y0, x1, y1):
+    return replay.polygon(name, [x0, y0, x1, y0, x1, y1, x0, y1])
+
+
+def line(cm=3000):
+    return replay.Reference([(t, t / 10, 0.0) for t in range(0, cm * 10 + 1, 100)])
+
+
+def trial(ref=None, mode="cold", start=0):
+    ref = ref or line()
+    session = replay.Session("route-fake", "independent", Path("."), (ref,), 0, ref.times[-1])
+    return replay.Trial("window-1", session, ref, mode, start, ref.times[-1])
+
+
+class ColdStartScoringTests(unittest.TestCase):
+    def test_exact_arc_length_uses_past_state_and_includes_endpoint_wrong(self):
+        ref = replay.Reference([(0, 0.0, 0.0), (10000, 995.0, 0.0), (10100, 1015.0, 0.0),
+                                (20000, 1999.0, 0.0), (20100, 2019.0, 0.0)])
+        score = replay.score_trial(trial(ref), [replay.Update(10000, (1000, 0)), replay.Update(10030, (0, 0)),
+                                                 replay.Update(20000, (1499.5, 0))], lambda _: True)
+        self.assertEqual(ref.at_distance(1000), (10025, (1000.0, 0.0)))
+        self.assertTrue(score["unique10"])
+        self.assertTrue(score["wrong20"])
+        self.assertFalse(score["nofix10"])
+
+    def test_endpoint_holding_can_be_wrong_even_when_all_prior_frames_were_in_range(self):
+        score = replay.score_trial(trial(), [replay.Update(19999, (1499.95, 0.0))], lambda _: True)
+        self.assertTrue(score["wrong20"])
+
+    def test_early_wrong_publish_and_lost_at_checkpoint_are_both_counted(self):
+        score = replay.score_trial(trial(), [replay.Update(1000, (601.0, 0)), replay.Update(9990, None)], lambda _: False)
+        self.assertTrue(score["wrong20"])
+        self.assertFalse(score["active10"])
+        self.assertFalse(score["nofix10"])
+        self.assertFalse(score["start_map_supported"])
+        self.assertEqual(score["first_fix_m"], 1)
+
+    def test_strict_five_meter_boundary(self):
+        score = replay.score_trial(trial(), [replay.Update(20000, (1500, 0))], lambda _: True)
+        self.assertFalse(score["wrong20"])
+
+    def test_short_and_censored_eligible_denominators_are_independent(self):
+        score = replay.score_trial(trial(line(1500)), [], lambda _: True)
+        self.assertTrue(score["eligible10"])
+        self.assertFalse(score["eligible20"])
+        self.assertTrue(score["nofix10"])
+        self.assertIsNone(score["wrong20"])
+        self.assertEqual(score["first_fix_censored_m"], 15)
+        self.assertIsNone(replay.first_fix_km([score]))
+
+    def test_causal_hold_expires_and_later_publication_does_not_fill_checkpoint(self):
+        score = replay.score_trial(trial(), [replay.Update(9400, (990, 0)), replay.Update(10001, (1000, 0))], lambda _: True)
+        self.assertFalse(score["active10"])
+        self.assertFalse(score["nofix10"])
+
+    def test_reacquisition_resets_distance_and_requires_matched_pre_loss_active(self):
+        loss = trial(line(4000), "reacquisition", 12000)
+        before = replay.score_trial(loss, [replay.Update(11990, (1200, 0)), replay.Update(12100, None, True),
+                                           replay.Update(13000, (1300, 0))], lambda _: True)
+        after = replay.score_trial(loss, [replay.Update(12100, None, True), replay.Update(13000, (1300, 0))], lambda _: True)
+        self.assertTrue(before["active_before_loss"])
+        self.assertFalse(after["active_before_loss"])
+        self.assertAlmostEqual(before["first_fix_m"], 0.9)
+        result = replay.evaluate_acquisition([{**before, "seed": 1}], [{**after, "seed": 1}], "reacquisition")
+        self.assertEqual(result["all_injected_attempts"], 1)
+        self.assertEqual(result["matched_pre_loss_active_attempts"], 0)
+        self.assertEqual(result["pre_loss_active"]["existing"]["count"], 1)
+
+    def test_session_bootstrap_reports_cluster_count_instead_of_seed_count(self):
+        pairs = [({"session": label, "unique10": False}, {"unique10": label == "route-a"})
+                 for label in ("route-a", "route-b") for _ in range(10)]
+        comparison = replay.paired_interval(pairs, "unique10")
+        self.assertEqual(comparison["sessions"], 2)
+        self.assertEqual(comparison["delta"], 0.5)
+        self.assertEqual(comparison["ci90"], [0, 1])
+
+
+class GeometryAndWorkflowTests(unittest.TestCase):
+    def test_corridor_clips_segment_that_crosses_gap_despite_inside_endpoints(self):
+        mask = replay.CorridorMask([[rectangle("a", 0, -50, 1000, 50)], [rectangle("b", 2000, -50, 3000, 50)]])
+        ref = replay.Reference([(0, 500.0, 0.0), (100, 2500.0, 0.0)])
+        pieces = list(mask.clip(ref))
+        self.assertEqual([part.distances[-1] for part in pieces], [500, 500])
+        self.assertEqual([part.times for part in pieces], [[0, 25], [75, 100]])
+
+    def test_geojson_mask_respects_holes_and_band_uses_authored_width(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "mask.geojson"
+            path.write_text(json.dumps({"type": "Polygon", "coordinates": [
+                [[0, -100], [2000, -100], [2000, 100], [0, 100], [0, -100]],
+                [[900, -50], [1100, -50], [1100, 50], [900, 50], [900, -50]],
+            ]}))
+            mask = replay.CorridorMask(replay.geojson_corridors(path))
+            self.assertEqual(mask.intervals((0, 0), (2000, 0)), [(0, 0.45), (0.55, 1)])
+            bands = replay.passage_bands({"mapElementList": [
+                {"shapeType": "MapCross", "points": [0, 0, 2000, 0], "lineWidth": 200},
+                {"shapeType": "MapCross", "points": [0, 0, 2000, 0], "lineWidth": 0},
+            ]})
+            self.assertEqual(len(bands), 1)
+            self.assertTrue(bands[0].contains(1000, 99))
+            self.assertFalse(bands[0].contains(1000, 101))
+
+    def test_turn_and_separated_corridor_strata_are_observable(self):
+        ref = replay.Reference([(0, 100, 50), (100, 300, 50), (200, 300, 250), (300, 300, 450)])
+        case = trial(ref, "tracking")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "map.json"
+            path.write_text(json.dumps({"units": [
+                {"id": "a", "category": "walkway", "polygon": [0, 0, 400, 0, 400, 110, 0, 110]},
+                {"id": "bend", "category": "walkway", "polygon": [250, 50, 350, 50, 350, 500, 250, 500]},
+                {"id": "b", "category": "corridor", "polygon": [0, -110, 400, -110, 400, -10, 0, -10]},
+            ]}))
+            geometry = replay.TrackingGeometry(path, [case.session])
+            self.assertEqual([unit.id for unit in geometry.adjacent["a"]], ["b"])
+            plans = tuple(replay.tracking_plan(case, geometry))
+            metrics = replay.tracking_scores(plans, case, [replay.Update(0, (100, -50))])
+            self.assertTrue(metrics["turn"])
+            self.assertTrue(any(crossed for _, crossed in metrics["adjacent_corridor"]))
+
+    def test_tracking_gate_checks_coverage_and_error(self):
+        before = replay.tracking_metrics([(0.3, False)] * 10)
+        after = replay.tracking_metrics([(3.0, True)] * 8 + [(None, False)] * 2)
+        self.assertEqual(replay.tracking_gate(before, after, 10)["status"], "regression")
+        self.assertEqual(replay.tracking_gate(before, before, 10)["status"], "within_tolerance")
+        self.assertEqual(replay.tracking_gate(before, before, 0)["status"], "unresolved")
+
+    def test_end_to_end_prepared_split_exports_safe_paired_scores(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "public" / "ilc-imu"
+            build, heldout = base / "build" / "build-name", base / "test" / "heldout-name"
+            build.mkdir(parents=True)
+            heldout.mkdir(parents=True)
+            (base / "manifest.json").write_text(json.dumps({"build": [build.name], "test": [heldout.name], "drift": "imu"}))
+            (base / "map.json").write_text("{}")
+            (heldout / "imu.csv").write_text("t_ms,value\n" + "".join(f"{t},1\n" for t in range(0, 40100, 100)))
+            (heldout / "truth.csv").write_text("t_ms,x_cm,y_cm\n" + "".join(f"{t},{t / 10},0\n" for t in range(0, 40100, 100)))
+            for sensitive in ("anchors.csv", "pedometer.csv", "ble.csv", "log.txt", "meta.json"):
+                (heldout / sensitive).write_text('{"personal":"heldout-name","format_version":4}')
+            binary, output = root / "eval", root / "report.json"
+            binary.touch()
+            invocations = []
+
+            def fake_eval(args, command):
+                options = dict(zip(command, command[1:]))
+                self.assertEqual(options["--build"], str(build))
+                invocations.append((options["--cold-sequence"], "--blind-track" in command))
+                field = {"cellCm": 100, "cols": 40, "rows": 1, "cells": [[1, 1, 1]] * 40, "sigma": [[1, 1, 1]] * 40}
+                Path(options["--field-out"]).write_text(json.dumps(field))
+                with Path(options["--track-out"]).open("w", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(("session", "run", "t_ms", "est_x", "est_y", "published", "forced_reset"))
+                    for window in sorted(Path(options["--test"]).iterdir()):
+                        self.assertNotIn("heldout-name", window.name)
+                        self.assertFalse((window / "anchors.csv").exists())
+                        self.assertFalse((window / "pedometer.csv").exists())
+                        self.assertNotIn("heldout-name", (window / "meta.json").read_text())
+                        self.assertEqual((window / "truth.csv").exists(), "--oracle-start" in command)
+                        self.assertEqual(len((window / "arkit_pose.csv").read_text().splitlines()), 1)
+                        for t in range(48000 if "--reset-at-ms" in command else 60000, 91000, 100):
+                            reset = t == 60000 and "--reset-at-ms" in command
+                            writer.writerow((window.name, 1, t, 0, 0, int(not reset), int(reset)))
+
+            args = ["--work", str(root), "--eval", str(binary), "--out", str(output), "--seeds", "1",
+                    "--max-starts-per-session", "1", "--fail-on-regression"]
+            with patch.object(replay, "evaluator", side_effect=fake_eval):
+                self.assertEqual(replay.main(args), 0)
+            payload = output.read_text()
+            self.assertNotIn("heldout-name", payload)
+            self.assertNotIn("build-name", payload)
+            self.assertEqual(invocations, [("0", True), ("1", True), ("0", True), ("1", True), ("0", False), ("1", False)])
+            report = json.loads(payload)["cohorts"][0]
+            self.assertEqual(report["cold"]["existing"]["eligible10"], 1)
+            self.assertEqual(report["reacquisition"]["matched_pre_loss_active_attempts"], 1)
+            self.assertEqual(report["tracking"]["all"]["status"], "within_tolerance")
+
+
+if __name__ == "__main__":
+    unittest.main()

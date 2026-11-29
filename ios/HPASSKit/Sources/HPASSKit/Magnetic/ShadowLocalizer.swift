@@ -78,9 +78,12 @@ public final class ShadowLocalizer {
         self.useRawMag = useRawMag
     }
 
-    public func imu(_ s: IMUSample) {
+    public func imu(_ s: IMUSample, useCalibratedBeforeRaw: Bool = false) {
         extractor.updateGravity(s)
         if useRawMag && fixedBias != nil {
+            if useCalibratedBeforeRaw && lastRaw == nil {
+                latest = extractor.process(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs) ?? latest
+            }
             // 原始磁力计逐个出特征（rawMag），这里只更新重力
         } else if useRawMag {
             if let r = lastRaw, abs(r.t - s.tMs) <= 30 { bias.add(tMs: s.tMs, raw: r.v, calibrated: (s.mx, s.my, s.mz)) }

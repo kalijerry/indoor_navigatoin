@@ -1,0 +1,911 @@
+#!/usr/bin/env python3
+"""Paired camera-free acceptance replay on prepared Lab sessions."""
+
+from __future__ import annotations
+
+import argparse
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+import csv
+from dataclasses import dataclass
+import hashlib
+import hmac
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import statistics
+import subprocess
+import tempfile
+
+from office_metrics import Unit, poly_distance
+
+
+POINT = tuple[float, float]
+HORIZONS = (5, 10, 15, 20)
+FOLLOWUP_CM = 3000
+START_SPACING_CM = 200
+MAX_REF_GAP_MS = 500
+MAX_STATE_AGE_MS = 500
+LOSS_LEAD_MS = 12000
+WINDOW_EPOCH_MS = 60000
+ARMS = ("existing", "candidate")
+MODES = ("cold", "reacquisition", "tracking")
+TRACK_STRATA = ("all", "turn", "adjacent_corridor", "parallel_barrier_proxy")
+BASIC_FLAGS = ("--map-build", "production", "--motion", "pdr-imu", "--carry-motion",
+               "--stationary-freeze", "--rooms", "--no-ble", "--no-cold-compass")
+
+
+def interpolate(left, right, fraction):
+    return tuple(a + (b - a) * fraction for a, b in zip(left, right))
+
+
+class Reference:
+    """One contiguous reference segment in map centimeters and recording milliseconds."""
+
+    def __init__(self, rows):
+        self.times = [row[0] for row in rows]
+        self.points = [row[1:] for row in rows]
+        self.distances = [0.0]
+        for a, b in zip(self.points, self.points[1:]):
+            self.distances.append(self.distances[-1] + math.dist(a, b))
+
+    def at(self, timestamp):
+        j = bisect_left(self.times, timestamp)
+        if j < len(self.times) and self.times[j] == timestamp:
+            return self.points[j], self.distances[j]
+        if not 0 < j < len(self.times):
+            return None
+        fraction = (timestamp - self.times[j - 1]) / (self.times[j] - self.times[j - 1])
+        distance = self.distances[j - 1] + fraction * (self.distances[j] - self.distances[j - 1])
+        return interpolate(self.points[j - 1], self.points[j], fraction), distance
+
+    def at_distance(self, distance):
+        j = bisect_left(self.distances, distance)
+        if j == len(self.distances):
+            return None
+        if self.distances[j] == distance:
+            return self.times[j], self.points[j]
+        fraction = (distance - self.distances[j - 1]) / (self.distances[j] - self.distances[j - 1])
+        timestamp = self.times[j - 1] + fraction * (self.times[j] - self.times[j - 1])
+        return timestamp, interpolate(self.points[j - 1], self.points[j], fraction)
+
+
+def reference_groups(path, group_column=None):
+    groups = defaultdict(list)
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            point = tuple(float(row[key]) for key in ("t_ms", "x_cm", "y_cm"))
+            rows = groups[row[group_column] if group_column else None]
+            if rows and point == rows[-1]:
+                continue
+            if not all(map(math.isfinite, point)) or (rows and point[0] <= rows[-1][0]):
+                raise ValueError("reference must be finite and strictly chronological")
+            rows.append(point)
+    return {key: tuple(reference_segments(rows)) for key, rows in groups.items()}
+
+
+def reference_segments(rows):
+    segment = []
+    for row in rows:
+        if segment and row[0] - segment[-1][0] > MAX_REF_GAP_MS:
+            if len(segment) >= 2:
+                yield Reference(segment)
+            segment = []
+        segment.append(row)
+    if len(segment) >= 2:
+        yield Reference(segment)
+
+
+@dataclass(frozen=True)
+class Session:
+    label: str
+    source: str
+    directory: Path
+    ref: tuple[Reference, ...]
+    imu_first: int
+    imu_last: int
+
+
+@dataclass(frozen=True)
+class Trial:
+    name: str
+    session: Session
+    reference: Reference
+    mode: str
+    start_ms: int
+    end_ms: int
+
+    @property
+    def offset(self):
+        return WINDOW_EPOCH_MS - self.start_ms
+
+
+@dataclass(frozen=True)
+class Update:
+    t_ms: int
+    position: POINT | None
+    reset: bool = False
+
+
+def distribution(values):
+    values = sorted(values)
+    if not values:
+        return {"n": 0, "median": None, "p90": None}
+    return {"n": len(values), "median": statistics.median(values),
+            "p90": values[round((len(values) - 1) * 0.9)]}
+
+
+def load_track(path):
+    groups = defaultdict(list)
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        required = {"session", "run", "t_ms", "est_x", "est_y", "published", "forced_reset"}
+        if not required.issubset(reader.fieldnames or ()):
+            raise ValueError("invalid evaluator track schema")
+        for row in reader:
+            state = row["published"]
+            reset = row["forced_reset"]
+            if state not in ("0", "1") or reset not in ("0", "1"):
+                raise ValueError("invalid publication state")
+            position = (float(row["est_x"]), float(row["est_y"])) if state == "1" else None
+            if position and not all(map(math.isfinite, position)):
+                raise ValueError("invalid published position")
+            groups[row["session"], int(row["run"])].append(Update(int(row["t_ms"]), position, reset == "1"))
+    if any(any(a.t_ms > b.t_ms for a, b in zip(rows, rows[1:])) for rows in groups.values()):
+        raise ValueError("unordered evaluator track")
+    return groups
+
+
+def active_at(updates, times, timestamp, min_time):
+    index = bisect_right(times, timestamp) - 1
+    if index >= 0 and times[index] >= max(min_time, timestamp - MAX_STATE_AGE_MS):
+        return updates[index].position
+    return None
+
+
+def score_trial(trial, updates, has_support):
+    ref = trial.reference
+    times = [row.t_ms for row in updates]
+    start = trial.start_ms
+    result = {"window": trial.name, "session": trial.session.label, "source": trial.session.source,
+              "mode": trial.mode, "start_offset_m": round(ref.at(start)[1] / 100, 3)}
+    if trial.mode == "reacquisition":
+        marks = [row.t_ms for row in updates if row.reset]
+        if len(marks) != 1 or not start <= marks[0] <= trial.end_ms:
+            raise ValueError("expected one forced loss inside every reacquisition window")
+        start = marks[0]
+        result["reset_delay_ms"] = start - trial.start_ms
+        result["active_before_loss"] = active_at(updates, times, start - 1, trial.start_ms - LOSS_LEAD_MS) is not None
+    start_point, start_distance = ref.at(start)
+    result["start_map_supported"] = has_support(start_point)
+    result["first_fix_m"] = None
+    result["first_fix_error_m"] = None
+    published = []
+    after_end = min(trial.end_ms, ref.times[-1])
+    for update in updates:
+        if update.position is None or not start <= update.t_ms <= after_end:
+            continue
+        point, distance = ref.at(update.t_ms)
+        distance -= start_distance
+        if distance > FOLLOWUP_CM:
+            break
+        published.append((update.t_ms, distance, math.dist(point, update.position)))
+    if published:
+        result["first_fix_m"] = published[0][1] / 100
+        result["first_fix_error_m"] = published[0][2] / 100
+    result["first_fix_censored_m"] = None if published else min(FOLLOWUP_CM, ref.at(after_end)[1] - start_distance) / 100
+    result["post_fix_error_m"] = distribution(error / 100 for _, _, error in published)
+    for horizon in HORIZONS:
+        target = ref.at_distance(start_distance + 100 * horizon)
+        eligible = target is not None and target[0] <= trial.end_ms
+        result[f"eligible{horizon}"] = eligible
+        result[f"active{horizon}"] = None
+        result[f"error{horizon}_m"] = None
+        result[f"within2m_at{horizon}"] = None
+        result[f"unique{horizon}"] = None
+        result[f"wrong{horizon}"] = None
+        result[f"nofix{horizon}"] = None
+        if eligible:
+            t, point = target
+            position = active_at(updates, times, t, start)
+            error = math.dist(point, position) / 100 if position is not None else None
+            result[f"active{horizon}"] = position is not None
+            result[f"error{horizon}_m"] = error
+            result[f"within2m_at{horizon}"] = error is not None and error <= 2
+            result[f"unique{horizon}"] = error is not None and error <= 3
+            result[f"wrong{horizon}"] = (error is not None and error > 5) or any(
+                frame_t <= t and e > 500 for frame_t, _, e in published)
+            result[f"nofix{horizon}"] = not any(frame_t <= t for frame_t, _, _ in published)
+    return result
+
+
+def coverage_sampler(path):
+    field = read_json(path)
+    cell, cols, rows = (field[key] for key in ("cellCm", "cols", "rows"))
+    cells, sigma = field["cells"], field["sigma"]
+
+    def covered(point):
+        x, y = point
+        if not (0 <= x <= cols * cell and 0 <= y <= rows * cell):
+            return False
+        fx, fy = x / cell - 0.5, y / cell - 0.5
+        i0, j0 = math.floor(fx), math.floor(fy)
+        weight = 0.0
+        for i, wx in ((i0, 1 - (fx - i0)), (i0 + 1, fx - i0)):
+            for j, wy in ((j0, 1 - (fy - j0)), (j0 + 1, fy - j0)):
+                k = min(rows - 1, max(0, j)) * cols + min(cols - 1, max(0, i))
+                if cells[k] is not None and sigma[k] is not None:
+                    weight += wx * wy
+        return weight >= 0.25
+
+    return covered
+
+
+def map_root(path):
+    obj = read_json(path)
+    return obj.get("data", obj)
+
+
+def polygon(identifier, vertices):
+    if len(vertices) < 6 or len(vertices) % 2:
+        return None
+    return Unit(identifier, list(zip(vertices[::2], vertices[1::2])))
+
+
+def labeled_corridors(obj):
+    categories = {"corridor", "hallway", "walkway"}
+    return [region for i, entry in enumerate(obj.get("units", []))
+            if str(entry.get("category", "")).lower() in categories
+            if (region := polygon(entry.get("id", i), entry.get("polygon", []))) is not None]
+
+
+def passage_bands(obj):
+    result = []
+    for index, item in enumerate(obj.get("mapElementList", [])):
+        if item.get("shapeType") != "MapCross":
+            continue
+        try:
+            ax, ay, bx, by = map(float, item["points"])
+            width = float(item["lineWidth"])
+        except (ValueError, TypeError, KeyError):
+            continue
+        length = math.hypot(bx - ax, by - ay)
+        if not all(map(math.isfinite, (ax, ay, bx, by, width))) or length == 0 or width <= 0:
+            continue
+        nx, ny = (ay - by) * width / (2 * length), (bx - ax) * width / (2 * length)
+        result.append(Unit(f"passage-{index}", [(ax + nx, ay + ny), (bx + nx, by + ny),
+                                                (bx - nx, by - ny), (ax - nx, ay - ny)]))
+    return result
+
+
+def geojson_corridors(path):
+    def shapes(obj):
+        kind = obj.get("type")
+        if kind == "FeatureCollection":
+            return [item for feature in obj["features"] for item in shapes(feature)]
+        if kind == "Feature":
+            return shapes(obj["geometry"])
+        if kind == "Polygon":
+            return [obj["coordinates"]]
+        if kind == "MultiPolygon":
+            return obj["coordinates"]
+        raise ValueError("corridor mask must use GeoJSON polygons")
+
+    groups = []
+    for i, rings in enumerate(shapes(read_json(path))):
+        parsed = []
+        for ring in rings:
+            raw = [tuple(map(float, point[:2])) for point in ring]
+            if len(raw) < 4 or raw[0] != raw[-1] or any(not math.isfinite(v) for pt in raw for v in pt):
+                raise ValueError("corridor mask rings must be closed finite map-centimeter polygons")
+            parsed.append(Unit(f"mask-{i}", raw[:-1]))
+        if parsed:
+            groups.append(parsed)
+    if not groups:
+        raise ValueError("corridor mask has no regions")
+    return groups
+
+
+def cross(a, b):
+    return a[0] * b[1] - a[1] * b[0]
+
+
+def delta(a, b):
+    return b[0] - a[0], b[1] - a[1]
+
+
+def boundary(point, region):
+    for c, d in region.edges():
+        v, w = delta(c, d), delta(c, point)
+        if abs(cross(v, w)) < 1e-7 and all(min(a, b) - 1e-7 <= p <= max(a, b) + 1e-7
+                                             for a, b, p in zip(c, d, point)):
+            return True
+    return False
+
+
+class CorridorMask:
+    def __init__(self, groups):
+        self.groups = groups
+        self.edges = [edge for group in groups for ring in group for edge in ring.edges()]
+
+    def contains(self, point):
+        return any((outer.contains(*point) or boundary(point, outer))
+                   and all(not hole.contains(*point) or boundary(point, hole) for hole in holes)
+                   for outer, *holes in self.groups)
+
+    def intervals(self, a, b):
+        direction = delta(a, b)
+        length2 = direction[0] ** 2 + direction[1] ** 2
+        if length2 == 0:
+            return [(0, 1)] if self.contains(a) else []
+        cuts = {0.0, 1.0}
+        for c, d in self.edges:
+            edge, side = delta(c, d), delta(a, c)
+            denominator = cross(direction, edge)
+            if abs(denominator) > 1e-7:
+                t, u = cross(side, edge) / denominator, cross(side, direction) / denominator
+                if 0 < t < 1 and -1e-9 <= u <= 1 + 1e-9:
+                    cuts.add(t)
+            elif abs(cross(side, direction)) < 1e-7:
+                for point in (c, d):
+                    t = sum(x * y for x, y in zip(delta(a, point), direction)) / length2
+                    if 0 < t < 1:
+                        cuts.add(t)
+        ordered = sorted(cuts)
+        return [(lo, hi) for lo, hi in zip(ordered, ordered[1:]) if hi - lo > 1e-9
+                and self.contains(interpolate(a, b, (lo + hi) / 2))]
+
+    def clip(self, ref):
+        segment = []
+        for j, (a, b) in enumerate(zip(ref.points, ref.points[1:])):
+            t0, t1 = ref.times[j:j + 2]
+            for lo, hi in self.intervals(a, b):
+                start = (t0 + (t1 - t0) * lo, *interpolate(a, b, lo))
+                end = (t0 + (t1 - t0) * hi, *interpolate(a, b, hi))
+                if segment and not math.isclose(segment[-1][0], start[0], rel_tol=0, abs_tol=1e-5):
+                    yield Reference(segment)
+                    segment = []
+                if not segment:
+                    segment.append(start)
+                segment.append(end)
+        if segment:
+            yield Reference(segment)
+
+
+class TrackingGeometry:
+    def __init__(self, map_path, sessions, mask=None):
+        obj = map_root(map_path)
+        self.corridors = ([group[0] for group in mask.groups if len(group) == 1]
+                          if mask is not None else labeled_corridors(obj))
+        # Touching or overlapping authored polygons are often one turning passage.
+        self.adjacent = {a.id: [b for b in self.corridors if a.id != b.id and 10 <= poly_distance(a, b) <= 600]
+                         for a in self.corridors}
+        floor = [region for vertices in obj.get("floorPolygons", [])
+                 if isinstance(vertices, list) and (region := polygon(None, vertices)) is not None]
+        self.floor = self.grid(floor)
+        self.lanes = defaultdict(list)
+        if self.floor and not self.corridors:
+            for session in sessions:
+                for ref in session.ref:
+                    for distance in range(150, int(ref.distances[-1]) - 150, 100):
+                        _, point = ref.at_distance(distance)
+                        a = ref.at_distance(distance - 150)[1]
+                        b = ref.at_distance(distance + 150)[1]
+                        link = unit_direction(a, b)
+                        if link:
+                            self.lanes[self.bin(point)].append((point, link))
+
+    @staticmethod
+    def bin(point):
+        return tuple(math.floor(value / 600) for value in point)
+
+    @classmethod
+    def grid(cls, regions):
+        cells = defaultdict(list)
+        for region in regions:
+            x, y = zip(*region.poly)
+            low, high = cls.bin((min(x), min(y))), cls.bin((max(x), max(y)))
+            for i in range(low[0], high[0] + 1):
+                for j in range(low[1], high[1] + 1):
+                    cells[i, j].append(region)
+        return cells
+
+    def walkable(self, point):
+        return any(candidate.contains(*point) for candidate in self.floor.get(self.bin(point), ()))
+
+    def across_barrier(self, a, b):
+        if not self.walkable(a) or not self.walkable(b):
+            return False
+        fractions = (i / 10 for i in range(1, 10))
+        return any(not self.walkable(interpolate(a, b, f)) for f in fractions)
+
+    def neighbors(self, point, direction):
+        for corridor in self.corridors:
+            if corridor.contains(*point) and self.adjacent[corridor.id]:
+                return "adjacent_corridor", (corridor, self.adjacent[corridor.id])
+        if not self.lanes or direction is None:
+            return None, []
+        ix, iy = self.bin(point)
+        near = []
+        for i in range(ix - 1, ix + 2):
+            for j in range(iy - 1, iy + 2):
+                for other, line in self.lanes.get((i, j), ()):
+                    distance = math.dist(point, other)
+                    parallel = abs(sum(a * b for a, b in zip(direction, line))) >= math.cos(math.radians(25))
+                    cross = abs(sum((b - a) * d for a, b, d in zip(point, other, direction)))
+                    if parallel and 150 <= distance <= 600 and cross <= 100 and self.across_barrier(point, other):
+                        near.append(other)
+        return ("parallel_barrier_proxy", near) if near else (None, [])
+
+
+def unit_direction(a, b):
+    length = math.dist(a, b)
+    return tuple((hi - lo) / length for lo, hi in zip(a, b)) if length >= 75 else None
+
+
+def tracking_plan(trial, geometry):
+    ref = trial.reference
+    start_d = ref.at(trial.start_ms)[1]
+    end_d = ref.at(trial.end_ms)[1]
+    for distance in range(math.ceil(start_d), math.floor(end_d) + 1, 50):
+        timestamp, point = ref.at_distance(distance)
+        if timestamp < trial.start_ms:
+            continue
+        before = ref.at_distance(max(start_d, distance - 150))[1]
+        after = ref.at_distance(min(end_d, distance + 150))[1]
+        past, future = unit_direction(before, point), unit_direction(point, after)
+        turn = past is not None and future is not None and sum(a * b for a, b in zip(past, future)) <= math.cos(math.pi / 4)
+        adjoining, neighbors = geometry.neighbors(point, unit_direction(before, after))
+        yield timestamp, point, turn, adjoining, neighbors
+
+
+def tracking_scores(plan, trial, updates):
+    times = [row.t_ms for row in updates]
+    strata = {name: [] for name in TRACK_STRATA}
+    for timestamp, point, turn, adjoining, neighbors in plan:
+        position = active_at(updates, times, timestamp, trial.start_ms)
+        error = math.dist(point, position) / 100 if position is not None else None
+        score = (error, False)
+        strata["all"].append(score)
+        if turn:
+            strata["turn"].append(score)
+        if adjoining:
+            if adjoining == "adjacent_corridor":
+                current, others = neighbors
+                crossed = (position is not None and not current.contains(*position)
+                           and any(region.contains(*position) for region in others))
+            else:
+                crossed = position is not None and any(math.dist(position, neighbor) <= 75 for neighbor in neighbors)
+            strata[adjoining].append((error, crossed))
+    return strata
+
+
+def tracking_metrics(samples):
+    errors = [error for error, _ in samples if error is not None]
+    return {"points": len(samples), "coverage": len(errors) / len(samples) if samples else None,
+            "error_m": distribution(errors), "cross_corridor_share":
+            sum(crossed for _, crossed in samples) / len(samples) if samples else None}
+
+
+def tracking_gate(before, after, count):
+    if count == 0:
+        return {"status": "unresolved", "reason": "no_geometry_stratum"}
+    if before["error_m"]["n"] == 0:
+        return {"status": "unresolved", "reason": "no_baseline_publications"}
+    result = []
+    if after["coverage"] < before["coverage"] - 0.07:
+        result.append("coverage")
+    if after["cross_corridor_share"] > before["cross_corridor_share"] + 0.05:
+        result.append("cross_corridor_share")
+    for metric, relative, absolute in (("median", 0.05, 0.30), ("p90", 0.15, 0.60)):
+        old, new = before["error_m"][metric], after["error_m"][metric]
+        if new is None or new > old + max(old * relative, absolute):
+            result.append(metric)
+    return {"status": "regression" if result else "within_tolerance", "regressed_metrics": result}
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def alias(venue, name):
+    salt = os.environ.get("HPASS_LAB_SALT", "cold-replay-v1")
+    digest = hmac.new(salt.encode(), f"{venue}/{name}".encode(), hashlib.sha256).hexdigest()[:12]
+    return f"route-{digest}"
+
+
+def members(manifest, key):
+    values = [item.get("name") if isinstance(item, dict) else item for item in manifest.get(key, [])]
+    return sorted({value for value in values if isinstance(value, str) and value not in ("", ".", "..")
+                   and not any(c in value for c in "/\\,\r\n")})
+
+
+def imu_range(dir):
+    with (dir / "imu.csv").open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream)
+        next(reader, None)
+        first, last = None, None
+        for row in reader:
+            if row:
+                timestamp = int(row[0])
+                if first is None:
+                    first = timestamp
+                last = timestamp
+        if first is None or last <= first:
+            raise ValueError("insufficient IMU support")
+        return first, last
+
+
+def make_session(venue, source, directory, ref):
+    first, last = imu_range(directory)
+    return Session(alias(venue, directory.name), source, directory, tuple(ref), first, last)
+
+
+def choose_spread(values, limit):
+    if limit == 0 or len(values) <= limit:
+        return values
+    if limit == 1:
+        return [values[len(values) // 2]]
+    return [values[round(i * (len(values) - 1) / (limit - 1))] for i in range(limit)]
+
+
+def choose_trials(session, limit):
+    starts = []
+    for ref in session.ref:
+        for distance in range(0, math.floor(ref.distances[-1]) + 1, START_SPACING_CM):
+            start = math.ceil(ref.at_distance(distance)[0])
+            if start < session.imu_first or start >= min(ref.times[-1], session.imu_last):
+                continue
+            end_target = ref.at_distance(ref.at(start)[1] + FOLLOWUP_CM + 150)
+            end = min(math.ceil(end_target[0]) if end_target else math.floor(ref.times[-1]), session.imu_last)
+            if end <= start:
+                continue
+            reach = ref.at(end)[1] - ref.at(start)[1]
+            starts.append((ref, start, end, reach))
+    for mode in ("cold", "reacquisition"):
+        all_starts = [row for row in starts if mode == "cold" or row[1] - LOSS_LEAD_MS >= session.imu_first]
+        full = [row for row in all_starts if row[3] >= 2000]
+        # Prioritize full-horizon starts in capped runs. Uncapped runs preserve short eligible denominators.
+        eligible = full if limit and full else all_starts
+        for ref, start, end, _ in choose_spread(eligible, limit):
+            yield ref, mode, start, end
+    candidates = [(ref, max(math.ceil(ref.times[0]), session.imu_first), min(math.floor(ref.times[-1]), session.imu_last))
+                  for ref in session.ref if max(ref.times[0], session.imu_first) < min(ref.times[-1], session.imu_last)]
+    if candidates:
+        ref, start, end = max(candidates, key=lambda row: row[0].at(row[2])[1] - row[0].at(row[1])[1])
+        cap = ref.at_distance(ref.at(start)[1] + 8000)
+        yield ref, "tracking", start, min(end, math.ceil(cap[0])) if cap else end
+
+
+def write_trial(trial, directory):
+    directory.mkdir(parents=True)
+    start = trial.start_ms - (LOSS_LEAD_MS if trial.mode == "reacquisition" else 0)
+    for name in ("imu.csv", "mag_raw.csv"):
+        path = trial.session.directory / name
+        if not path.is_file():
+            continue
+        with path.open(encoding="utf-8-sig", newline="") as src, (directory / name).open("w", encoding="utf-8", newline="") as dst:
+            reader, writer = csv.reader(src), csv.writer(dst, lineterminator="\n")
+            writer.writerow(next(reader))
+            for row in reader:
+                if row and start <= (t := int(row[0])) <= trial.end_ms:
+                    writer.writerow((t + trial.offset, *row[1:]))
+    (directory / "arkit_pose.csv").write_text("t_ms,x_m,y_m,z_m,qx,qy,qz,qw,tracking,limited_reason\n", encoding="utf-8")
+    meta = trial.session.directory / "meta.json"
+    if meta.is_file():
+        source = read_json(meta)
+        allowed = {k: source[k] for k in ("format_version", "mag_bias_ut", "imu_quat_frame") if k in source}
+        (directory / "meta.json").write_text(json.dumps(allowed), encoding="utf-8")
+    if trial.mode == "tracking":
+        # Known-start control only. Swift receives the selected position, with unknown heading.
+        times = trial.reference.times
+        selected = [trial.start_ms, *[t for t in times if trial.start_ms < t < trial.end_ms], trial.end_ms]
+        with (directory / "truth.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream, lineterminator="\n")
+            writer.writerow(("t_ms", "x_cm", "y_cm"))
+            for t in selected:
+                writer.writerow((int(round(t + trial.offset)), *trial.reference.at(t)[0]))
+
+
+def rate(rows, field):
+    values = [row[field] for row in rows if row[field] is not None]
+    return {"n": len(values), "count": sum(values), "share": sum(values) / len(values) if values else None}
+
+
+def first_fix_km(rows):
+    events = Counter(row["first_fix_m"] for row in rows if row["first_fix_m"] is not None)
+    censored = Counter(row["first_fix_censored_m"] for row in rows if row["first_fix_m"] is None)
+    at_risk = len(rows)
+    survival = 1.0
+    for distance in sorted(events.keys() | censored.keys()):
+        survival *= 1 - events[distance] / at_risk
+        if survival <= 0.5:
+            return distance
+        at_risk -= events[distance] + censored[distance]
+    return None
+
+
+def summarize_acquisition(rows):
+    data = {"sessions": len({row["session"] for row in rows}), "windows": len({row["window"] for row in rows}),
+            "attempts": len(rows), "start_map_supported": rate(rows, "start_map_supported"),
+            "first_fix_m": distribution(row["first_fix_m"] for row in rows if row["first_fix_m"] is not None),
+            "first_fix_m_survival_median": first_fix_km(rows),
+            "censored_first_fix": sum(row["first_fix_m"] is None for row in rows)}
+    for horizon in HORIZONS:
+        data[f"eligible{horizon}"] = sum(row[f"eligible{horizon}"] for row in rows)
+        data[f"inactive_at{horizon}"] = sum(row[f"active{horizon}"] is False for row in rows)
+        for name in ("unique", "wrong", "nofix", "within2m_at"):
+            field = f"{name}{horizon}"
+            data[field] = rate(rows, field)
+    return data
+
+
+def paired_interval(pairs, field):
+    clusters = defaultdict(list)
+    for old, new in pairs:
+        if old[field] is not None and new[field] is not None:
+            clusters[old["session"]].append(int(new[field]) - int(old[field]))
+    values = [(sum(rows), len(rows)) for rows in clusters.values()]
+    if not values:
+        return {"sessions": 0, "delta": None, "ci90": None}
+    delta_sum, n = (sum(group) for group in zip(*values))
+    limit = None
+    if len(values) >= 2:
+        rng = random.Random(24681357)
+        estimates = []
+        for _ in range(2000):
+            total, count = (sum(group) for group in zip(*rng.choices(values, k=len(values))))
+            estimates.append(total / count)
+        estimates.sort()
+        limit = [estimates[100], estimates[1899]]
+    return {"sessions": len(values), "delta": delta_sum / n, "ci90": limit}
+
+
+def evaluate_acquisition(before, after, mode):
+    pairs = list(zip(before, after))
+    if any((a["window"], a["seed"]) != (b["window"], b["seed"]) for a, b in pairs) or len(before) != len(after):
+        raise ValueError("unpaired acquisition results")
+    summary = {"all_injected_attempts" if mode == "reacquisition" else "all_attempts": len(pairs)}
+    if mode == "reacquisition":
+        summary["pre_loss_active"] = {arm: rate(rows, "active_before_loss") for arm, rows in zip(ARMS, (before, after))}
+        summary["injected_first_fix"] = {arm: summarize_acquisition(rows) for arm, rows in zip(ARMS, (before, after))}
+        pairs = [(a, b) for a, b in pairs if a["active_before_loss"] and b["active_before_loss"]]
+        summary["matched_pre_loss_active_attempts"] = len(pairs)
+    for index, arm in enumerate(ARMS):
+        rows = [pair[index] for pair in pairs]
+        summary[arm] = summarize_acquisition(rows)
+        if mode == "reacquisition":
+            summary[arm]["reacquired"] = sum(row["first_fix_m"] is not None for row in rows)
+            summary[arm]["first_reacquired_within3m"] = sum(
+                row["first_fix_error_m"] is not None and row["first_fix_error_m"] <= 3 for row in rows)
+    summary["paired_session_bootstrap"] = {field: paired_interval(pairs, field) for field in ("unique10", "wrong20", "nofix10")}
+    return summary
+
+
+def evaluator(args, command):
+    env = dict(os.environ, SWIFT_DETERMINISTIC_HASHING="1")
+    res = subprocess.run([str(args.eval), *command], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         check=False, timeout=args.eval_timeout_s)
+    if res.returncode != 0:
+        raise ValueError(f"evaluator exited with status {res.returncode}")
+
+
+def replay_mode(args, map_path, build, trials, mode, temp):
+    variants = []
+    for index, arm in enumerate(ARMS):
+        track = temp / f"{mode}-{arm}.csv"
+        sample = temp / f"{mode}-{arm}-field.json"
+        flags = ["--cold-sequence", str(index)]
+        if mode == "tracking":
+            flags += ["--oracle-start", "--start-heading", "unknown"]
+        else:
+            flags += ["--blind-track"]
+        if mode == "reacquisition":
+            flags += ["--reset-at-ms", str(WINDOW_EPOCH_MS)]
+        evaluator(args, ["--map", str(map_path), "--build", ",".join(map(str, build)),
+                         "--test", str(temp / mode), "--runs", str(args.seeds),
+                         "--track-out", str(track), "--field-out", str(sample), *BASIC_FLAGS, *flags])
+        updates = load_track(track)
+        expected = {(trial.name, seed) for trial in trials for seed in range(1, args.seeds + 1)}
+        if set(updates) != expected:
+            raise ValueError("missing or unmatched evaluator tracks")
+        variants.append((updates, coverage_sampler(sample)))
+    return variants
+
+
+@dataclass(frozen=True)
+class Cohort:
+    label: str
+    source: str
+    map_path: Path
+    build: tuple[Path, ...]
+    tests: tuple[Path, ...]
+    mask: CorridorMask | None = None
+    mask_source: str | None = None
+    unavailable: str | None = None
+
+
+def private_mask(args, label, map_path):
+    if args.office_corridor is not None and label == args.office_site:
+        return CorridorMask(geojson_corridors(args.office_corridor)), "explicit_geojson"
+    obj = map_root(map_path)
+    units = labeled_corridors(obj)
+    if units:
+        return CorridorMask([[unit] for unit in units]), "map_labeled_corridors"
+    bands = passage_bands(obj)
+    if bands:
+        return CorridorMask([[unit] for unit in bands]), "authored_passage_width"
+    return None, None
+
+
+def discover(args):
+    base = args.work / "public" / "ilc-imu"
+    manifest = base / "manifest.json"
+    if manifest.is_file() and (base / "map.json").is_file():
+        info = read_json(manifest)
+        builds, tests = members(info, "build"), members(info, "test")
+        if set(builds) & set(tests) or info.get("drift") != "imu":
+            raise ValueError("public input must be the prepared held-out ILC real IMU split")
+        yield Cohort("public/ilc-imu", "independent_waypoint_interpolation", base / "map.json",
+                     tuple(base / "build" / name for name in builds), tuple(base / "test" / name for name in tests))
+    else:
+        yield Cohort("public/ilc-imu", "independent_waypoint_interpolation", base / "map.json", (), (),
+                     unavailable="prepared_public_inputs_missing")
+    base = args.work / "private"
+    manifest = base / "manifest.json"
+    if not manifest.is_file():
+        return
+    for site in sorted(read_json(manifest), key=lambda item: str(item.get("label"))):
+        label = site.get("label", "")
+        if not re.fullmatch(r"site-[0-9a-f]{6,12}", label):
+            continue
+        map_path = base / label / "map.json"
+        if not map_path.is_file():
+            continue
+        build = tuple(base / label / "build" / name for name in members(site, "build"))
+        if not build:
+            continue
+        mask, source = private_mask(args, label, map_path)
+        if mask is None:
+            yield Cohort(f"private/{label}/corridor", "anchor_aligned_arkit", map_path, (), (),
+                         unavailable="no_corridor_mask")
+            continue
+        # One fixed held-out survey per site for PRs. The night tier adds another independent fold.
+        surveyed = [path for path in build if all((path / name).is_file() for name in ("arkit_pose.csv", "anchors.csv", "imu.csv"))]
+        if len(build) >= 2 and surveyed:
+            held = choose_spread(surveyed, 1 if args.tier == "pr" else 2)
+            for index, path in enumerate(held, 1):
+                yield Cohort(f"private/{label}/survey-{index}", "anchor_aligned_arkit", map_path,
+                             tuple(other for other in build if other != path), (path,), mask, source)
+        blind = tuple(base / label / "office" / name for name in members(site, "office")
+                      if name not in {path.name for path in build})
+        if blind:
+            yield Cohort(f"private/{label}/companion", "synchronized_arkit_companion", map_path, build, blind, mask, source)
+
+
+def session_references(args, cohort, temp):
+    if cohort.source == "anchor_aligned_arkit":
+        output = temp / "reference.csv"
+        evaluator(args, ["--map", str(cohort.map_path), "--test", ",".join(map(str, cohort.tests)), "--reference-out", str(output)])
+        supplied = reference_groups(output, "session")
+    else:
+        supplied = {directory.name: reference_groups(directory / "truth.csv").get(None, ())
+                    for directory in cohort.tests if (directory / "truth.csv").is_file()}
+    counts = Counter()
+    sessions = []
+    for directory in cohort.tests:
+        refs = supplied.get(directory.name, ())
+        if not refs:
+            counts["missing_reference"] += 1
+            continue
+        if cohort.mask is not None:
+            refs = tuple(part for ref in refs for part in cohort.mask.clip(ref))
+        if not refs:
+            counts["outside_corridor"] += 1
+            continue
+        session = make_session(cohort.label, cohort.source, directory, refs)
+        sessions.append(session)
+    return sessions, dict(counts)
+
+
+def run_cohort(args, cohort, temp):
+    scope = "public_full_reference" if cohort.label.startswith("public/") else "private_corridor_only"
+    result = {"cohort": cohort.label, "reference_source": cohort.source, "scope": scope,
+              "corridor_mask_source": cohort.mask_source, "build_sessions": len(cohort.build),
+              "held_out_sessions": len(cohort.tests)}
+    if cohort.unavailable:
+        return {**result, "status": "unavailable", "reason": cohort.unavailable}
+    sessions, exclusions = session_references(args, cohort, temp)
+    result["excluded_sessions"] = exclusions
+    if not sessions:
+        return {**result, "status": "unavailable", "reason": "no_eligible_reference_session"}
+    geometry = TrackingGeometry(cohort.map_path, sessions, cohort.mask)
+    trials = defaultdict(list)
+    for session in sessions:
+        for index, (ref, mode, start, end) in enumerate(choose_trials(session, args.limit), 1):
+            trial = Trial(f"{session.label}-{index}", session, ref, mode, start, end)
+            trials[mode].append(trial)
+            write_trial(trial, temp / mode / trial.name)
+    result["status"] = "completed"
+    result["tracking"] = {}
+    result["attempts"] = []
+    for mode in MODES:
+        current = trials[mode]
+        if not current:
+            result[mode] = {"status": "unavailable", "reason": "no_eligible_windows"}
+            continue
+        variants = replay_mode(args, cohort.map_path, cohort.build, current, mode, temp)
+        plans = {trial.name: tuple(tracking_plan(trial, geometry)) for trial in current} if mode == "tracking" else {}
+        scored = []
+        for arm, (updates, has_support) in zip(ARMS, variants):
+            aggregate = defaultdict(list)
+            rows = []
+            for trial in current:
+                for seed in range(1, args.seeds + 1):
+                    original = [Update(item.t_ms - trial.offset, item.position, item.reset) for item in updates[trial.name, seed]]
+                    if mode == "tracking":
+                        for stratum, values in tracking_scores(plans[trial.name], trial, original).items():
+                            aggregate[stratum].extend(values)
+                    else:
+                        rows.append({**score_trial(trial, original, has_support), "seed": seed, "arm": arm})
+            scored.append(aggregate if mode == "tracking" else rows)
+            result["attempts"].extend(rows)
+        if mode == "tracking":
+            for stratum in TRACK_STRATA:
+                baseline, candidate = (tracking_metrics(arm[stratum]) for arm in scored)
+                result["tracking"][stratum] = {"existing": baseline, "candidate": candidate,
+                                               **tracking_gate(baseline, candidate, baseline["points"])}
+        else:
+            result[mode] = evaluate_acquisition(*scored, mode)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--work", type=Path, required=True, help="prepared Lab datasets")
+    parser.add_argument("--eval", type=Path, required=True, help="hpass-eval with acceptance track support")
+    parser.add_argument("--out", type=Path, required=True, help="aggregate and pseudonymous window JSON")
+    parser.add_argument("--tier", choices=("pr", "nightly"), default="pr")
+    parser.add_argument("--seeds", type=int, default=3)
+    parser.add_argument("--max-starts-per-session", type=int, help="per mode, 0 runs the full 2 m lattice")
+    parser.add_argument("--office-site", default="site-f54b0f", help="prepared site label for explicit GeoJSON")
+    parser.add_argument("--office-corridor", type=Path, help="office corridor GeoJSON in map centimeters")
+    parser.add_argument("--only", help="evaluate cohorts whose label contains this string")
+    parser.add_argument("--eval-timeout-s", type=int, default=1800)
+    parser.add_argument("--fail-on-regression", action="store_true", help="fail for tracked regressions or incomplete required public run")
+    args = parser.parse_args(argv)
+    if args.seeds <= 0 or args.eval_timeout_s <= 0 or (args.max_starts_per_session is not None and args.max_starts_per_session < 0):
+        parser.error("use positive seeds and timeout, and a nonnegative start cap")
+    if not args.eval.is_file():
+        parser.error("hpass-eval executable is missing")
+    args.eval = args.eval.resolve()
+    args.limit = args.max_starts_per_session if args.max_starts_per_session is not None else (2 if args.tier == "pr" else 6)
+    report = {"version": 1, "tier": args.tier, "seeds": args.seeds, "start_spacing_m": START_SPACING_CM / 100,
+              "max_starts_per_session_per_mode": args.limit, "paired_arms": ARMS,
+              "state_max_age_ms": MAX_STATE_AGE_MS, "reference_max_gap_ms": MAX_REF_GAP_MS, "cohorts": []}
+    for cohort in discover(args):
+        if args.only and args.only not in cohort.label:
+            continue
+        with tempfile.TemporaryDirectory(prefix="hpass-cold-replay-") as directory:
+            try:
+                result = run_cohort(args, cohort, Path(directory))
+            except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as failure:
+                reason = str(failure) if isinstance(failure, ValueError) and str(failure).startswith("evaluator exited") else type(failure).__name__
+                result = {"cohort": cohort.label, "status": "error", "reason": reason}
+            report["cohorts"].append(result)
+            print(f"[cold-replay] {cohort.label} {result['status']}", flush=True)
+    regressions = [(entry["cohort"], stratum) for entry in report["cohorts"]
+                   for stratum, values in entry.get("tracking", {}).items() if values.get("status") == "regression"]
+    failed = [entry["cohort"] for entry in report["cohorts"] if entry["status"] == "error"
+              or (entry["cohort"].startswith("public/") and entry["status"] != "completed")]
+    report["tracking_regressions"] = regressions
+    report["failed_cohorts"] = failed
+    args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return int(not report["cohorts"] or (args.fail_on_regression and bool(regressions or failed)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
