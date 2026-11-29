@@ -34,8 +34,7 @@ WINDOW_EPOCH_MS = 60000
 ARMS = ("existing", "candidate")
 MODES = ("cold", "reacquisition", "tracking")
 TRACK_STRATA = ("all", "turn", "adjacent_corridor", "parallel_barrier_proxy")
-BASIC_FLAGS = ("--map-build", "production", "--motion", "pdr-imu", "--carry-motion",
-               "--stationary-freeze", "--rooms", "--no-ble", "--no-cold-compass")
+BASIC_FLAGS = ("--motion", "pdr-imu", "--carry-motion", "--stationary-freeze", "--rooms", "--no-ble", "--no-cold-compass")
 
 
 def interpolate(left, right, fraction):
@@ -693,8 +692,9 @@ def evaluator(args, command):
         raise ValueError(f"evaluator exited with status {res.returncode}")
 
 
-def replay_mode(args, map_path, build, trials, mode, temp):
+def replay_mode(args, cohort, trials, mode, temp):
     variants = []
+    map_mode = "fusion" if cohort.label.startswith("public/") else "production"
     for index, arm in enumerate(ARMS):
         track = temp / f"{mode}-{arm}.csv"
         sample = temp / f"{mode}-{arm}-field.json"
@@ -705,9 +705,10 @@ def replay_mode(args, map_path, build, trials, mode, temp):
             flags += ["--blind-track"]
         if mode == "reacquisition":
             flags += ["--reset-at-ms", str(WINDOW_EPOCH_MS)]
-        evaluator(args, ["--map", str(map_path), "--build", ",".join(map(str, build)),
+        evaluator(args, ["--map", str(cohort.map_path), "--build", ",".join(map(str, cohort.build)),
                          "--test", str(temp / mode), "--runs", str(args.seeds),
-                         "--track-out", str(track), "--field-out", str(sample), *BASIC_FLAGS, *flags])
+                         "--track-out", str(track), "--field-out", str(sample),
+                         "--map-build", map_mode, *BASIC_FLAGS, *flags])
         updates = load_track(track)
         expected = {(trial.name, seed) for trial in trials for seed in range(1, args.seeds + 1)}
         if set(updates) != expected:
@@ -757,6 +758,8 @@ def discover(args):
     base = args.work / "private"
     manifest = base / "manifest.json"
     if not manifest.is_file():
+        yield Cohort("private/corridor", "anchor_aligned_arkit", base / "map.json", (), (),
+                     unavailable="prepared_private_inputs_missing")
         return
     for site in sorted(read_json(manifest), key=lambda item: str(item.get("label"))):
         label = site.get("label", "")
@@ -776,7 +779,9 @@ def discover(args):
         # One fixed held-out survey per site for PRs. The night tier adds another independent fold.
         surveyed = [path for path in build if all((path / name).is_file() for name in ("arkit_pose.csv", "anchors.csv", "imu.csv"))]
         if len(build) >= 2 and surveyed:
-            held = choose_spread(surveyed, 1 if args.tier == "pr" else 2)
+            all_folds = args.all_survey_folds or (args.all_office_survey_folds and label == args.office_site)
+            count = 0 if all_folds else (1 if args.tier == "pr" else 2)
+            held = choose_spread(surveyed, count)
             for index, path in enumerate(held, 1):
                 yield Cohort(f"private/{label}/survey-{index}", "anchor_aligned_arkit", map_path,
                              tuple(other for other in build if other != path), (path,), mask, source)
@@ -784,6 +789,9 @@ def discover(args):
                       if name not in {path.name for path in build})
         if blind:
             yield Cohort(f"private/{label}/companion", "synchronized_arkit_companion", map_path, build, blind, mask, source)
+        if not surveyed and not blind:
+            yield Cohort(f"private/{label}/corridor", "anchor_aligned_arkit", map_path, build, (), mask, source,
+                         unavailable="no_held_out_reference")
 
 
 def session_references(args, cohort, temp):
@@ -837,7 +845,7 @@ def run_cohort(args, cohort, temp):
         if not current:
             result[mode] = {"status": "unavailable", "reason": "no_eligible_windows"}
             continue
-        variants = replay_mode(args, cohort.map_path, cohort.build, current, mode, temp)
+        variants = replay_mode(args, cohort, current, mode, temp)
         plans = {trial.name: tuple(tracking_plan(trial, geometry)) for trial in current} if mode == "tracking" else {}
         scored = []
         for arm, (updates, has_support) in zip(ARMS, variants):
@@ -863,6 +871,22 @@ def run_cohort(args, cohort, temp):
     return result
 
 
+def private_summaries(cohorts):
+    grouped = defaultdict(list)
+    for cohort in cohorts:
+        if cohort.get("scope") == "private_corridor_only" and cohort["status"] == "completed":
+            key = (cohort["cohort"].rsplit("/", 1)[0], cohort["reference_source"], cohort["corridor_mask_source"])
+            grouped[key].extend(cohort["attempts"])
+    summaries = []
+    for (venue, source, mask), rows in sorted(grouped.items()):
+        entry = {"venue": venue, "reference_source": source, "corridor_mask_source": mask}
+        for mode in ("cold", "reacquisition"):
+            before, after = ([row for row in rows if row["mode"] == mode and row["arm"] == arm] for arm in ARMS)
+            entry[mode] = evaluate_acquisition(before, after, mode)
+        summaries.append(entry)
+    return summaries
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True, help="prepared Lab datasets")
@@ -871,10 +895,13 @@ def main(argv=None):
     parser.add_argument("--tier", choices=("pr", "nightly"), default="pr")
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--max-starts-per-session", type=int, help="per mode, 0 runs the full 2 m lattice")
+    parser.add_argument("--all-survey-folds", action="store_true", help="run private leave-one-survey-out on every eligible route")
+    parser.add_argument("--all-office-survey-folds", action="store_true", help="run every survey fold of --office-site only")
     parser.add_argument("--office-site", default="site-f54b0f", help="prepared site label for explicit GeoJSON")
     parser.add_argument("--office-corridor", type=Path, help="office corridor GeoJSON in map centimeters")
     parser.add_argument("--only", help="evaluate cohorts whose label contains this string")
     parser.add_argument("--eval-timeout-s", type=int, default=1800)
+    parser.add_argument("--require-public", action="store_true", help="fail on missing or incomplete public replay infrastructure")
     parser.add_argument("--fail-on-regression", action="store_true", help="fail for tracked regressions or incomplete required public run")
     args = parser.parse_args(argv)
     if args.seeds <= 0 or args.eval_timeout_s <= 0 or (args.max_starts_per_session is not None and args.max_starts_per_session < 0):
@@ -903,8 +930,15 @@ def main(argv=None):
               or (entry["cohort"].startswith("public/") and entry["status"] != "completed")]
     report["tracking_regressions"] = regressions
     report["failed_cohorts"] = failed
+    report["private_corridor_site_summaries"] = private_summaries(report["cohorts"])
     args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    return int(not report["cohorts"] or (args.fail_on_regression and bool(regressions or failed)))
+    public_complete = any(entry["cohort"] == "public/ilc-imu" and entry["status"] == "completed"
+                          and entry.get("cold", {}).get("all_attempts", 0)
+                          and entry.get("reacquisition", {}).get("all_injected_attempts", 0)
+                          and entry.get("tracking", {}).get("all", {}).get("existing", {}).get("points", 0)
+                          for entry in report["cohorts"])
+    return int(not report["cohorts"] or (args.require_public and not public_complete)
+               or (args.fail_on_regression and bool(regressions or failed)))
 
 
 if __name__ == "__main__":

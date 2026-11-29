@@ -180,7 +180,8 @@ jobs:
         run: |
           set +e
           python3 tools/lab/cold_start_replay.py --work "$WORK" \
-            --eval ios/HPASSKit/.build/release/hpass-eval --tier "$TIER" --out cold-start-replay.json
+            --eval ios/HPASSKit/.build/release/hpass-eval --tier "$TIER" --out cold-start-replay.json \
+            --require-public --all-office-survey-folds
           status=$?
           set -e
           if [ -f cold-start-replay.json ]; then
@@ -190,9 +191,6 @@ jobs:
               cat cold-start-replay.json
               echo '```'
             } | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
-          if [ "$status" -eq 0 ]; then
-            python3 -c 'import json; r=json.load(open("cold-start-replay.json")); raise SystemExit(bool(r["failed_cohorts"]))' || status=$?
           fi
           exit "$status"
 

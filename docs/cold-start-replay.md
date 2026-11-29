@@ -30,4 +30,4 @@ python3 tools/lab/cold_start_replay.py --work "$WORK" \
   --eval ios/HPASSKit/.build/release/hpass-eval --tier pr --out cold-start-replay.json
 ```
 
-`$WORK` 是 Lab 已准备的数据目录。PR 档每会话每模式最多抽取两个固定的 2 m 网格起点，每个起点跑三个种子。全网格复跑可传 `--max-starts-per-session 0`。可用 `--only` 指定一个回放组，例如 `--only public/ilc-imu`。办公室可传 `--office-corridor` 指定以厘米为单位的 GeoJSON。默认优先使用地图标为走廊的单元，其次使用带明确宽度的通道线。训练与评分会话保持隔离，私有输出只有匿名试验编号和数值指标。
+`$WORK` 是 Lab 已准备的数据目录。PR 档每会话每模式最多抽取两个固定的 2 m 网格起点，每个起点跑三个种子。Lab 为办公室依次留出所有可用调查会话，其他私有场地按档位抽取。全网格复跑可传 `--max-starts-per-session 0`，可加 `--all-office-survey-folds` 依次留出指定办公室的所有调查会话。可用 `--only` 指定一个回放组，例如 `--only public/ilc-imu`。办公室可传 `--office-corridor` 指定以厘米为单位的 GeoJSON。默认优先使用地图标为走廊的单元，其次使用带明确宽度的通道线。训练与评分会话保持隔离，私有输出只有匿名试验编号和数值指标。
