@@ -483,3 +483,37 @@ EVAL=/tmp/hpass-office-persistence-release/release/hpass-eval
 python3 persistence.py --workspace persistence-repeat --eval "$EVAL" --capture-only
 python3 persistence.py --workspace persistence-repeat --eval "$EVAL"
 ```
+
+## office-v1 相对惯导路径形状
+
+协议 `office-v1-dev-relative-shape-r1` 冻结复用五条 0.1.24 相对会话。较早的 12 条会话不进入本轮。每条从原始录制起点运行与盲冷启动相同的携带感知 IMU 推算，采用任意原点和零初始航向，关闭罗盘。回放命令只接收 IMU CSV，地图和 ARKit 不进入惯导。ARKit 的水平 `(x,z)` 只用于离线相对评分。
+
+沿用录制的共同 epoch，未调整时钟。独立陀螺与相机角速度比对有四条得到明确零延迟峰，一条重叠或运动不足。以 ARKit 正常跟踪、有限坐标和不超过 500 ms 的连续 IMU/位姿间隔为准，绕开明确低质时间段，以 100 ms 栅格累计 ARKit 水平路程。每条只取第一段能覆盖 10 m 的有效共同区间，在参考路程 0–10 m 每米采样，按同刻插值惯导。原点归零，只用前 2 m 的净位移确定一个旋转。任一位移不足 1 m 时计为无法评分，保持原窗口。主要评分固定尺度 1，不允许镜像；辅助诊断才用同一窗口的全部 11 点，分别拟合三个既有尺度和自由正尺度。
+
+| 可评分窗口 | ARKit 转弯层 | 惯导与参考路程比 | 10 m 末端误差（m） | 固定尺度路径 RMS（m） | 三档最佳 RMS（m） | 自由尺度／RMS（m） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 直行 | 0.81 | 1.78 | 1.21 | 0.78 | 1.245／0.39 |
+| 2 | 转弯 | 0.81 | 2.52 | 1.77 | 1.52 | 0.914／1.52 |
+| 3 | 转弯 | 0.91 | 0.42 | 0.43 | 0.22 | 1.073／0.17 |
+
+五条计划会话中三条可评分。另一条连续参考足够，但前 2 m 时惯导净位移仅 0.31 m，无法从该段确定方向；余下一条的共同有效参考未满 10 m。四个完整参考窗的原始 ARKit 路程与 100 ms 栅格路程比为 1.001–1.005。转弯由相邻 2 m 参考位移的折角 ≥45° 判定，净位移不足 1 m 的向量跳过。两个转弯窗的末端误差分别高于和低于 1 m。
+
+预设条件要求至少三个可评分会话，至少两个且占多数同时满足 10 m 末端误差 >1 m，以及三档 RMS >1 m 或自由尺度超出 [0.9, 1.1]。三条中的两条满足，分别由自由尺度 1.245 和三档 RMS 1.52 m 触发。结果支持优先追查惯导步幅与路径形状。样本来自相对 ARKit 开发记录，评分为相对形状诊断，封存验收仍未判定。
+
+本地 evaluator 提交 `e9e896088e88fbba03e566084161c6c25a0bb862`。沿用上节筛选过的开发档案，无远程 Lab 运行链接。以下脚本和汇总留在仓库外受保护目录 `.hpass-tools/office-v1-dev`。
+
+| 本地脚本或结果 | SHA-256 |
+| --- | --- |
+| `relative_clock.py` | `04059a5cdfba2ca599e66dd03532f2b532bf6b4720deff23e2e46c54c2d5ddf4` |
+| `relative_shape.py` | `43b56cdd3115bf02bc5e0d187bf08c994163ed1f7e509d03358fd70caf2f678c` |
+| `test_relative_shape.py` | `aafef29b1064cb2c7be84bafbd6f22096fe7ecd81b042a29f995834763806ece` |
+| `relative-shape-verified/summary.json` | `79972a4086cd57b461cdc18fb9f0113d7fa0907c389d81d9d35b598c18f1477a` |
+| Linux x86-64 Swift 6.2.4 release evaluator | `5671c5a1aca08941476eb80cd640fe94e4ade67ad5ab77d03b436a0321055148` |
+
+```sh
+cd /workspace/.hpass-tools/office-v1-dev
+python3 -m unittest test_relative_shape
+python3 relative_shape.py \
+  --eval /tmp/hpass-office-relative-release/release/hpass-eval \
+  --out relative-shape-repeat
+```
