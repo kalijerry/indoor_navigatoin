@@ -188,7 +188,7 @@ jobs:
             {
               echo '### Cold start, loss recovery and tracking'
               echo '```json'
-              cat cold-start-replay.json
+              python3 -c 'import json; r=json.load(open("cold-start-replay.json")); [c.pop("attempts", None) for c in r["cohorts"]]; print(json.dumps(r, sort_keys=True))'
               echo '```'
             } | tee -a "$GITHUB_STEP_SUMMARY"
           fi
