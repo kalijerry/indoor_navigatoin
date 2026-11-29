@@ -11,7 +11,7 @@ def circ_med(a):
         d=np.abs((a-c+math.pi)%(2*math.pi)-math.pi); s=np.median(d)
         if best is None or s<best[0]: best=(s,c)
     return best[1]
-for site,name in [("site-f54b0f","办公室"),("site-c9ff6a","Tesco"),("site-83f196","10月门店")]:
+for site,name in [("site-f54b0f","办公室"),("site-c9ff6a","门店A"),("site-83f196","10月门店")]:
     F,S,cs=lf(f"{site}.full.json"); c,_=contrast(F,cs)
     allE=[];allC=[];allBh=[];allB=[]
     for d in sorted(glob.glob(f"{W}/{site}/build/*")):

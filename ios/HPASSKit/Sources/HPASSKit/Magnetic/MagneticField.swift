@@ -86,7 +86,7 @@ public struct MagneticFieldMap {
     }
 
     /// 整张图的平坦度：各格 1 m 起伏（`localContrast`）的中位数，和起伏 < `flatThresholdUT` 的格子占比。
-    /// 实测（docs/flat-field-localization.md）：办公室中位 4.4 µT、平的 11%；Tesco 1.2 µT、84%；10 月门店 1.8 µT、57%。
+    /// 实测（docs/flat-field-localization.md）：办公室中位 4.4 µT、平的 11%；门店 A 1.2 µT、84%；10 月门店 1.8 µT、57%。
     /// 起伏中位 < 2 µT 的图上地磁对跟踪几乎没帮助（留一法关掉地磁误差不变），冷启动要走 ~20 m 才认得出位置。格子不到 20 个时 nil
     public static let flatThresholdUT: Double = 2
     public func flatness() -> (contrastMedianUT: Double, flatShare: Double, cells: Int)? {

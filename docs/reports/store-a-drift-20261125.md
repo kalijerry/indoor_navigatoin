@@ -1,4 +1,4 @@
-# Test-store drift diagnosis (2026-11-25) · Tesco 测试店漂移诊断
+# Test-store drift diagnosis (2026-11-25) · 测试门店 A漂移诊断
 
 **English summary.** "Accurate in one corner, drifting everywhere else." All three live runs were cold starts on a map whose
 magnetic field covered only 23 % of the walkable area (one perimeter loop plus one aisle, no BLE tags). With magnetic-only
@@ -6,7 +6,7 @@ cold start allowed on small maps, the estimate jumped 7–12 m within seconds. T
 relocalised against the room-scan world map. Follow-ups: PR #83 (App-calibrated magnetometer bias in the map builder,
 automatic map-up bearing) and the flat-field study in [flat-field-localization.md](../flat-field-localization.md).
 
-![Survey routes and three live runs](tesco_20261125_overview.png)
+![Survey routes and three live runs](store-a_20261125_overview.png)
 
 *Top left: survey routes after cloud registration, coloured by route consistency. Other panels: blue = App estimate,
 grey = PDR, green = ground truth after ARKit visual relocalisation.*
@@ -21,6 +21,6 @@ grey = PDR, green = ground truth after ARKit visual relocalisation.*
 
 ## 后续
 
-- PR #83：建图用 App 标定的磁力计偏置（地图与实时的 Bz 差 21.7 → 1.3 µT）；房间图自动估地图朝向（Tesco 231°）。
+- PR #83：建图用 App 标定的磁力计偏置（地图与实时的 Bz 差 21.7 → 1.3 µT）；房间图自动估地图朝向（门店 A 231°）。
 - PR #84：平坦度指标和看板警告；收敛门限实测无效，没加。
 - **还需要补采**：内部通道双向走 + 交叉路线，并画出货架几何。

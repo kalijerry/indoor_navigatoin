@@ -90,7 +90,7 @@ These are the constraints every change is judged against.
 
 Missing: room interiors and corridor → room transitions; camera-off cold-start runs to confirm the live number.
 
-**Test store (~200 m²)** — [drift diagnosis](docs/reports/tesco-drift-20261125.md),
+**Test store (~200 m²)** — [drift diagnosis](docs/reports/store-a-drift-20261125.md),
 [flat-field study](docs/flat-field-localization.md)
 
 | Metric | Value |
@@ -114,7 +114,7 @@ Research and diagnosis reports (Chinese, with data tables):
 |---|---|---|
 | 2026-11-26 | [Office corridor check](docs/reports/office-corridor-check-20261126.md) · [plot](docs/reports/office_20261126_coverage.png) | Coverage by region, route consistency, live cold-start error |
 | 2026-11-25 | [Flat magnetic field localisation](docs/flat-field-localization.md) | How flat the test store is, what magnetics adds, vector + sequence matching |
-| 2026-11-25 | [Test-store drift diagnosis](docs/reports/tesco-drift-20261125.md) · [plot](docs/reports/tesco_20261125_overview.png) | Cold start on a 23 %-coverage map; why one corner was accurate |
+| 2026-11-25 | [Test-store drift diagnosis](docs/reports/store-a-drift-20261125.md) · [plot](docs/reports/store-a_20261125_overview.png) | Cold start on a 23 %-coverage map; why one corner was accurate |
 | 2026-11-23 | [Route verification research](docs/route-verification-research.md) | How commercial tools verify survey routes; overlap as the bottleneck |
 | 2026-11-23 | [Survey route consistency](docs/survey-route-consistency.md) | Segment editor and green / yellow / red / gray rules |
 | — | [Sensor audit and options](docs/sensor-audit-and-options.md) | Which sensors are actually used in live positioning |
@@ -220,12 +220,12 @@ HPASS 是只用手机、不装硬件的室内定位与导航系统，全部自�
 - **办公室（约 200 m²）**：走廊磁场基本全覆盖，走廊外约 22 %（整图 41.5 %）；路线一致性 22 绿 / 8 黄 / 0 红 / 2 灰；
   走廊冷启动误差 1–2 m（中位 1.9 m，对照摄像头真值），走进没采过的房间后跟丢；关摄像头留一法跟踪回放中位 104 cm / P90 231 cm；
   三轴向量 + 序列匹配让跨会话冷启动 10 m 内正确率 73 % → 93 %。详见[走廊核对报告](docs/reports/office-corridor-check-20261126.md)。
-- **Tesco 测试店（约 200 m²）**：磁场太平（1 m 起伏中位 1.2 µT，84 % 低于 2 µT），覆盖约 21 %；跟踪基本靠墙，冷启动 57 % 的报点错 5 m 以上。
-  需要**补采**内部通道（双向 + 交叉）并画货架。详见[漂移诊断](docs/reports/tesco-drift-20261125.md)和[平坦区研究](docs/flat-field-localization.md)（PR #84）。
+- **测试门店 A（约 200 m²）**：磁场太平（1 m 起伏中位 1.2 µT，84 % 低于 2 µT），覆盖约 21 %；跟踪基本靠墙，冷启动 57 % 的报点错 5 m 以上。
+  需要**补采**内部通道（双向 + 交叉）并画货架。详见[漂移诊断](docs/reports/store-a-drift-20261125.md)和[平坦区研究](docs/flat-field-localization.md)（PR #84）。
 
 ### 报告
 
-见上方 [Reports](#reports) 一节的表格：走廊核对、平坦区定位、Tesco 漂移诊断、路线校验研究、路线一致性规则、传感器盘点、公开基准与定位实验室。
+见上方 [Reports](#reports) 一节的表格：走廊核对、平坦区定位、门店 A 漂移诊断、路线校验研究、路线一致性规则、传感器盘点、公开基准与定位实验室。
 
 ### 编译
 

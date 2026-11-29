@@ -6,7 +6,7 @@
 
 | 数据 | 来源 | 许可 | 楼层 |
 |---|---|---|---|
-| Microsoft Indoor Location Competition 2.0 样例（杭州西溪银泰城 F1，120 条 trace，240×176 m） | GitHub `location-competition/indoor-location-competition-20`，`data/site1/F1` | MIT | `ms` |
+| Microsoft Indoor Location Competition 2.0 样例（杭州某商场 F1，120 条 trace，240×176 m） | GitHub `location-competition/indoor-location-competition-20`，`data/site1/F1` | MIT | `ms` |
 | MLoc 官方 sample（`5d2709d9…/F1`，79 条 trace，72×361 m） | https://mloc.umn.edu/ 页面的 "Data Sample"（Google Drive 直链，免登录，约 70 MB） | © Regents of the University of Minnesota，**许可不明，只做内部研究，数据绝不入库** | `mloc` |
 
 两者文件格式相同（每条 trace 一个 txt：`TYPE_ACCELEROMETER / GYROSCOPE / MAGNETIC_FIELD(_UNCALIBRATED) / BEACON / WAYPOINT …`，Android 坐标约定，时间戳 Unix ms）。
@@ -61,7 +61,7 @@ python3 tools/bench/dr_baseline.py <工作目录>/arkit/test     # 纯推算下�
 
 「定位覆盖」= 参考轨迹上有多少比例的点系统给出了「已定位」结果（其余点不算误差）。**覆盖很低时，中位数只代表少数几个点**。
 
-**ms（西溪银泰 F1），合成漂移 arkit**
+**ms（杭州商场 F1），合成漂移 arkit**
 
 | 模式 | 中位 | P90 | 错定 | ≤2 m | 覆盖 | 首次定位中位 | 定到次数 |
 |---|---|---|---|---|---|---|---|

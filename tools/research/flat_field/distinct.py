@@ -15,7 +15,7 @@ def sample(F,cs,xy):
     i=(xy[:,0]//cs).astype(int); j=(xy[:,1]//cs).astype(int)
     ok=(i>=0)&(j>=0)&(i<F.shape[1])&(j<F.shape[0])
     v=np.full((len(xy),3),np.nan); v[ok]=F[j[ok],i[ok]]; return v
-for site,name in [("site-f54b0f","办公室"),("site-c9ff6a","Tesco"),("site-83f196","10月门店")]:
+for site,name in [("site-f54b0f","办公室"),("site-c9ff6a","门店A"),("site-83f196","10月门店")]:
     F,S,cs=load(f"{site}.full.json")
     cells=np.argwhere(~np.isnan(F[:,:,0]))*cs+cs/2  # (j,i)
     cand_t=cells[:,::-1]

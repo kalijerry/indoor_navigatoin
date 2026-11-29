@@ -130,6 +130,15 @@ jobs:
           name: hpasscollector-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
 
+  brands:
+    # 每次都跑、不看改动范围：仓库里不许出现本品牌（HPASS）以外的商家 / 品牌名，测试场地写「门店 A」这类代号。
+    name: Brand names
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查品牌名
+        run: python3 tools/brand_check.py
+
   python:
     name: Python tools
     needs: changes

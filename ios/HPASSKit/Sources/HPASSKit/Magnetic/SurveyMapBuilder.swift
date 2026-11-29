@@ -31,7 +31,7 @@ public struct SurveySession {
     /// 采集时质量打分判为差的时段（毫秒，含前后扩展，见 CollectionQualityMonitor / quality.json）：这些时刻的样本不用
     public var qualityDrops: [ClosedRange<Int64>] = []
     /// App 自己标定的磁力计硬铁偏置（µT，设备系；画 8 字校准 / 存档，见 `SurveySessionLoader.appBias`）。
-    /// 有就用它去偏置，不用「原始 − iOS 校准」的中位数：iOS 校准在店里会漂几十 µT（Tesco 2026-11-25：
+    /// 有就用它去偏置，不用「原始 − iOS 校准」的中位数：iOS 校准在店里会漂几十 µT（门店 A 2026-11-25：
     /// 一次会话里 z 在 −379～−619 之间晃，中位数和画 8 字的差 36 µT，同一条通道一去一回 |B| 差 15 µT）
     public var appBias: (Double, Double, Double)?
 
