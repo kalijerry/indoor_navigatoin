@@ -137,6 +137,21 @@ if let path = arg("--magnetic-waypoint-in") {
         exit(1)
     }
 }
+if let input = arg("--pdr-only-in") {
+    guard let output = arg("--pdr-only-out"), arg("--map") == nil else {
+        print("--pdr-only-in requires --pdr-only-out and takes only an IMU CSV")
+        exit(2)
+    }
+    do {
+        let rows = try DeadReckoningDump.runUnseeded(imuCSV: URL(fileURLWithPath: input))
+        let csv = [DeadReckoningDump.csvHeader] + DeadReckoningDump.csvLines(session: "imu", rows: rows)
+        try (csv.joined(separator: "\n") + "\n").write(toFile: output, atomically: true, encoding: .utf8)
+        exit(0)
+    } catch {
+        print("Pure IMU replay failed")
+        exit(1)
+    }
+}
 guard let mapPath = arg("--map") else {
     print("用法：hpass-eval --map map.json --build 会话1,会话2 --test 会话3,会话4 [--no-ble] [--json 输出.json]")
     exit(2)
