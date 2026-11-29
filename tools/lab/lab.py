@@ -593,6 +593,12 @@ def run_suite(suite: dict, tier: str, work: Path, eval_cmd: list[str], only: str
                                pcfg.get("gate", priv.get("gate", False)),
                                lambda d=d, site=site, fl=fl, chain=chain: loo_runs(eval_cmd, d, site, runs, fl, chain=chain),
                                {"loo_folds": len(site["build"])})
+                    for comparison in pcfg.get("cold_comparisons", []):
+                        if site["label"] == comparison["site"]:
+                            fl = pcfg["flags"] + pcfg.get("cold_flags", []) + comparison["flags"]
+                            record(f"{sid}/{comparison['id']}", comparison["title"], False,
+                                   lambda d=d, site=site, fl=fl: loo_runs(eval_cmd, d, site, runs, fl),
+                                   {"loo_folds": len(site["build"])})
                     continue
                 if not site.get("test"):
                     continue

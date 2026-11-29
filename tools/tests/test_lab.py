@@ -5,6 +5,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "lab"))
@@ -254,6 +255,31 @@ class PreparePublicCacheTests(unittest.TestCase):
 
 class SimAndLooTests(unittest.TestCase):
     """合成小场地数据集的转换缓存，留一法协议，后台排除名单。"""
+
+    def test_c1_arms_replay_identical_held_out_sessions_and_seeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            private = work / "private"
+            private.mkdir()
+            sites = [{"label": label, "build": ["a", "b", "c"], "test": [], "loo": True}
+                     for label in ("site-f54b0f", "site-other")]
+            (private / "manifest.json").write_text(json.dumps(sites), encoding="utf-8")
+            with patch.object(lab, "run_eval", return_value=[]) as evaluate:
+                results = lab.run_suite(SUITE, "pr", work, ["hpass-eval"], only="c1-")["results"]
+        self.assertEqual(len(results), 4)  # two arms × public split / private leave-one-out
+        self.assertTrue(all("error" not in row and not row["gate"] for row in results))
+        pairs = [[], []]
+        for call in evaluate.call_args_list:
+            _, folder, build, test, runs, flags = call.args
+            self.assertTrue({"--no-ble", "--no-cold-compass", "--motion", "pdr-imu"} <= set(flags))
+            self.assertTrue({"--oracle-start", "--wifi", "--track-compass"}.isdisjoint(flags))
+            model = "--correlated-likelihood" in flags
+            pairs[int(model)].append((folder, build, test, runs, [f for f in flags if f != "--correlated-likelihood"]))
+            if test.startswith("build/"):
+                self.assertNotIn(test, build.split(","))
+                self.assertEqual(flags[flags.index("--map-build") + 1], "production")
+        self.assertEqual(len(pairs[0]), 4)
+        self.assertEqual(pairs[0], pairs[1])
 
     def test_sim_dataset_uses_sim_script(self):
         tmp = Path(tempfile.mkdtemp())

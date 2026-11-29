@@ -10,6 +10,9 @@ import Foundation
 // 冷启动：  没有起点时在可走区域均匀撒粒子，收敛后缩到较少的粒子数。
 
 public struct MagneticConfig {
+    /// Experimental two-component sequence likelihood. Nil keeps the existing magnetic model.
+    public var correlatedLikelihood: CorrelatedResidualModel.Parameters?
+
     /// 按场景调地磁权重（见 MagneticLocalizer.magneticWeight）：磁场图稀、走得还短、磁场平、和标签对不上时，
     /// 地磁似然打折，交给标签 / 通道 / 运动去定，免得地磁把位置带偏（公开数据集上「只用地磁比纯推算还差」）
     public var adaptiveMagWeight = false
@@ -409,7 +412,15 @@ struct MagRNG {
 
 /// 非线程安全，与其他 HPASSKit 对象一样要在同一串行队列上使用。
 public final class MagneticLocalizer {
-    public var config: MagneticConfig
+    public var config: MagneticConfig {
+        didSet {
+            if oldValue.correlatedLikelihood != config.correlatedLikelihood {
+                resetMagneticHistory()
+                normalize()
+                challenger = nil
+            }
+        }
+    }
     public let field: MagneticFieldMap
     /// 可走区域。nil 表示整张地图都能走（10×10 m 测试区）。定位中途地图几何变了用 `replaceGeometry` 换
     public private(set) var walkable: WalkableMap?
@@ -422,6 +433,18 @@ public final class MagneticLocalizer {
     private var bias: [Double] = []     // 航向偏差，弧度
     private var scale: [Double] = []    // 步长比例
     private var logw: [Double] = []
+    private struct ResidualPair {
+        var vertical: CorrelatedResidualModel.State
+        var horizontal: CorrelatedResidualModel.State
+
+        init(_ parameters: CorrelatedResidualModel.Parameters) {
+            vertical = .init(parameters: parameters)
+            horizontal = vertical
+        }
+    }
+    private var residuals: [ResidualPair] = []
+    // Actual odometry since the last prediction, including movement with no trusted readings.
+    private var residualDistanceCm = 0.0
     /// 起伏模式：每个粒子沿自己走过的路，地图值的指数平均；读数的指数平均（NaN = 还没有）
     private var ema0: [Double] = [], ema1: [Double] = [], ema2: [Double] = []
     /// 每个粒子自己的偏移估计（`particleOffsetFilter`；NaN = 还没有），和共用的方差 P（nil = 还没开始）
@@ -653,6 +676,7 @@ public final class MagneticLocalizer {
                 guard !w.isWalkable(p) else { continue }
                 if let q = w.nearestWalkable(to: p, radiusCm: 200) {
                     xs[i] = q.x; ys[i] = q.y
+                    forgetResidual(at: i)
                 } else {
                     logw[i] -= 20
                 }
@@ -664,6 +688,38 @@ public final class MagneticLocalizer {
 
     /// 有磁场数据的面积（m²），冷启动只在这里面找。
     public var mappedAreaM2: Double { Double(mappedCells.count) * field.cellCm * field.cellCm / 10_000 }
+
+    private func resetMagneticHistory() {
+        resetResidualHistory()
+        ema0 = [Double](repeating: .nan, count: xs.count); ema1 = ema0; ema2 = ema0
+        off0 = ema0; off1 = ema0; off2 = ema0
+        offP = nil
+        particleOffsetWasActive = false
+        obsEma = nil
+        offsetEst = nil
+        offsetResiduals.removeAll()
+    }
+
+    private func resetResidualHistory() {
+        residualDistanceCm = 0
+        residuals = config.correlatedLikelihood.map { Array(repeating: ResidualPair($0), count: xs.count) } ?? []
+    }
+
+    private func predictResiduals(_ parameters: CorrelatedResidualModel.Parameters) {
+        guard residualDistanceCm > 0, let transition = parameters.transition(distanceCm: residualDistanceCm) else { return }
+        for i in residuals.indices {
+            residuals[i].vertical.predict(transition)
+            residuals[i].horizontal.predict(transition)
+        }
+        residualDistanceCm = 0
+    }
+
+    private func forgetResidual(at index: Int) {
+        guard let parameters = config.correlatedLikelihood else { return }
+        // Birth is at the relocation, possibly between two magnetic observations.
+        predictResiduals(parameters)
+        residuals[index] = ResidualPair(parameters)
+    }
 
     private func randomPosition() -> Point2 { randomPositionWithAnchor().point }
 
@@ -707,14 +763,9 @@ public final class MagneticLocalizer {
         ys = xs
         bias = xs
         scale = [Double](repeating: 1, count: n)
-        ema0 = [Double](repeating: .nan, count: n); ema1 = ema0; ema2 = ema0
-        off0 = ema0; off1 = ema0; off2 = ema0
-        offP = nil
-        particleOffsetWasActive = false
-        obsEma = nil
-        offsetEst = nil
-        offsetResiduals.removeAll()
-        logw = [Double](repeating: 0, count: n)
+        resetMagneticHistory()
+        let initialLogWeight = config.correlatedLikelihood == nil ? 0 : -log(Double(n))
+        logw = [Double](repeating: initialLogWeight, count: n)
         for i in 0..<n {
             var p: Point2
             if let s = start {
@@ -797,6 +848,7 @@ public final class MagneticLocalizer {
     }
 
     public func declareLost() {
+        if config.correlatedLikelihood != nil { resetResidualHistory() }
         pathSinceResetCm = 0
         searchPathCm = 0
         recentTotals = []
@@ -845,6 +897,7 @@ public final class MagneticLocalizer {
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
                 scale[k] = 1 + rng.normal() * config.initialScaleSigma
                 logw[k] = floorW - 2          // 新粒子先给一个中等偏低的权重，靠后面的地磁观测说话
+                forgetResidual(at: k)
                 if k < ema0.count { ema0[k] = .nan; ema1[k] = .nan; ema2[k] = .nan }
                 if k < off0.count { off0[k] = .nan; off1[k] = .nan; off2[k] = .nan }
             }
@@ -935,6 +988,7 @@ public final class MagneticLocalizer {
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
                 scale[k] = 1 + rng.normal() * config.initialScaleSigma
                 logw[k] = floorW - 2
+                forgetResidual(at: k)
                 if k < ema0.count { ema0[k] = .nan; ema1[k] = .nan; ema2[k] = .nan }
                 if k < off0.count { off0[k] = .nan; off1[k] = .nan; off2[k] = .nan }
             }
@@ -975,6 +1029,7 @@ public final class MagneticLocalizer {
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
                 scale[k] = 1 + rng.normal() * config.initialScaleSigma
                 logw[k] = top - 1
+                forgetResidual(at: k)
                 if k < ema0.count { ema0[k] = .nan; ema1[k] = .nan; ema2[k] = .nan }
                 if k < off0.count { off0[k] = .nan; off1[k] = .nan; off2[k] = .nan }
             }
@@ -1025,8 +1080,9 @@ public final class MagneticLocalizer {
         }
 
         travelledCm += dist
+        if config.correlatedLikelihood != nil { residualDistanceCm += dist }
         sinceFixCm += dist
-        if let f = feature {
+        if let f = feature, config.correlatedLikelihood == nil || (f.vertical.isFinite && f.horizontal.isFinite && trust.isFinite) {
             let t = min(max(trust, 0), 1)
             featureSum = featureSum + f * t
             trustSum += t
@@ -1162,6 +1218,10 @@ public final class MagneticLocalizer {
     // MARK: 观测更新
 
     private func update(feature f: MagneticFeature, trust: Double = 1) {
+        if let parameters = config.correlatedLikelihood {
+            updateCorrelated(f, trust: trust, parameters: parameters)
+            return
+        }
         let nu = 4.0
         let w = config.featureWeights
         let floor2 = config.observationSigmaFloorUT * config.observationSigmaFloorUT
@@ -1291,6 +1351,47 @@ public final class MagneticLocalizer {
                                         vertical: off.vertical + r * ((f.vertical - m.mean.vertical) - off.vertical),
                                         horizontal: off.horizontal + r * ((f.horizontal - m.mean.horizontal) - off.horizontal))
         }
+        finishMagneticUpdate()
+    }
+
+    private func updateCorrelated(_ f: MagneticFeature, trust: Double,
+                                  parameters: CorrelatedResidualModel.Parameters) {
+        guard f.vertical.isFinite, f.horizontal.isFinite,
+              let initialScore = parameters.expectedInitialLogDensity(trust: trust) else { return }
+        predictResiduals(parameters)
+        var scores = [Double?](repeating: nil, count: xs.count)
+        var maxPrior = -Double.infinity, maxPosterior = -Double.infinity
+        for i in xs.indices {
+            guard let cell = field.sample(at: Point2(xs[i], ys[i])) else { continue }
+            var pair = residuals[i]
+            guard let v = pair.vertical.observe(residual: f.vertical - cell.mean.vertical,
+                        cellSigmaUT: cell.sigma.vertical, parameters: parameters, trust: trust),
+                  let h = pair.horizontal.observe(residual: f.horizontal - cell.mean.horizontal,
+                        cellSigmaUT: cell.sigma.horizontal, parameters: parameters, trust: trust) else { continue }
+            residuals[i] = pair
+            scores[i] = v + h
+            maxPrior = max(maxPrior, logw[i])
+            maxPosterior = max(maxPosterior, logw[i] + v + h)
+        }
+        // A hole has no residual to condition on. Compare log densities on the same scale:
+        // use the diffuse prior expectation in search and a neutral mapped score in tracking.
+        var missing = 2 * initialScore
+        if maxPrior.isFinite && maxPosterior.isFinite && (hasConverged || recoveringLocally || missingDataPenaltyOverride != nil) {
+            // Mean likelihood (not mean log likelihood) preserves the prior fraction of mass in holes.
+            var prior = 0.0, posterior = 0.0
+            for i in xs.indices {
+                guard let score = scores[i] else { continue }
+                prior += exp(logw[i] - maxPrior)
+                posterior += exp(logw[i] + score - maxPosterior)
+            }
+            missing = (maxPosterior - maxPrior) + log(posterior / prior)
+        }
+        for i in xs.indices { logw[i] += scores[i] ?? missing }
+        lastLogEvidence = normalize()
+        finishMagneticUpdate()
+    }
+
+    private func finishMagneticUpdate() {
         updateCount += 1
         let neff = effectiveCount()
         lastEffectiveRatio = neff / Double(xs.count)
@@ -1478,6 +1579,7 @@ public final class MagneticLocalizer {
 
     /// 自己判定丢了（置信度持续低）：退回没把握的状态；已知起点开始时保留最后一次可靠位置做局部找回。
     func loseTrack() {
+        if config.correlatedLikelihood != nil { resetResidualHistory() }
         searchPathCm = 0
         hasConverged = false
         convergedStreak = 0
@@ -1578,6 +1680,8 @@ public final class MagneticLocalizer {
         ema0 = o.ema0; ema1 = o.ema1; ema2 = o.ema2
         off0 = o.off0; off1 = o.off1; off2 = o.off2
         offP = o.offP
+        residuals = o.residuals
+        residualDistanceCm = o.residualDistanceCm
         particleOffsetWasActive = o.particleOffsetWasActive
         obsEma = o.obsEma
         offsetEst = o.offsetEst
@@ -1727,6 +1831,11 @@ public final class MagneticLocalizer {
             }
             nx[i] = p.x
             ny[i] = p.y
+        }
+        if let parameters = config.correlatedLikelihood {
+            if inject > 0 { predictResiduals(parameters) }
+            let fresh = ResidualPair(parameters)
+            residuals = src.map { $0 >= 0 ? residuals[$0] : fresh }
         }
         xs = nx; ys = ny; bias = nb; scale = ns
         ema0 = e0; ema1 = e1; ema2 = e2
