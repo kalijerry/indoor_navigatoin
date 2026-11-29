@@ -4,6 +4,23 @@ import XCTest
 /// 外部审查报告第一阶段的正确性问题 NAV-001～005：每个先复现原来的错误行为，再验证修复。
 final class NavCorrectnessTests: XCTestCase {
 
+    func testArrivalSightlineClipsARotatedShelfBetweenSamples() {
+        let shelf = ShelfRect(code: "S", x: 200, y: 170, width: 100, height: 60, rotation: 37)
+        let planner = RoutePlanner(shelves: [shelf], crosses: [])
+        let axes = RouteGeometry.rectAxes(rotationDeg: shelf.rotation)
+        func point(_ x: Double, _ y: Double) -> Point2 {
+            Point2(shelf.x, shelf.y) + axes.u * x + axes.v * y
+        }
+        // In shelf coordinates the inset corner is (48, 28). x+y=75 cuts
+        // across it for just sqrt(2) cm; the old 10 cm probes both miss it.
+        let a = point(-50, 125), b = point(100, -25)
+        XCTAssertFalse(planner.isLineClear(from: a, to: b))
+        XCTAssertFalse(planner.isLineClear(from: b, to: a))
+        XCTAssertTrue(planner.isLineClear(from: point(-50, 127), to: point(100, -23)))
+        XCTAssertTrue(planner.isLineClear(from: point(-40, 29), to: point(40, 29)))
+        XCTAssertFalse(planner.isLineClear(from: point(0, 0), to: point(0, 0)))
+    }
+
     // MARK: - NAV-001 地图几何指纹
 
     private func baseMap() -> StoreMap {

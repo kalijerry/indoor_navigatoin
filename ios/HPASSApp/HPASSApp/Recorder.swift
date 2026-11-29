@@ -1,5 +1,6 @@
 import CoreBluetooth
 import Foundation
+import Security
 import UIKit
 
 struct TagStat: Identifiable {
@@ -361,9 +362,50 @@ final class Recorder: ObservableObject {
             "imu_convention": "android: acc m/s^2 incl. gravity (+z up when flat), gyro rad/s, mag uT calibrated; v4: gvx..gvz gyro-aided gravity m/s^2 same sign as acc, qw..qz CoreMotion attitude in attitude_frame",
         ]
         for (k, v) in extraMeta { meta[k] = v }
+        if meta["survey"] as? Bool == true, let mapID = meta["map_id"] as? String, !mapID.isEmpty {
+            meta["mag_calibration_device"] = Self.magneticCalibrationIdentity(forMap: mapID)
+        }
         if let endMs { meta["end_ms"] = endMs }
         let data = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: dir.appendingPathComponent("meta.json"))
+    }
+
+    /// A separate random identity per map. A device-only Keychain item stays off other
+    /// phones even when App data is restored. Calibration can omit the identity if unavailable.
+    private static func magneticCalibrationIdentity(forMap mapID: String) -> String? {
+        let item: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "hpass.magnetic-calibration-device",
+            kSecAttrAccount as String: mapID,
+        ]
+        var read = item
+        read[kSecReturnData as String] = true
+        read[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(read as CFDictionary, &result)
+        let byteCount = 32
+        func encode(_ data: Data?) -> String? {
+            guard let data, data.count == byteCount else { return nil }
+            return data.map { String(format: "%02x", $0) }.joined()
+        }
+        if status == errSecSuccess { return encode(result as? Data) }
+        guard status == errSecItemNotFound else { return nil }
+        var bytes = Data(count: byteCount)
+        let randomStatus = bytes.withUnsafeMutableBytes { buffer -> OSStatus in
+            guard let base = buffer.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, buffer.count, base)
+        }
+        guard randomStatus == errSecSuccess else { return nil }
+        var newItem = item
+        newItem[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        newItem[kSecValueData as String] = bytes
+        let addStatus = SecItemAdd(newItem as CFDictionary, nil)
+        if addStatus == errSecSuccess { return encode(bytes) }
+        if addStatus == errSecDuplicateItem,
+           SecItemCopyMatching(read as CFDictionary, &result) == errSecSuccess {
+            return encode(result as? Data)
+        }
+        return nil
     }
 
     private static func sanitize(_ s: String) -> String {

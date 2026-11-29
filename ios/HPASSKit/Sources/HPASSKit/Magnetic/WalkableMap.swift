@@ -152,10 +152,9 @@ public struct WalkableMap {
     public var walkableAreaM2: Double { Double(walkableIndices.count) * cellCm * cellCm / 10_000 }
 
     private func index(_ p: Point2) -> Int? {
-        guard p.x >= 0, p.y >= 0 else { return nil }
-        let i = Int(p.x / cellCm), j = Int(p.y / cellCm)
-        guard i < cols, j < rows else { return nil }
-        return j * cols + i
+        let x = p.x / cellCm, y = p.y / cellCm
+        guard p.x >= 0, x < Double(cols), p.y >= 0, y < Double(rows) else { return nil }
+        return Int(y) * cols + Int(x)
     }
 
     public func isWalkable(_ p: Point2) -> Bool {
@@ -179,6 +178,11 @@ public struct WalkableMap {
             if !isWalkable(Point2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)) { return false }
         }
         return true
+    }
+
+    /// 栅格寻路时逐格检查。遇到对角进出（包括端点）时，两侧都要满足 A* 的通行条件。
+    func isRouteSegmentClear(from a: Point2, to b: Point2) -> Bool {
+        GridTraversal.allCells(from: a, to: b, cellCm: cellCm, cols: cols, rows: rows) { state[$0] != 0 }
     }
 
     /// 可走区域内均匀随机取一点。没有可走格时返回 nil。

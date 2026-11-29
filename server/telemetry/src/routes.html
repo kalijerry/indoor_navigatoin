@@ -158,7 +158,7 @@ async function load() {
     const manual = !!(e && !e.deleted) || !!g.edit;
     const T = e && !e.deleted ? fromEdit(e) : fromEdit(g.current || g.edit || g.auto);
     const s = { i, id: g.id, session: g.session, driftM: g.driftM ?? null, t0Ms: g.t0Ms, t1Ms: g.t1Ms, lengthM: g.lengthM, raw: g.raw, auto: g.auto ? fromEdit(g.auto) : { ...T0 },
-                T, manual, deleted: e ? !!e.deleted : g.deleted, v: g.verdict };
+                T, manual, deleted: e ? !!e.deleted : g.deleted, v: g.verdict, vectorReferenceEligible: g.vectorReferenceEligible === true };
     s.orig = snap1(s);
     return s;
   });
@@ -189,9 +189,141 @@ function parseMap(j) {
 
 // ---- 一致性（和 HPASSKit SurveySegments.consistency 同一套规则）----
 function pts(s) { return s.raw.map((r) => { const [x, y] = apply(s.T, r[0], r[1]); return [x, y, r[2], r[3]]; }); }
+
+// Keep this diagnostic in sync with HPASSKit SurveyVectorConsistency.
+function vectorChecks(segments, frame, config) {
+  if (frame !== "map-xy-up-v1" || !config) return segments.map(() => null);
+  const { cellCm, maxDistanceCm, minCells, probeCm, agreementUT, disagreementUT, minContrastUT } = config;
+  const empty = () => ({ status: "unavailable", matchedCells: 0, pairCount: 0, agreementPairs: 0, disagreementPairs: 0, overlapM: 0, coverage: 0 });
+  if (![cellCm, maxDistanceCm, minCells, probeCm, agreementUT, disagreementUT, minContrastUT].every(Number.isFinite)
+      || cellCm <= 0 || maxDistanceCm <= 0 || maxDistanceCm > cellCm || !Number.isInteger(minCells) || minCells < 1) return segments.map(empty);
+  const coordinate = (x) => Math.floor(x / cellCm + 1e-9);
+  const key = (x, y) => x + "," + y;
+  function vectorRows(segment) {
+    const c = Math.cos(segment.T.a), s = Math.sin(segment.T.a);
+    return segment.raw.flatMap((row) => {
+      if (row.length !== 7 || ![row[0], row[1], row[4], row[5], row[6]].every(Number.isFinite)) return [];
+      const [x, y] = apply(segment.T, row[0], row[1]);
+      return [[x, y, c * row[4] - s * row[5], s * row[4] + c * row[5], row[6]]];
+    });
+  }
+  function grid(rows) {
+    const sums = new Map();
+    for (const p of rows) {
+      if (!p.every(Number.isFinite) || Math.abs(p[0] / cellCm) >= 1e12 || Math.abs(p[1] / cellCm) >= 1e12
+          || p.slice(2).some((x) => Math.abs(x) > 150)) continue;
+      const k = key(coordinate(p[0]), coordinate(p[1]));
+      const value = sums.get(k) || [0, 0, 0, 0, 0, 0];
+      p.forEach((v, i) => { value[i] += v; });
+      value[5]++;
+      sums.set(k, value);
+    }
+    return new Map([...sums].map(([k, v]) => [k, v.slice(0, 5).map((x) => x * (1 / v[5]))]));
+  }
+  function bounds(cells) {
+    if (!cells.size) return null;
+    const box = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const [x, y] of cells.values()) {
+      box[0] = Math.min(box[0], x); box[1] = Math.min(box[1], y);
+      box[2] = Math.max(box[2], x); box[3] = Math.max(box[3], y);
+    }
+    return box;
+  }
+  const overlaps = (a, b, dx = 0, dy = 0) =>
+    a[0] + dx <= b[2] + maxDistanceCm && a[2] + dx >= b[0] - maxDistanceCm &&
+    a[1] + dy <= b[3] + maxDistanceCm && a[3] + dy >= b[1] - maxDistanceCm;
+  function nearest(x, y, from, cells) {
+    const i = coordinate(x), j = coordinate(y);
+    let best = null, distance = Infinity, unshiftedDistance = Infinity;
+    for (let a = i - 1; a <= i + 1; a++) for (let b = j - 1; b <= j + 1; b++) {
+      const k = key(a, b), p = cells.get(k);
+      if (!p) continue;
+      const dx = x - p[0], dy = y - p[1], d = Math.sqrt(dx * dx + dy * dy);
+      if (d > maxDistanceCm) continue;
+      const ux = from[0] - p[0], uy = from[1] - p[1], u = Math.sqrt(ux * ux + uy * uy);
+      if (d < distance - 1e-6 || (Math.abs(d - distance) <= 1e-6 && u < unshiftedDistance - 1e-6)) {
+        best = k; distance = d; unshiftedDistance = u;
+      }
+    }
+    return best;
+  }
+  function match(a, b, dx = 0, dy = 0) {
+    const errors = new Map();
+    for (const [k, p] of a) {
+      const ref = b.get(nearest(p[0] + dx, p[1] + dy, p, b));
+      if (!ref || nearest(ref[0] - dx, ref[1] - dy, ref, a) !== k) continue;
+      errors.set(k, [Math.abs(p[2] - ref[2]), Math.abs(p[3] - ref[3]), Math.abs(p[4] - ref[4])]);
+    }
+    return errors;
+  }
+  const norm = ([x, y, z]) => Math.sqrt(x * x + y * y + z * z);
+  function median(values) {
+    if (!values.length) return null;
+    values.sort((a, b) => a - b);
+    const i = Math.floor(values.length / 2);
+    return values.length % 2 ? values[i] : (values[i - 1] + values[i]) / 2;
+  }
+  function contrast(a, b, aBox, bBox, baseline) {
+    if (probeCm <= maxDistanceCm || probeCm / cellCm >= 1e12) return null;
+    const differences = [];
+    for (let i = 0; i < 8; i++) {
+      const angle = i * Math.PI / 4;
+      const dx = probeCm * Math.cos(angle), dy = probeCm * Math.sin(angle);
+      if (!overlaps(aBox, bBox, dx, dy)) continue;
+      const shifted = match(a, b, dx, dy);
+      const same = [...baseline.keys()].filter((k) => shifted.has(k));
+      if (same.length < minCells || same.length < baseline.size * 0.7) continue;
+      differences.push(median(same.map((k) => norm(shifted.get(k)))) - median(same.map((k) => norm(baseline.get(k)))));
+    }
+    return differences.length >= 2 ? median(differences) : null;
+  }
+  const round = (v) => v == null ? null : Math.sign(v) * Math.round(Math.abs(v) * 100) / 100;
+  const rows = segments.map(vectorRows);
+  const bySession = new Map();
+  segments.forEach((s, i) => {
+    if (s.deleted || !s.vectorReferenceEligible) return;
+    if (!bySession.has(s.session)) bySession.set(s.session, []);
+    const all = bySession.get(s.session);
+    for (const row of rows[i]) all.push(row);
+  });
+  const references = [...bySession].map(([session, data]) => {
+    const cells = grid(data);
+    return [session, cells, bounds(cells)];
+  }).filter(([, , box]) => box);
+  return segments.map((s, i) => {
+    const out = empty(), a = grid(rows[i]), aBox = bounds(a), peers = references.filter(([session]) => session !== s.session);
+    if (s.deleted || !aBox || !peers.length) return out;
+    out.status = "inconclusive";
+    const matched = new Set(), residuals = [], axis = [[], [], []], contrasts = [];
+    for (const [, b, bBox] of peers) {
+      if (!overlaps(aBox, bBox)) continue;
+      const errors = match(a, b);
+      for (const k of errors.keys()) matched.add(k);
+      if (errors.size < minCells) continue;
+      const values = [...errors.values()], score = median(values.map(norm)), texture = contrast(a, b, aBox, bBox, errors);
+      out.pairCount++;
+      residuals.push(score);
+      axis.forEach((scores, i) => scores.push(median(values.map((v) => v[i]))));
+      if (texture != null) contrasts.push(texture);
+      if (score >= disagreementUT) out.disagreementPairs++;
+      if (score <= agreementUT && texture != null && texture >= minContrastUT) out.agreementPairs++;
+    }
+    out.matchedCells = matched.size;
+    out.overlapM = round(matched.size * cellCm / 100);
+    out.coverage = round(matched.size / a.size);
+    out.residualUT = round(median(residuals));
+    if (out.pairCount) out.perAxisResidualUT = axis.map((scores) => round(median(scores)));
+    out.contrastUT = round(median(contrasts));
+    if (out.agreementPairs === 0 && out.disagreementPairs > out.pairCount / 2) out.status = "disagreement";
+    if (out.disagreementPairs === 0 && out.agreementPairs > out.pairCount / 2) out.status = "agreement";
+    return out;
+  });
+}
+
 function recolor(withSuggest) {
   const th = st.exp.thresholds, c = th.cellCm;
   const P = st.segs.map(pts);
+  const vectors = vectorChecks(st.segs, st.exp.vectorFrame, th.vector);
   const own = P.map((ps) => { const m = new Map(); for (const [x, y, t, v] of ps) { const k = Math.floor(x / c) + "," + Math.floor(y / c); const e = m.get(k) || [0, 0, 0]; e[0]++; e[1] += t; e[2] += v; m.set(k, e); } return m; });
   const all = new Map();
   st.segs.forEach((s, k) => { if (s.deleted) return; for (const [key, e] of own[k]) { const a = all.get(key) || [0, 0, 0]; a[0] += e[0]; a[1] += e[1]; a[2] += e[2]; all.set(key, a); } });
@@ -270,6 +402,7 @@ function recolor(withSuggest) {
         if (!ambiguous && best.r <= r0.r * 0.7 && best.r <= th.greenUT * 1.5 && Math.hypot(best.dx, best.dy) >= 50) { v.suggestDx = best.dx; v.suggestDy = best.dy; v.suggestResidualUT = Math.round(best.r * 100) / 100; }
       }
     }
+    v.vectorCheck = vectors[k];
     s.v = v;
   });
 }
@@ -414,6 +547,18 @@ function line(p) { ctx.beginPath(); p.forEach(([x, y], i) => (i ? ctx.lineTo(X(x
 
 // ---- 面板 ----
 const short = (name) => name.replace(/^ios_survey_/, "").replace(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$/, "$2-$3 $4:$5:$6");
+const vectorConflict = (s) => !s.deleted && (s.v.vectorCheck?.disagreementPairs ?? 0) > 0;
+function vectorDetail(s) {
+  if (s.deleted) return "";
+  const v = s.v.vectorCheck;
+  const labels = { unavailable: "无可比数据", inconclusive: "证据不足或结果混合", agreement: "有可验证的一致性", disagreement: "方向或强度有分歧" };
+  const label = labels[v?.status] ?? labels.unavailable;
+  const evidence = v?.matchedCells ? ` · ${v.matchedCells} 格 · 覆盖 ${Math.round(v.coverage * 100)}% · ${v.pairCount} 条独立参考路线` : "";
+  const error = v?.residualUT != null ? `<br>向量残差 ${v.residualUT} µT · X / Y / 向上 ${v.perAxisResidualUT.join(" / ")} µT` : "";
+  const texture = v?.contrastUT != null ? ` · 位移对比度 ${v.contrastUT} µT` : "";
+  const conflicts = vectorConflict(s) ? ` · ${v.disagreementPairs} 条参考路线有分歧` : "";
+  return `<br><b${vectorConflict(s) ? ' class="bad"' : ""}>三轴复核 · ${label}</b>${evidence}${conflicts}${error}${texture}`;
+}
 function renderPanel() {
   const n = { gray: 0, green: 0, yellow: 0, red: 0, deleted: 0 };
   for (const s of st.segs) n[s.deleted ? "deleted" : s.v.grade]++;
@@ -425,6 +570,8 @@ function renderPanel() {
       const tie = live.filter((s) => s.v.grade !== "green" && s.v.grade !== "gray" && (s.v.partners || 0) < 2).length;
       const wrong = live.filter((s) => s.v.likelyWrong).length;
       const parts = [];
+      const vectorConflicts = live.filter(vectorConflict).length;
+      if (vectorConflicts) parts.push(`◆ ${vectorConflicts} 段三轴磁场有分歧`);
       if (wrong) parts.push(`${wrong} 段标了「!」：和它对不上的路线离起点 / 修正点更近，更可能是这段漂偏了`);
       if (lone) parts.push(`${lone} 段只走过一遍（灰），下次采集从中间横穿或重叠走 3 m 以上就能验证`);
       if (tie) parts.push(`${tie} 段只和 1 条路线比过、对不上，再走一条经过那里的路线就能少数服从多数`);
@@ -436,7 +583,7 @@ function renderPanel() {
     const q = sessInfo[name];
     return `<div class="sess"><div class="name"><input type="checkbox" data-hide="${esc(name)}" ${st.hidden.has(name) ? "" : "checked"}><b>${esc(short(name))}</b>
       ${q && !q.kept ? `<span class="bad" title="${esc(q.reason || "")}">上次建图整遍没用</span>` : ""}</div>
-      <div class="segs">${by[name].map((s) => `<button data-seg="${s.i}" class="${s.i === st.sel ? "sel" : ""} ${s.deleted ? "del" : ""}" style="border-color:${s.deleted ? col("--gray") : gradeCol(s.v.grade)}">${s.no}${s.manual ? "*" : ""}</button>`).join("")}</div></div>`;
+      <div class="segs">${by[name].map((s) => `<button data-seg="${s.i}" class="${s.i === st.sel ? "sel" : ""} ${s.deleted ? "del" : ""}" style="border-color:${s.deleted ? col("--gray") : gradeCol(s.v.grade)}">${s.no}${s.manual ? "*" : ""}${vectorConflict(s) ? '<span class="bad" title="三轴磁场有分歧">◆</span>' : ""}</button>`).join("")}</div></div>`;
   }).join("") || "这张地图没有分段数据。";
   const s = st.sel != null ? st.segs[st.sel] : null;
   $("selTools").hidden = !s;
@@ -450,7 +597,8 @@ function renderPanel() {
     ${s.v.likelyWrong === false ? `<br>对不上的路线离起点 / 修正点更远（这段 ${s.driftM} m），更可能是对方错，先看对方` : ""}
     ${s.v.grade === "gray" && !s.deleted ? "<br>只走过一遍，没法验证。下次采集从这段中间横穿或重叠走 3 m 以上。" : ""}
     ${s.v.grade !== "green" && s.v.grade !== "gray" && (s.v.partners || 0) < 2 ? "<br>只和 1 条路线比过，磁场本身分不出谁错：再走一条经过这里的路线来裁决。" : ""}
-    ${conf.length ? `<br>对不上的：${conf.map(([id, r]) => `<a href="#" data-goto="${esc(id)}">${esc(name(id))}</a> ${r} µT`).join("、")}` : ""}`;
+    ${conf.length ? `<br>对不上的：${conf.map(([id, r]) => `<a href="#" data-goto="${esc(id)}">${esc(name(id))}</a> ${r} µT`).join("、")}` : ""}
+    ${vectorDetail(s)}`;
   const sg = $("sug");
   sg.hidden = s.v.suggestDx == null || s.deleted;
   if (!sg.hidden) sg.textContent = `按建议挪 ${s.v.suggestDx > 0 ? "→" : s.v.suggestDx < 0 ? "←" : ""}${Math.abs(s.v.suggestDx)} ${s.v.suggestDy > 0 ? "↓" : s.v.suggestDy < 0 ? "↑" : ""}${Math.abs(s.v.suggestDy)} cm（残差 → ${s.v.suggestResidualUT} µT）`;

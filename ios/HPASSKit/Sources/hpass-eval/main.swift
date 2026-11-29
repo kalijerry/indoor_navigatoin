@@ -28,11 +28,43 @@ import HPASSKit
 //                                 + 粒子步长比例的加权中位数 / 标准差 + 生效的步长 K
 //   --fill-radius cm / --gp-length cm / --fill gp|idw   磁场图补空格的试验开关（默认 = 产品设置 150 / 100 / gp）
 //   --no-tracking-calibration / --tracking-temperature T   跟踪似然的地图标定：不标定（老地图）/ 直接给温度（默认建图会话两折交叉验证标定）
+//   --correlated-likelihood       试验性的 Bz / Bh 相关残差似然。默认关闭。噪声参数未按场地拟合：
+//   --c1-sigma-v µT  --c1-sigma-e µT  --c1-ell-cm cm  --c1-qb µT²/m  --c1-sigma-b0 µT
+//   纯计步、无罗盘 / 无蓝牙冷启动对照：两组都加 --motion pdr-imu --no-cold-compass --no-ble。
 
 func arg(_ name: String) -> String? {
     guard let i = CommandLine.arguments.firstIndex(of: name), i + 1 < CommandLine.arguments.count else { return nil }
     return CommandLine.arguments[i + 1]
 }
+
+func correlatedParameters() -> CorrelatedResidualModel.Parameters? {
+    let args = CommandLine.arguments
+    let enabled = args.contains("--correlated-likelihood")
+    let defaults = CorrelatedResidualModel.Parameters.exploratory
+    var values = ["--c1-sigma-v": defaults.observationSigmaUT,
+                  "--c1-sigma-e": defaults.mapErrorSigmaUT,
+                  "--c1-ell-cm": defaults.correlationLengthCm,
+                  "--c1-qb": defaults.biasVariancePerMeter,
+                  "--c1-sigma-b0": defaults.initialBiasSigmaUT]
+    for (i, key) in args.enumerated() where key.hasPrefix("--c1-") {
+        guard enabled, values[key] != nil, i + 1 < args.count,
+              let v = Double(args[i + 1]), v.isFinite else {
+            print("参数 \(key) 需要 --correlated-likelihood 和有效的数值")
+            exit(2)
+        }
+        values[key] = v
+    }
+    guard enabled else { return nil }
+    guard let model = CorrelatedResidualModel.Parameters(observationSigmaUT: values["--c1-sigma-v"]!,
+            mapErrorSigmaUT: values["--c1-sigma-e"]!, correlationLengthCm: values["--c1-ell-cm"]!,
+            biasVariancePerMeter: values["--c1-qb"]!, initialBiasSigmaUT: values["--c1-sigma-b0"]!) else {
+        print("C1 的白噪声和相关长度须为正，其他噪声参数须非负")
+        exit(2)
+    }
+    print("C1 地磁似然：" + values.keys.sorted().map { "\($0) \(values[$0]!)" }.joined(separator: " "))
+    return model
+}
+
 // 逗号分隔的会话目录；某项下面没有 imu.csv 就当成「会话的父目录」，展开成所有子目录（公开数据集基准用）
 func list(_ s: String?) -> [URL] {
     (s ?? "").split(separator: ",").flatMap { part -> [URL] in
@@ -49,6 +81,7 @@ guard let mapPath = arg("--map") else {
     exit(2)
 }
 do {
+    let correlatedLikelihood = correlatedParameters()
     let map = try StoreDataLoader.loadMap(Data(contentsOf: URL(fileURLWithPath: mapPath)))
     // 诊断：--test 的每个会话只跑纯计步推算（不建图、不定位），逐拍和参考轨迹一起写成 CSV（tools/bench/dr_decompose.py 拆误差）
     if let dp = arg("--dr-dump") {
@@ -239,6 +272,7 @@ do {
                 : [:]
             var r = try SessionEvaluator.evaluate(dir: t, map: map, field: field, ble: ble, walkable: walk,
                                                   crossCheck: !CommandLine.arguments.contains("--no-crosscheck"), configure: { cfg in
+                if let correlatedLikelihood { cfg.correlatedLikelihood = correlatedLikelihood }
                 if CommandLine.arguments.contains("--offset") { cfg.offsetInvariant = true }
                 if CommandLine.arguments.contains("--hybrid") { cfg.hybridOffset = true }
                 if CommandLine.arguments.contains("--absolute") { cfg.offsetInvariant = false }

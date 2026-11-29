@@ -52,22 +52,37 @@ public enum SurveySessionLoader {
         }
         var poses = try rows("arkit_pose.csv").compactMap { r -> SurveySession.Pose? in
             guard r.count >= 9, let t = Int64(r[0]), let x = Double(r[1]), let z = Double(r[3]) else { return nil }
-            return SurveySession.Pose(tMs: t, a: Point2(x * 100, z * 100), normal: r[8] == "2")
+            var rotation: SurveySession.Pose.CameraRotation?
+            if let qx = Double(r[4]), let qy = Double(r[5]), let qz = Double(r[6]), let qw = Double(r[7]) {
+                let norm = (qx * qx + qy * qy + qz * qz + qw * qw).squareRoot()
+                if norm.isFinite, abs(norm - 1) < 0.05 {
+                    rotation = .init(x: qx / norm, y: qy / norm, z: qz / norm, w: qw / norm)
+                }
+            }
+            let height = Double(r[2]).flatMap { $0.isFinite ? $0 * 100 : nil }
+            return SurveySession.Pose(tMs: t, a: Point2(x * 100, z * 100), normal: r[8] == "2",
+                                      cameraRotation: rotation, heightCm: height)
         }
         let anchors = try rows("anchors.csv", required: requireAnchors).compactMap { r -> SurveySession.Anchor? in
             guard r.count >= 7, let t = Int64(r[0]), let mx = Double(r[2]), let my = Double(r[3]),
                   let ax = Double(r[4]), let az = Double(r[5]) else { return nil }
             return SurveySession.Anchor(tMs: t, kind: String(r[1]), map: Point2(mx, my) + shift, ar: Point2(ax, az),
-                                        heading: Double(r[6]))
+                                        heading: Double(r[6]), note: r.count > 7 ? r[7...].joined(separator: ",") : "")
         }
         // App 0.1.22～0.1.23 的 ARKit 时间戳在手机睡眠后会慢几十秒（ARKitLogger 只在创建时算一次时钟差）：
         // 锚点里记着当时的 AR 坐标，按它把位姿时间对回来，磁场才落在正确位置
         if let off = poseClockOffsetMs(poses: poses, anchors: anchors) {
-            poses = poses.map { SurveySession.Pose(tMs: $0.tMs - off, a: $0.a, normal: $0.normal) }
+            for i in poses.indices { poses[i].tMs -= off }
         }
         var session = SurveySession(name: dir.lastPathComponent, imu: imu, raw: raw, poses: poses, anchors: anchors)
         session.qualityDrops = qualityDrops(dir)
         session.appBias = appBias(dir)
+        if let d = try? Data(contentsOf: dir.appendingPathComponent("meta.json")),
+           let m = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+           let id = m["mag_calibration_device"] as? String, id.utf8.count == 64,
+           id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+            session.magneticCalibrationDevice = id
+        }
         return session
     }
 

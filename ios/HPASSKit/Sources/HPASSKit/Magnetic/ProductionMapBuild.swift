@@ -22,9 +22,14 @@ extension MultiSessionFusion {
         public var registration: Bool?
         /// 每段自动对齐（SegmentRefinement，在多遍整体对齐之后）：nil = 环境变量 HPASS_SEGMENT_REFINE=1 时做（试验中）
         public var segmentRefine: Bool?
-        public init(qualityGate: Bool = true, mainComponentOnly: Bool = true, registration: Bool? = nil, segmentRefine: Bool? = nil) {
+        /// Experimental raw magnetometer bias fit from geometrically matched revisits.
+        /// nil enables the fit only when HPASS_SAME_PLACE_BIAS=1.
+        public var samePlaceBias: Bool?
+        public init(qualityGate: Bool = true, mainComponentOnly: Bool = true, registration: Bool? = nil,
+                    segmentRefine: Bool? = nil, samePlaceBias: Bool? = nil) {
             self.qualityGate = qualityGate; self.mainComponentOnly = mainComponentOnly; self.registration = registration
             self.segmentRefine = segmentRefine
+            self.samePlaceBias = samePlaceBias
         }
         /// hpass-build 出云端地图包用的
         public static let cloud = ProductionOptions()
@@ -60,15 +65,63 @@ extension MultiSessionFusion {
         public var autoRigid: [SessionRegistration.Rigid?] = []
         /// 每段自动对齐的结果（会话名 → 段修改，作用在原始位置上；没做为空）
         public var segmentAuto: [String: [SurveySegments.Edit]] = [:]
+        public var samePlaceBias: SamePlaceBiasCalibration.Report?
+        /// Accepted device-frame biases by original input index. Reuse for segment export.
+        public var samePlaceBiases: [Int: (Double, Double, Double)] = [:]
     }
 
     /// 云端出图流水线（见类型说明）。没有合格会话时返回 nil（云端不出图）。
     /// - ble / signs: 和 sessions 一一对应（缺的当空）
     /// - tagPositions: 标签位置表（标签 id → 地图位置）；空 = 没有表
     /// - options: 哪些步骤做（云端 = .cloud，全做）
-    public func buildProduction(_ sessions: [SurveySession], ble: [[BLESample]], signs: [[SignSample]] = [],
+    public func buildProduction(_ inputSessions: [SurveySession], ble: [[BLESample]], signs: [[SignSample]] = [],
                                 tagPositions: [String: Point2] = [:], options: ProductionOptions = .cloud,
                                 edits: [String: SurveySegments.SessionEdits] = [:],
+                                onAllRejected: (([SessionQualityGate.Report]) -> Void)? = nil) -> ProductionBuild? {
+        guard options.samePlaceBias ?? (ProcessInfo.processInfo.environment["HPASS_SAME_PLACE_BIAS"] == "1") else {
+            return productionPass(inputSessions, ble: ble, signs: signs, tagPositions: tagPositions,
+                                  options: options, edits: edits, onAllRejected: onAllRejected)
+        }
+
+        var admission: ProductionAdmission?
+        guard var baseline = productionPass(inputSessions, ble: ble, signs: signs, tagPositions: tagPositions,
+                                            options: options, edits: edits, onAdmission: { admission = $0 },
+                                            onAllRejected: onAllRejected), let admission else { return nil }
+        // Keep quality eligibility independent of the candidate bias. Fit on the admitted sessions
+        // and intervals, then rebuild the field at the same placements that passed the baseline gate.
+        let survey = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: [], cellCm: cellCm)
+        let walkable = SessionEvaluator.walkable(map)
+        let inputs = admission.indices.enumerated().map { admittedIndex, inputIndex in
+            let session = inputSessions[inputIndex]
+            let points = survey.biasObservations(session, index: inputIndex, edits: edits[session.name],
+                                                 keep: admission.filters[admittedIndex])
+            let reference = points.isEmpty ? nil : survey.baselineRawBias(session).map { FusionVec3($0.0, $0.1, $0.2) }
+            return SamePlaceBiasCalibration.Input(index: inputIndex, device: session.magneticCalibrationDevice,
+                                                   observations: points, baseline: reference)
+        }
+        let (summary, biases) = SamePlaceBiasCalibration.fit(inputs) { a, b in walkable?.isSegmentClear(from: a, to: b) ?? true }
+        baseline.samePlaceBias = summary
+        guard !biases.isEmpty else { return baseline }
+
+        var sessions = inputSessions
+        let applied = biases.mapValues { ($0.x, $0.y, $0.z) }
+        for (index, bias) in applied { sessions[index].samePlaceBias = bias }
+        var candidate = admission.rebuild(sessions)
+        candidate.samePlaceBias = summary
+        candidate.samePlaceBiases = applied
+        return candidate
+    }
+
+    private struct ProductionAdmission {
+        let filters: [((Int64) -> Bool)?]
+        let indices: [Int]
+        let rebuild: ([SurveySession]) -> ProductionBuild
+    }
+
+    private func productionPass(_ sessions: [SurveySession], ble: [[BLESample]], signs: [[SignSample]],
+                                tagPositions: [String: Point2], options: ProductionOptions,
+                                edits: [String: SurveySegments.SessionEdits],
+                                onAdmission: ((ProductionAdmission) -> Void)? = nil,
                                 onAllRejected: (([SessionQualityGate.Report]) -> Void)? = nil) -> ProductionBuild? {
         let n = sessions.count
         // 采集时质量打分判为差的时段，蓝牙读数也不用（磁场样本在 SurveyMapBuilder.prepare 里丢）
@@ -193,25 +246,29 @@ extension MultiSessionFusion {
         // 全部没过：把各会话的筛选结果交给调用方（云端建图要打印出来，不然只看到「没有合格的会话」）
         guard !keepIdx.isEmpty else { onAllRejected?(quality); return nil }
         // 第 3 遍：只用合格的会话和合格的段
-        let kept = keepIdx.map { sessions[$0] }
         let keptCorr = keepIdx.map { corrections[$0] }
         let keptRigid = keepIdx.map { rigid[$0] }
         let keptEd = keepIdx.map { ed[$0] }
         let keptBLE = keepIdx.enumerated().map { j, k in filters[j].map { f in bleOf(k).filter { f($0.tMs) } } ?? bleOf(k) }
-        // 没筛、没修正时第 3 遍和第 1 遍一样，直接用
-        let r = !options.qualityGate && corrStats.isEmpty ? r1 : fuse(kept, filters: filters, corrections: keptCorr, rigid: keptRigid, edits: keptEd)
-        // 和主体连不上的会话：整体偏移对不齐（可能差 10～16 µT），磁场图只用主体（分量 0）
-        var rm = r
-        let offMain = r.sessions.filter { $0.component != 0 }.map(\.name)
-        var excluded: [String] = []
-        if r.components > 1 && options.mainComponentOnly {
-            let main = r.sessions.indices.filter { r.sessions[$0].component == 0 }
-            excluded = offMain
-            rm = fuse(main.map { kept[$0] }, filters: main.map { filters[$0] }, corrections: main.map { keptCorr[$0] },
-                      rigid: main.map { keptRigid[$0] }, edits: main.map { keptEd[$0] })
+        func finish(_ input: [SurveySession], reusing previous: Result? = nil) -> ProductionBuild {
+            let kept = keepIdx.map { input[$0] }
+            let all = previous ?? fuse(kept, filters: filters, corrections: keptCorr, rigid: keptRigid, edits: keptEd)
+            // 和主体连不上的会话：整体偏移对不齐（可能差 10～16 µT），磁场图只用主体（分量 0）
+            var magnetic = all
+            let offMain = all.sessions.filter { $0.component != 0 }.map(\.name)
+            var excluded: [String] = []
+            if all.components > 1 && options.mainComponentOnly {
+                let main = all.sessions.indices.filter { all.sessions[$0].component == 0 }
+                excluded = offMain
+                magnetic = fuse(main.map { kept[$0] }, filters: main.map { filters[$0] }, corrections: main.map { keptCorr[$0] },
+                                rigid: main.map { keptRigid[$0] }, edits: main.map { keptEd[$0] })
+            }
+            return ProductionBuild(magnetic: magnetic, all: all, keptIndices: keepIdx, keptBLE: keptBLE, magExcluded: excluded,
+                                   offMain: offMain, quality: quality, corrections: corrStats, gate: gate, signObservations: nSigns,
+                                   registration: registration, rigid: rigid, autoRigid: autoRigid, segmentAuto: segmentAuto)
         }
-        return ProductionBuild(magnetic: rm, all: r, keptIndices: keepIdx, keptBLE: keptBLE, magExcluded: excluded, offMain: offMain,
-                               quality: quality, corrections: corrStats, gate: gate, signObservations: nSigns,
-                               registration: registration, rigid: rigid, autoRigid: autoRigid, segmentAuto: segmentAuto)
+        onAdmission?(ProductionAdmission(filters: filters, indices: keepIdx, rebuild: { finish($0) }))
+        // 没筛、没修正时第 3 遍和第 1 遍一样，直接用
+        return finish(sessions, reusing: !options.qualityGate && corrStats.isEmpty ? r1 : nil)
     }
 }
