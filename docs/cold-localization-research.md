@@ -144,3 +144,35 @@ for pair in 0:5 4:5 4:3; do
     --out "ilc-imu-sequence${baseline}-vs-${candidate}-pr.json"
 done
 ```
+
+## 同窗口粗搜与穷举对照
+
+在程序提交 `986f8c70f25fed500c99a03b3b6835f893040225` 和公开 ILC site1/F1 数据提交 `8ab177cd7be2700442714b7d13fa452bedc685f5` 上，以 Linux x86-64、Swift 6.2.4 release 构建运行本地诊断。冻结 PR 档排序最前的 3 个公开会话代号，沿用每会话先选 2 个起点的规则，再取第一个冷启动窗口，种子为 1。计划的 3 个独立会话各贡献一个窗口，均有参考位置，且地图在参考位置有覆盖。[公开数据版本](https://github.com/location-competition/indoor-location-competition-20/commit/8ab177cd7be2700442714b7d13fa452bedc685f5)
+
+两个检索都读同一个因果窗口副本，取累计观测跨度首次达到 6 m 且序列就绪的惯导节拍。相同输入包括地磁观测、惯导形状、地图、步长倍率和航向格。穷举评分覆盖全部可走、有磁场数据的格心，原有 3 m 空间去重规则用于取前五。候选计分完成后，才用该节拍的独立路标插值坐标评分。低变化量窗口也纳入分母。诊断不把搜索结果传给粒子滤波。
+
+| 冻结窗口 | 累计惯导路程，m | 对应参考路程，m | 原始路标间隔，s | 有限检索 | 穷举 |
+| --- | ---: | ---: | ---: | --- | --- |
+| `route-04bb5a638579-1` | 8.14 | 5.73 | 8.486 | 216,000 位姿，120.59 ms | 1,944,360 位姿，956.70 ms |
+| `route-183033a61975-1` | 7.30 | 5.05 | 14.993 | 变化量门限淘汰，0 位姿 | 变化量门限淘汰，0 位姿 |
+| `route-1ccdea529c9e-1` | 7.60 | 6.77 | 5.713 | 变化量门限淘汰，0 位姿 | 变化量门限淘汰，0 位姿 |
+
+每个窗口 7 个观测，最后一条地磁读数均早于对应惯导节拍 20 ms。参考位置距最近可走格心 19–24 cm，参考坐标由上表跨度的路标插值得到。
+
+两种检索在 1 m、3 m 内的前 1／3／5 命中均为 0/3。唯一实际评分的窗口中，两种检索前五的位置和顺序相同，其中最近的候选仍距参考位置 6.90 m。两组最优残差均为 1.088 µT，距最优端点至少 3 m 的最小次优残差高 0.105 µT。参考位置 1 m 内的穷举最优端点排第 15,705，残差 6.217 µT。3 m 内最优排第 5,113，残差 3.904 µT，超过 3.5 µT 的提议门限。有限检索的精搜范围在这个窗口没有覆盖参考位置 3 m 内的格心。穷举虽覆盖这些格心，排序结果仍远离参考位置。其余两个窗口都在计分前停止。结论限于这 3 个独立首窗口。
+
+保留有预算的搜索作为诊断，模式 5 继续关闭。现有结果把其中一个窗口的漏检进一步定位到同一套惯导和地磁评分的排序。若用这三个冻结窗口做机制复核，应比较固定参考路径与惯导形状的独立残差和通行性，并报告路标插值影响。
+
+```sh
+swift build --package-path ios/HPASSKit -c release --product hpass-eval
+python3 tools/lab/sequence_retrieval_audit.py --work "$WORK" \
+  --eval ios/HPASSKit/.build/release/hpass-eval --ilc-source "$ILC/data/site1/F1" \
+  --out ilc-imu-sequence-retrieval-audit.json --raw-out ilc-imu-sequence-retrieval-audit-raw.json
+```
+
+本地运行的 release 二进制 SHA-256 为 `04a44098365651c6085408c9b6436abfd3320a0827423ff9f051b99242bcf7af`，已准备公开数据清单为 `55fc6bb215007546dddf97a874c94e2951ee58fc3c15365e09f53c24cf3c54f7`。
+
+| 本地结果文件 | SHA-256 |
+| --- | --- |
+| `ilc-imu-sequence-retrieval-audit.json` | `17d3292b3863ad5832d673986641b386d7938d28d621ef9c3bf5ebb7775e445b` |
+| `ilc-imu-sequence-retrieval-audit-raw.json` | `ab1771aadb9fe7602ebc442a0c133f0b692fbed9d6189d3a39e90b27f2adca05` |
