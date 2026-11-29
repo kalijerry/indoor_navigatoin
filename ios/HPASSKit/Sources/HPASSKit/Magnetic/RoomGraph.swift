@@ -286,7 +286,19 @@ public final class RoomGraph {
     /// 按经过顺序检查每一格。只擦到格角不算经过侧面的门。连续两个房间之间必须经过连接两者的门。
     /// 两端之一在没有房间编号的门洞里时，也要核对门与房间的连接。
     func routeCrossesWithoutDoor(from a: Point2, to b: Point2) -> Bool {
-        guard let start = index(a), let end = index(b), start != end else { return false }
+        guard let start = index(a) else {
+            // With one mapped endpoint, trace from that endpoint in either direction.
+            guard index(b) != nil else { return false }
+            return routeCrossesWithoutDoor(from: b, to: a)
+        }
+        let target: Point2
+        if let end = index(b) {
+            guard end != start else { return false }
+            target = b
+        } else {
+            target = clippedEndpoint(from: a, toward: b)
+            guard let end = index(target), end != start else { return false }
+        }
         // 边缘门的房间信息可能不完整，沿用只认出 0 或 1 个房间时的宽松规则。
         func connects(_ id: Int32, to room: Int32) -> Bool {
             let rooms = doorRooms[Int(id)]
@@ -294,7 +306,7 @@ public final class RoomGraph {
         }
         var previous = start, lastRoom = label[start]
         var doorsSinceRoom: [Int32] = []
-        return !GridTraversal.allCells(from: a, to: b, cellCm: cellCm, cols: cols, rows: rows,
+        return !GridTraversal.allCells(from: a, to: target, cellCm: cellCm, cols: cols, rows: rows,
                                        includeCornerSides: false) { k in
             let r = label[k], d = door[k]
             let previousRoom = label[previous], previousDoor = door[previous]
@@ -319,6 +331,22 @@ public final class RoomGraph {
             if d >= 0 { doorsSinceRoom.append(d) }
             return true
         }
+    }
+
+    /// Arrival targets can lie just outside the raster. Check the mapped part of the segment
+    /// for closed room boundaries; no room labels exist past the point where it exits.
+    private func clippedEndpoint(from inside: Point2, toward outside: Point2) -> Point2 {
+        guard outside.x.isFinite, outside.y.isFinite else { return inside }
+        let dx = outside.x - inside.x, dy = outside.y - inside.y
+        let right = (Double(cols).nextDown * cellCm).nextDown
+        let bottom = (Double(rows).nextDown * cellCm).nextDown
+        func exitFraction(_ start: Double, _ delta: Double, _ limit: Double) -> Double {
+            if delta > 0 { return (limit - start) / delta }
+            if delta < 0 { return -start / delta }
+            return 1
+        }
+        let t = max(0, min(1, exitFraction(inside.x, dx, right), exitFraction(inside.y, dy, bottom)))
+        return Point2(min(max(inside.x + t * dx, 0), right), min(max(inside.y + t * dy, 0), bottom))
     }
 
     // MARK: 内部

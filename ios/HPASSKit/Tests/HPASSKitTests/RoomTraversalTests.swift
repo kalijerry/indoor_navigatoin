@@ -33,6 +33,23 @@ final class RoomTraversalTests: XCTestCase {
         check(grid, Point2(5, 5), Point2(15, 15), rejected: false)
     }
 
+    func testArrivalOutsideRasterChecksTheMappedPortionInBothDirections() {
+        let rooms = [room("A", 0, 30, 0, 30), room("B", 30, 70, 0, 30)]
+        let closed = graph(rooms)
+        let start = Point2(15, 15), atEdge = Point2(70, 15), outside = Point2(85, 15)
+        check(closed, start, atEdge, rejected: true)
+        check(closed, start, outside, rejected: true)
+        check(closed, Point2(65, 15), outside, rejected: false)
+        check(closed, Point2(15, 15), Point2(-5, 15), rejected: false)
+        let open = graph(rooms, doors: [door(35, 15)])
+        check(open, start, outside, rejected: false)
+        for (graph, expected) in [(closed, false), (open, true)] {
+            let planner = RoutePlanner(shelves: [], crosses: [], walkable: WalkableMap(rooms: graph))
+            XCTAssertEqual(planner.isLineClear(from: start, to: outside), expected)
+            XCTAssertEqual(planner.isLineClear(from: outside, to: start), expected)
+        }
+    }
+
     func testTouchingDoorCornerDoesNotAuthorizeCrossing() {
         let grid = graph([room("A", 0, 10, 0, 30), room("B", 10, 30, 0, 30)], doors: [door(15, 5)])
         XCTAssertEqual(grid.doorRooms, [[0, 1]])
