@@ -26,6 +26,16 @@ def trial(ref=None, mode="cold", start=0):
 
 
 class ColdStartScoringTests(unittest.TestCase):
+    def test_public_ilc_uses_union_walkability_and_preserves_private_rooms(self):
+        ilc = SimpleNamespace(label="public/ilc-imu")
+        office = SimpleNamespace(label="private/site-123456/sealed-companion")
+        self.assertEqual(replay.geometry_flags(ilc), ())
+        self.assertEqual(replay.geometry_flags(ilc, legacy_ilc_rooms=True), ("--rooms",))
+        self.assertEqual(replay.geometry_flags(office), ("--rooms",))
+        self.assertEqual(replay.geometry_flags(office, legacy_ilc_rooms=True), ("--rooms",))
+        self.assertNotIn("--rooms", replay.BASIC_FLAGS)
+        self.assertNotIn("--no-walkable", replay.BASIC_FLAGS)
+
     def test_retrieval_diagnostics_count_only_current_eligible_updates(self):
         mode = trial()
         update = replay.Update(10000, None, sequence_handoff=False, sequence_endpoint_count=28123,

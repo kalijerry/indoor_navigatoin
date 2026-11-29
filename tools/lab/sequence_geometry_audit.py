@@ -116,16 +116,18 @@ def verify_pdr_scores(result, baseline):
     return maximum
 
 
-def summarize(result, request, baseline, metrics):
+def summarize(result, request, baseline, metrics, *, use_rooms):
     truth = retrieval.point(request["reference"][-1])
     baseline_exact = baseline["audit"]["exhaustive"]
     if result["passesVariationGate"] != (baseline_exact["poses"] > 0):
         raise ValueError(f"{result['id']}: changed variation gate")
-    reproduction_delta = verify_pdr_scores(result["pdr"], baseline_exact) if result["passesVariationGate"] else None
-    if any(result[arm]["endpoints"] != baseline["audit"]["mappedEndpoints"]
-           for arm in ("pdr", "referenceShape", "referenceShapeMapFrame")):
+    reproduction_delta = (verify_pdr_scores(result["pdr"], baseline_exact)
+                          if use_rooms and result["passesVariationGate"] else None)
+    endpoints = result["pdr"]["endpoints"]
+    if any(result[arm]["endpoints"] != endpoints for arm in ("referenceShape", "referenceShapeMapFrame")):
         raise ValueError(f"{result['id']}: changed endpoint order or support")
     out = {**metrics, "feature_variation_ut": result["variationUT"],
+           "mapped_endpoints": len(endpoints),
            "passes_production_variation_gate": result["passesVariationGate"],
            "pdr_max_reproduction_delta_ut": reproduction_delta,
            "score_scope": "matched_scoring" if result["passesVariationGate"] else "offline_counterfactual_only",
@@ -148,6 +150,7 @@ def main(argv=None):
     parser.add_argument("--eval", type=Path, required=True)
     parser.add_argument("--ilc-source", type=Path, required=True)
     parser.add_argument("--baseline-raw", type=Path, required=True, help="round-3 frozen retrieval audit raw JSON")
+    parser.add_argument("--geometry", choices=("legacy-rooms", "union"), default="legacy-rooms")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--raw-out", type=Path, help="optional diagnostic-only samples, positions, and per-endpoint scores")
     args = parser.parse_args(argv)
@@ -177,13 +180,17 @@ def main(argv=None):
         field_data = field_path.read_bytes()
         mapped["magField"] = json.loads(field_data)
         map_path.write_text(json.dumps(mapped, allow_nan=False), encoding="utf-8")
+        use_rooms = args.geometry == "legacy-rooms"
+        geometry_flags = ["--rooms"] if use_rooms else []
         replay.evaluator(args, ["--map", str(map_path), "--sequence-geometry-in", str(request_path),
-                                "--sequence-geometry-out", str(result_path)])
+                                "--sequence-geometry-out", str(result_path), *geometry_flags])
         results = {row["id"]: row for row in replay.read_json(result_path)}
         if results.keys() != windows.keys():
             raise ValueError("unexpected geometry audit window set")
-        queries = [summarize(results[name], windows[name], baseline[name], metrics[name]) for name in retrieval.WINDOWS]
+        queries = [summarize(results[name], windows[name], baseline[name], metrics[name], use_rooms=use_rooms)
+                   for name in retrieval.WINDOWS]
         report = {"cohort": cohort.label, "build_sessions": len(cohort.build), "seed": 1, "scored_sessions": len(queries),
+                  "geometry": args.geometry,
                   "eligible_sessions": sum(q["passes_production_variation_gate"] for q in queries),
                   "baseline_raw_sha256": sha256(baseline_data), "regenerated_capture_sha256": sha256(capture_data),
                   "evaluator_sha256": sha256(args.eval.read_bytes()), "field_sha256": sha256(field_data),

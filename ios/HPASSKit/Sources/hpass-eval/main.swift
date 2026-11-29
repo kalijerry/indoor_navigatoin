@@ -126,7 +126,8 @@ do {
         }
         let request = try JSONDecoder().decode(SequenceGeometryAudit.Request.self,
                                               from: Data(contentsOf: URL(fileURLWithPath: input)))
-        let walkable = SessionEvaluator.walkable(map, rooms: true)
+        let useGeometryRooms = cli.contains("--rooms")
+        let walkable = SessionEvaluator.walkable(map, rooms: useGeometryRooms)
         let results = try SequenceGeometryAudit.evaluate(request, field: field, walkable: walkable, rooms: walkable?.rooms)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

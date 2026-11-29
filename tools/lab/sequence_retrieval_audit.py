@@ -110,7 +110,7 @@ def capture(args, cohort, trials, temp, *, lossless_field=False):
         "--blind-track", "--cold-sequence", "0", "--runs", "1",
         "--sequence-audit-out", str(audit_path),
         "--sequence-audit-field-out" if lossless_field else "--field-out", str(field_path),
-        *replay.BASIC_FLAGS,
+        *replay.BASIC_FLAGS, *replay.geometry_flags(cohort, legacy_ilc_rooms=True),
     ])
     data = audit_path.read_bytes()
     entries = {entry["session"]: entry for entry in json.loads(data)}

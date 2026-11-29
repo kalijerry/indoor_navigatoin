@@ -36,7 +36,12 @@ ARMS = ("existing", "candidate")
 LOSS_MODES = {"reacquisition": LOSS_LEAD_MS, "recovery_controlled": CONTROLLED_LEAD_MS}
 MODES = ("cold", *LOSS_MODES, "tracking")
 TRACK_STRATA = ("all", "turn", "adjacent_corridor", "parallel_barrier_proxy")
-BASIC_FLAGS = ("--motion", "pdr-imu", "--carry-motion", "--stationary-freeze", "--rooms", "--no-ble", "--no-cold-compass")
+BASIC_FLAGS = ("--motion", "pdr-imu", "--carry-motion", "--stationary-freeze", "--no-ble", "--no-cold-compass")
+
+
+def geometry_flags(cohort, legacy_ilc_rooms=False):
+    # ILC floor rectangles rasterize occupancy. They carry no room or door semantics.
+    return ("--rooms",) if cohort.label != "public/ilc-imu" or legacy_ilc_rooms else ()
 
 
 def interpolate(left, right, fraction):
@@ -848,7 +853,7 @@ def replay_mode(args, cohort, trials, mode, temp):
         evaluator(args, ["--map", str(cohort.map_path), "--build", ",".join(map(str, cohort.build)),
                          "--test", str(temp / mode), "--runs", str(args.seeds),
                          "--track-out", str(track), "--field-out", str(sample),
-                         "--map-build", map_mode, *BASIC_FLAGS, *flags])
+                         "--map-build", map_mode, *BASIC_FLAGS, *geometry_flags(cohort, args.legacy_ilc_rooms), *flags])
         updates = load_track(track)
         expected = {(trial.name, seed) for trial in trials for seed in range(1, args.seeds + 1)}
         if set(updates) != expected:
@@ -996,6 +1001,7 @@ def session_references(args, cohort, temp):
 def run_cohort(args, cohort, temp):
     scope = "public_full_reference" if cohort.label.startswith("public/") else "private_corridor_only"
     result = {"cohort": cohort.label, "reference_source": cohort.source, "scope": scope,
+              "walkability": "rooms" if geometry_flags(cohort, args.legacy_ilc_rooms) else "floor_union",
               "corridor_mask_source": cohort.mask_source, "build_sessions": len(cohort.build),
               "held_out_sessions": len(cohort.tests)}
     if cohort.unavailable:
@@ -1082,6 +1088,8 @@ def main(argv=None):
                         help="mode 4 isolates handoff under the same experimental global reset")
     parser.add_argument("--sequence-retrieval-diagnostics", action="store_true",
                         help="record endpoint counts and retrieval state at scoring checkpoints")
+    parser.add_argument("--legacy-ilc-rooms", action="store_true",
+                        help="reproduce historical ILC runs that classified floor rectangles as rooms")
     parser.add_argument("--tier", choices=("pr", "nightly"), default="pr")
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--max-starts-per-session", type=int, help="per mode, 0 runs the full 2 m lattice")
