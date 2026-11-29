@@ -198,10 +198,9 @@ public final class RoomGraph {
     // MARK: 查询
 
     func index(_ p: Point2) -> Int? {
-        guard p.x >= 0, p.y >= 0, p.x.isFinite, p.y.isFinite else { return nil }
-        let i = Int(p.x / cellCm), j = Int(p.y / cellCm)
-        guard i < cols, j < rows else { return nil }
-        return j * cols + i
+        let x = p.x / cellCm, y = p.y / cellCm
+        guard x >= 0, x < Double(cols), y >= 0, y < Double(rows) else { return nil }
+        return Int(y) * cols + Int(x)
     }
 
     /// 第 k 格能不能走
@@ -252,34 +251,42 @@ public final class RoomGraph {
 
     /// 从 a 直线走到 b，是否「换了房间却没经过连接这两个房间的门洞」。
     ///
-    /// 每 1/4 格取一个点。每次房间编号变化（中间没编号的墙缝 / 门洞格跳过），要求从上一个房间的最后一个点
-    /// 到新房间的第一个点之间（含两端）碰到过一个门洞格，而且那扇门连着这两个房间（只连一个房间的门不挑）。
+    /// 按经过顺序检查每一格。只擦到格角不算经过侧面的门。连续两个房间之间必须经过连接两者的门。
+    /// 两端之一在没有房间编号的门洞里时，也要核对门与房间的连接。
     public func crossesWithoutDoor(from a: Point2, to b: Point2) -> Bool {
-        guard let ka = index(a) else { return false }
-        var last = Int(label[ka])
-        var seen: [Int32] = door[ka] >= 0 ? [door[ka]] : []
-        let d = a.distance(to: b)
-        let n = max(Int((d / (cellCm * 0.25)).rounded(.up)), 1)
-        var prevK = ka
-        for s in 1...n {
-            let t = Double(s) / Double(n)
-            guard let k = index(Point2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)) else { continue }
-            if k == prevK { continue }
-            prevK = k
-            let r = Int(label[k]), dk = door[k]
-            if dk >= 0 && !seen.contains(dk) { seen.append(dk) }
-            guard r >= 0 else { continue }
-            if last >= 0 && r != last {
-                let ok = seen.contains { dd in
-                    let rs = doorRooms[Int(dd)]
-                    return rs.count < 2 || (rs.contains(last) && rs.contains(r))
-                }
-                if !ok { return true }
-            }
-            last = r
-            seen = dk >= 0 ? [dk] : []
+        guard let start = index(a), let end = index(b), start != end else { return false }
+        // 边缘门的房间信息可能不完整，沿用只认出 0 或 1 个房间时的宽松规则。
+        func connects(_ id: Int32, to room: Int32) -> Bool {
+            let rooms = doorRooms[Int(id)]
+            return rooms.count < 2 || rooms.contains(Int(room))
         }
-        return false
+        var previous = start, lastRoom = label[start]
+        var doorsSinceRoom: [Int32] = []
+        return !GridTraversal.allCells(from: a, to: b, cellCm: cellCm, cols: cols, rows: rows,
+                                       includeCornerSides: false) { k in
+            let r = label[k], d = door[k]
+            let previousRoom = label[previous], previousDoor = door[previous]
+            previous = k
+            if r < 0, d >= 0 {
+                if previousRoom >= 0, !connects(d, to: previousRoom) { return false }
+                if previousRoom < 0, previousDoor >= 0, previousDoor != d {
+                    let from = doorRooms[Int(previousDoor)], to = doorRooms[Int(d)]
+                    if from.count >= 2, to.count >= 2, !from.contains(where: to.contains) { return false }
+                }
+            } else if r >= 0, previousRoom < 0, previousDoor >= 0, !connects(previousDoor, to: r) {
+                return false
+            }
+            if d >= 0, doorsSinceRoom.last != d { doorsSinceRoom.append(d) }
+            guard r >= 0 else { return true }
+            if lastRoom >= 0, r != lastRoom,
+               !doorsSinceRoom.contains(where: { connects($0, to: lastRoom) && connects($0, to: r) }) {
+                return false
+            }
+            lastRoom = r
+            doorsSinceRoom.removeAll(keepingCapacity: true)
+            if d >= 0 { doorsSinceRoom.append(d) }
+            return true
+        }
     }
 
     // MARK: 内部

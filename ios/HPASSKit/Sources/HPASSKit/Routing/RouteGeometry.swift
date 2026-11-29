@@ -147,6 +147,21 @@ enum RouteGeometry {
             && abs(d.dot(axes.v)) <= height * 0.5 + margin
     }
 
+    /// Separating-axis test for a segment and a shelf. The shelf's two axes
+    /// and the segment normal are the only possible separating directions.
+    static func segment(_ a: Point2, _ b: Point2, intersects shelf: ShelfRect, insetCm: Double) -> Bool {
+        let hw = shelf.width * 0.5 - insetCm, hh = shelf.height * 0.5 - insetCm
+        guard hw >= 0, hh >= 0 else { return false }
+        let axes = rectAxes(rotationDeg: shelf.rotation)
+        let center = Point2(shelf.x, shelf.y)
+        let mid = a * 0.5 + b * 0.5 - center
+        let half = b * 0.5 - a * 0.5
+        let x = mid.dot(axes.u), y = mid.dot(axes.v)
+        let dx = half.dot(axes.u), dy = half.dot(axes.v)
+        guard abs(x) <= hw + abs(dx), abs(y) <= hh + abs(dy) else { return false }
+        return abs(x * dy - y * dx) <= hw * abs(dy) + hh * abs(dx)
+    }
+
     // MARK: 投影到路线折线
 
     /// 把位置投影到路线折线上：取最近线段，距离并列时取**下标更小**的线段（保证确定性）。

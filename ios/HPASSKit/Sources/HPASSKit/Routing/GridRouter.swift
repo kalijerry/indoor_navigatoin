@@ -13,18 +13,25 @@ public struct GridRouter {
 
     private struct Entry { var f: Double; var g: Double; var k: Int }
 
+    /// IMDF 的相邻单元可以都标成可走，仍然只能通过连接这两个单元的门。
+    func isSegmentClear(from a: Point2, to b: Point2) -> Bool {
+        walkable.isSegmentClear(from: a, to: b, includingEndpointCorners: true)
+            && !(walkable.rooms?.crossesWithoutDoor(from: a, to: b) ?? false)
+    }
+
     /// 返回拉直后的折线（起点、终点都已吸附到可走格）；不可达返回 nil。
     public func path(from a: Point2, to b: Point2) -> [Point2]? {
         guard a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { return nil }
         guard let s = walkable.nearestWalkable(to: a, radiusCm: snapRadiusCm),
               let g = walkable.nearestWalkable(to: b, radiusCm: snapRadiusCm) else { return nil }
+        // 直达就是最短路；开放区域无需分配整张图的 A* 工作数组。
+        if isSegmentClear(from: s, to: g) { return [s, g] }
         let cols = walkable.cols, rows = walkable.rows, cell = walkable.cellCm
         func idx(_ p: Point2) -> Int {
             min(max(Int(p.x / cell), 0), cols - 1) + min(max(Int(p.y / cell), 0), rows - 1) * cols
         }
         func center(_ k: Int) -> Point2 { Point2((Double(k % cols) + 0.5) * cell, (Double(k / cols) + 0.5) * cell) }
         let sk = idx(s), gk = idx(g)
-        if sk == gk { return [s, g] }
 
         let gi = gk % cols, gj = gk / cols
         func h(_ k: Int) -> Double {
@@ -54,6 +61,9 @@ public struct GridRouter {
                     }
                     let ng = e.g + (di != 0 && dj != 0 ? diag : cell)
                     if ng < best[nk] - 1e-9 {
+                        if let rooms = walkable.rooms, rooms.crossesWithoutDoor(from: center(e.k), to: center(nk)) {
+                            continue
+                        }
                         best[nk] = ng
                         prev[nk] = Int32(e.k)
                         heap.push(Entry(f: ng + h(nk), g: ng, k: nk))
@@ -62,21 +72,23 @@ public struct GridRouter {
             }
         }
         guard found else { return nil }
-        var cells: [Int] = []
+        // 保留首尾格心。吸附点若偏在格子一角，到相邻格心的线段可能和 A* 验过的中心线不同。
+        var pts = [g]
         var k = gk
-        while k != sk { cells.append(k); k = Int(prev[k]) }
-        cells.append(sk)
-        cells.reverse()
+        while k != sk {
+            pts.append(center(k))
+            k = Int(prev[k])
+        }
+        pts.append(center(sk))
+        pts.append(s)
+        pts.reverse()
 
-        // 拉直：格子中心当候选点，起点 / 终点用吸附后的位置
-        var pts = cells.map(center)
-        pts[0] = s
-        pts[pts.count - 1] = g
         var out: [Point2] = [pts[0]]
         var i = 0
         while i < pts.count - 1 {
             var j = pts.count - 1
-            while j > i + 1 && !walkable.isSegmentClear(from: pts[i], to: pts[j]) { j -= 1 }
+            while j > i && !isSegmentClear(from: pts[i], to: pts[j]) { j -= 1 }
+            guard j > i else { return nil }
             out.append(pts[j])
             i = j
         }
