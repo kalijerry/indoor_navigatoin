@@ -743,7 +743,7 @@ def replay_mode(args, cohort, trials, mode, temp):
     for index, arm in enumerate(ARMS):
         track = temp / f"{mode}-{arm}.csv"
         sample = temp / f"{mode}-{arm}-field.json"
-        flags = ["--cold-sequence", str(index)]
+        flags = ["--cold-sequence", args.candidate_sequence if index else "0"]
         if mode == "tracking":
             flags += ["--oracle-start", "--start-heading", "unknown"]
         else:
@@ -951,6 +951,7 @@ def main(argv=None):
     parser.add_argument("--work", type=Path, required=True, help="prepared Lab datasets")
     parser.add_argument("--eval", type=Path, required=True, help="hpass-eval with acceptance track support")
     parser.add_argument("--out", type=Path, required=True, help="aggregate and pseudonymous window JSON")
+    parser.add_argument("--candidate-sequence", choices=("1", "2"), default="1")
     parser.add_argument("--tier", choices=("pr", "nightly"), default="pr")
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--max-starts-per-session", type=int, help="per mode, 0 runs the full 2 m lattice")
@@ -970,7 +971,7 @@ def main(argv=None):
     args.eval = args.eval.resolve()
     args.limit = args.max_starts_per_session if args.max_starts_per_session is not None else (2 if args.tier == "pr" else 6)
     report = {"version": 1, "tier": args.tier, "seeds": args.seeds, "start_spacing_m": START_SPACING_CM / 100,
-              "max_starts_per_session_per_mode": args.limit, "paired_arms": ARMS,
+              "max_starts_per_session_per_mode": args.limit, "paired_arms": ARMS, "candidate_sequence": args.candidate_sequence,
               "state_max_age_ms": MAX_STATE_AGE_MS, "reference_max_gap_ms": MAX_REF_GAP_MS,
               "recovery_lead_ms": LOSS_MODES, "cohorts": []}
     for cohort in discover(args):

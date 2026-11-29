@@ -23,6 +23,8 @@ public struct MagneticConfig {
     public var coldStartParticleCount = 6000
     /// Experimental independent sequence validation for an unconstrained global search.
     public var coldSequenceValidation = false
+    /// Experimental: veto only when a fresh, distinct sequence winner contradicts the filter.
+    public var coldSequenceVeto = false
     /// 收敛判据：簇内不确定度小于该值（cm）、置信度大于 `convergedConfidence`，连续 3 次更新。
     public var convergedUncertaintyCm: Double = 200
     public var convergedConfidence: Double = 0.6
@@ -489,7 +491,7 @@ public final class MagneticLocalizer {
     var stableClusterTies = false
     private var coldSequence = ColdMagneticSequence()
     private var usesColdSequence: Bool {
-        config.coldSequenceValidation && coldStart && !hasConverged && !externalPriorApplied
+        (config.coldSequenceValidation || config.coldSequenceVeto) && coldStart && !hasConverged && !externalPriorApplied
     }
     private var convergedStreak = 0
     private var hasConverged = false
@@ -858,6 +860,7 @@ public final class MagneticLocalizer {
     }
 
     public func declareLost() {
+        if config.coldSequenceVeto { coldSequence = ColdMagneticSequence() }
         if config.coldSequenceValidation {
             resetGlobalSequenceSearch()
             return
@@ -1556,7 +1559,8 @@ public final class MagneticLocalizer {
             if magOnlyColdStartSuppressed { convergedStreak = 0; return }
             let gated = coldStartGateActive
             let pass = good && consistent && (!gated || coldGatePasses(e)) && (!usesColdSequence
-                || coldSequence.agrees(with: e.position, field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph))
+                || coldSequence.agrees(with: e.position, field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph,
+                                       allowUnavailable: config.coldSequenceVeto))
             convergedStreak = pass ? convergedStreak + 1 : 0
             if convergedStreak >= (gated ? max(config.coldMinStreak, 1) : 3) {
                 hasConverged = true
@@ -1610,6 +1614,7 @@ public final class MagneticLocalizer {
 
     /// 自己判定丢了（置信度持续低）：退回没把握的状态；已知起点开始时保留最后一次可靠位置做局部找回。
     func loseTrack() {
+        if config.coldSequenceVeto { coldSequence = ColdMagneticSequence() }
         if config.correlatedLikelihood != nil { resetResidualHistory() }
         searchPathCm = 0
         hasConverged = false
@@ -1661,6 +1666,7 @@ public final class MagneticLocalizer {
     private func spawnChallenger() {
         var c = config
         c.coldSequenceValidation = false
+        c.coldSequenceVeto = false
         c.coldChallenger = false
         if let n = config.coldChallengerParticleCount { c.coldStartParticleCount = n }
         challengerSeed &+= 0x9E37_79B9_7F4A_7C15
@@ -1842,7 +1848,7 @@ public final class MagneticLocalizer {
             ny[i] = p.y
             src[i] = -1
             anchor[i] = a
-            let uniformYaw = headingUnknown && (config.uniformHeadingForInjection || usesColdSequence)
+            let uniformYaw = headingUnknown && (config.uniformHeadingForInjection || (config.coldSequenceValidation && usesColdSequence))
             nb[i] = uniformYaw ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
             ns[i] = 1 + rng.normal() * config.initialScaleSigma
             e0[i] = .nan; e1[i] = .nan; e2[i] = .nan

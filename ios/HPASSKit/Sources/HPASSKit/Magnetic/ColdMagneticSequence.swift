@@ -43,15 +43,15 @@ struct ColdMagneticSequence {
     }
 
     mutating func agrees(with point: Point2, field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?,
-                         rooms: RoomGraph?) -> Bool {
+                         rooms: RoomGraph?, allowUnavailable: Bool = false) -> Bool {
         guard let first = observations.first, let last = observations.last,
               last.distanceCm - first.distanceCm >= Self.minimumSpanCm,
-              distanceCm - last.distanceCm < Self.spacingCm else { return false }
+              distanceCm - last.distanceCm < Self.spacingCm else { return allowUnavailable }
         if searchedAtCm != last.distanceCm {
             searchedAtCm = last.distanceCm
             winner = search(field: field, endpoints: endpoints, walkable: walkable, rooms: rooms)
         }
-        return winner.map { $0.distance(to: point) <= Self.agreementCm } ?? false
+        return winner.map { $0.distance(to: point) <= Self.agreementCm } ?? allowUnavailable
     }
 
     private func search(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?, rooms: RoomGraph?) -> Point2? {

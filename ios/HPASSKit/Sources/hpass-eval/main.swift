@@ -42,8 +42,8 @@ let blindTrack = cli.contains("--blind-track")
 let coldSequence = arg("--cold-sequence") ?? "0"
 let resetAtMs = arg("--reset-at-ms").flatMap(Int64.init)
 let recoveryWarmStart = cli.contains("--recovery-warm-start")
-guard ["0", "1"].contains(coldSequence), !cli.contains("--cold-sequence") || arg("--cold-sequence") != nil else {
-    print("--cold-sequence requires 0 or 1")
+guard ["0", "1", "2"].contains(coldSequence), !cli.contains("--cold-sequence") || arg("--cold-sequence") != nil else {
+    print("--cold-sequence requires 0, 1, or 2")
     exit(2)
 }
 guard !cli.contains("--reset-at-ms") || (resetAtMs != nil && blindTrack) else {
@@ -367,6 +367,7 @@ do {
                 // 冷启动搜索的试验开关（默认按地图面积取，见 SmallMapColdStart）：粒子数、挑战者开关 / 门限 / 粒子数
                 if let v = arg("--cold-particles").flatMap(Int.init) { cfg.coldStartParticleCount = v }
                 cfg.coldSequenceValidation = coldSequence == "1"
+                cfg.coldSequenceVeto = coldSequence == "2"
                 if let v = arg("--challenger").flatMap(Int.init) { cfg.coldChallenger = v != 0 }
                 if let v = arg("--challenger-bf").flatMap(Double.init) { cfg.coldChallengerLogBayesFactor = v }
                 if let v = arg("--challenger-particles").flatMap(Int.init) { cfg.coldChallengerParticleCount = v }

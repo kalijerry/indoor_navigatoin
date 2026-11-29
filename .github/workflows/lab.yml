@@ -181,7 +181,7 @@ jobs:
           set +e
           python3 tools/lab/cold_start_replay.py --work "$WORK" \
             --eval ios/HPASSKit/.build/release/hpass-eval --tier "$TIER" --out cold-start-replay.json \
-            --require-public --all-office-survey-folds \
+            --require-public --all-office-survey-folds --candidate-sequence 2 \
             --office-corridor tools/lab/office-corridor-mask.geojson
           status=$?
           set -e

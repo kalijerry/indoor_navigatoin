@@ -49,6 +49,18 @@ final class ColdMagneticSequenceTests: XCTestCase {
         XCTAssertFalse(sequence.agrees(with: end, field: map, endpoints: [end], walkable: nil, rooms: nil))
     }
 
+    func testVetoAllowsUnavailableEvidenceButRejectsAConflictingWinner() {
+        let map = field()
+        var empty = ColdMagneticSequence()
+        XCTAssertTrue(empty.agrees(with: end, field: map, endpoints: [end, other],
+                                   walkable: nil, rooms: nil, allowUnavailable: true))
+        var sequence = observations(from: map)
+        XCTAssertFalse(sequence.agrees(with: other, field: map, endpoints: [end, other],
+                                       walkable: nil, rooms: nil, allowUnavailable: true))
+        XCTAssertTrue(sequence.agrees(with: end, field: map, endpoints: [end, other],
+                                      walkable: nil, rooms: nil, allowUnavailable: true))
+    }
+
     func testMissingReadingsAndWorkLimitAbstain() {
         let map = field()
         var sequence = observations(from: map)
