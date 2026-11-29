@@ -58,6 +58,44 @@ class SequenceDiagnosticTests(unittest.TestCase):
                          (1, 1, 0, 0))
         self.assertEqual((counts.no_candidate, counts.no_rival), (0, 0))
 
+    def test_veto_requires_two_unique_fixes_strictly_more_than_two_metres_apart(self):
+        vector = (np.array([1., 0.]), "unique")
+        for scalar in [(None, "no_candidate"), (np.array([9., 0.]), "no_rival"),
+                       (np.array([9., 0.]), "ambiguous"), (np.array([3., 0.]), "unique")]:
+            result = vecseq.vector_with_scalar_veto(vector, scalar)
+            self.assertIs(result, vector)
+        position, status = vecseq.vector_with_scalar_veto(vector, (np.array([3.01, 0.]), "unique"))
+        np.testing.assert_array_equal(position, vector[0])
+        self.assertEqual(status, "scalar_veto")
+        uncertain_vector = (vector[0], "ambiguous")
+        self.assertIs(vecseq.vector_with_scalar_veto(uncertain_vector, (vector[0], "unique")),
+                      uncertain_vector)
+
+    def test_paired_replay_counts_both_cost_and_benefit_of_veto(self):
+        x = np.arange(7.) * vecseq.CS + 0.25
+        training = [stationary([px, y], v) for y, seq in [(0.25, self.one), (5.25, self.two)]
+                    for px, v in zip(x, seq)]
+        xy = np.column_stack((x, np.full(7, 0.25)))
+        # The two features deliberately disagree. The test holds the decision rule
+        # fixed while changing which of the two unique fixes happens to be correct.
+        for scalar, vector, expected_raw in [(self.one, self.two, (0, 1)),
+                                             (self.two, self.one, (1, 0))]:
+            sessions = training + [{"xy": xy, "S": scalar, "V": vector}]
+            arms = vecseq.evaluate_arms(sessions, 3, rotations=[0.])
+            for key in ("S", "V"):
+                self.assertEqual(arms[key], vecseq.evaluate_sessions(sessions, 3, key, [0.]))
+            v, gated = arms["V"], arms[vecseq.VETO_ARM]
+            self.assertEqual((v.correct_unique, v.wrong_unique), expected_raw)
+            self.assertEqual((gated.windows, gated.correct_unique, gated.wrong_unique, gated.abstained),
+                             (1, 0, 0, 1))
+            self.assertEqual((gated.best_correct, gated.truth_covered), (v.best_correct, v.truth_covered))
+
+        # When both representations confidently alias to the same wrong track,
+        # correlated agreement does not validate the endpoint.
+        arms = vecseq.evaluate_arms(training + [{"xy": xy, "S": self.two, "V": self.two}],
+                                    3, rotations=[0.])
+        self.assertEqual(arms[vecseq.VETO_ARM].wrong_unique, 1)
+
     def test_no_rival_and_empty_training_are_distinct_abstentions(self):
         only = replay(self.one, None, self.one)
         self.assertEqual((only.windows, only.no_rival, only.abstained), (1, 1, 1))

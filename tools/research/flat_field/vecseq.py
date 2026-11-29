@@ -18,6 +18,7 @@ DEFAULT_ROTATIONS = np.radians(np.arange(0, 360, 10))
 MIN_COVERAGE = 0.8
 CORRECT_M = 2.0
 RIVAL_M = 3.0
+VETO_ARM = "V_scalar_veto"
 
 
 def sess(site):
@@ -117,6 +118,16 @@ def decide(endpoints, scores):
     return winner, "unique" if not tied and runner_up >= 1.25 * best else "ambiguous"
 
 
+def vector_with_scalar_veto(vector, scalar):
+    """Withdraw a unique vector fix only when the scalar fix is unique and contradicts it."""
+    position, status = vector
+    scalar_position, scalar_status = scalar
+    if status == "unique" and scalar_status == "unique":
+        if np.linalg.norm(position - scalar_position) > CORRECT_M:
+            return position, "scalar_veto"
+    return vector
+
+
 @dataclass
 class Counts:
     windows: int = 0
@@ -142,10 +153,13 @@ class Counts:
             self.no_rival += int(decision == "no_rival")
 
 
-def evaluate_sessions(sessions, length_m, key, rotations=DEFAULT_ROTATIONS):
-    if not math.isfinite(length_m) or length_m <= 0 or key not in ("S", "V"):
-        raise ValueError("length must be positive and feature must be S or V")
-    counts = Counts()
+def evaluate_arms(sessions, length_m, rotations=DEFAULT_ROTATIONS, keys=("S", "V")):
+    if not math.isfinite(length_m) or length_m <= 0 or keys not in (("S",), ("V",), ("S", "V")):
+        raise ValueError("length must be positive and features must be S, V, or both")
+    counts = {key: Counts() for key in keys}
+    if len(keys) == 2:
+        counts[VETO_ARM] = Counts()
+    rotations = tuple(rotations)
     for held, test in enumerate(sessions):
         train = sessions[:held] + sessions[held + 1:]
         # Build extent and support from this training fold alone.
@@ -156,9 +170,12 @@ def evaluate_sessions(sessions, length_m, key, rotations=DEFAULT_ROTATIONS):
             if len(usable):
                 extent = np.maximum(extent, usable.max(axis=0))
         cols, rows = (extent / CS).astype(int) + 1
-        field = grid(train, key, (rows, cols))
-        endpoints = (np.argwhere(np.isfinite(field[..., 0]))[:, ::-1] + 0.5) * CS
-        xy, features = resample(test["xy"], test[key])
+        maps = {}
+        for key in keys:
+            field = grid(train, key, (rows, cols))
+            endpoints = (np.argwhere(np.isfinite(field[..., 0]))[:, ::-1] + 0.5) * CS
+            maps[key] = field, endpoints
+        xy, kept = resample(test["xy"], np.arange(len(test["xy"])))
         if not len(xy):
             continue
         walked = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
@@ -167,14 +184,27 @@ def evaluate_sessions(sessions, length_m, key, rotations=DEFAULT_ROTATIONS):
             if stop >= len(xy):
                 break
             path = xy[start:stop + 1]
-            scores = score_endpoints(field, endpoints, path - path[-1],
-                                     features[start:stop + 1], key, rotations)
-            prediction, decision = decide(endpoints, scores)
-            # Ground truth is used only to label the completed decision and its support.
-            j, i, inside = indices(path, field.shape[:2])
-            covered = (inside & np.isfinite(field[j, i, 0])).mean() >= MIN_COVERAGE
-            counts.record(prediction, decision, path[-1], covered)
+            relative = path - path[-1]
+            decisions = {}
+            for key, (field, endpoints) in maps.items():
+                features = test[key][kept[start:stop + 1]]
+                scores = score_endpoints(field, endpoints, relative, features, key, rotations)
+                decisions[key] = decide(endpoints, scores)
+            if len(keys) == 2:
+                decisions[VETO_ARM] = vector_with_scalar_veto(decisions["V"], decisions["S"])
+            # Absolute truth labels the finished decisions. The veto retains the vector
+            # ranking, map support and denominator; only its emission decision can change.
+            j, i, inside = indices(path, (rows, cols))
+            coverage = {key: (inside & np.isfinite(field[j, i, 0])).mean() >= MIN_COVERAGE
+                        for key, (field, _) in maps.items()}
+            for key, (prediction, decision) in decisions.items():
+                covered = coverage["V" if key == VETO_ARM else key]
+                counts[key].record(prediction, decision, path[-1], covered)
     return counts
+
+
+def evaluate_sessions(sessions, length_m, key, rotations=DEFAULT_ROTATIONS):
+    return evaluate_arms(sessions, length_m, rotations, keys=(key,))[key]
 
 
 def evaluate(site, L, key, rots=DEFAULT_ROTATIONS):
@@ -195,10 +225,13 @@ def main():
     for site in args.sites.split(","):
         sessions = sess(site)
         for length in args.lengths:
-            for key in ("S", "V"):
-                counts = evaluate_sessions(sessions, length, key)
+            arms = evaluate_arms(sessions, length)
+            for key, counts in arms.items():
                 row = dict(site=site, length_m=length, feature=key,
                            input_mode="survey_shape_and_attitude_oracle", **asdict(counts))
+                if key == VETO_ARM:
+                    row["vetoed_correct"] = arms["V"].correct_unique - counts.correct_unique
+                    row["vetoed_wrong"] = arms["V"].wrong_unique - counts.wrong_unique
                 results.append(row)
                 if not args.json:
                     print(f"{site} {length:g} m {key} 调查轨迹对照：总窗口 {counts.windows}，"
