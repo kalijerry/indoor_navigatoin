@@ -3,11 +3,34 @@ import Foundation
 /// 一次「建图采集」会话的数据（App 里从会话目录的 csv 读出来）。
 public struct SurveySession {
     public struct Pose {
+        public struct CameraRotation {
+            public let x: Double
+            public let y: Double
+            public let z: Double
+            public let w: Double
+
+            public init(x: Double, y: Double, z: Double, w: Double) {
+                self.x = x
+                self.y = y
+                self.z = z
+                self.w = w
+            }
+        }
+
         public var tMs: Int64
         /// ARKit 平面坐标 (x, z)，cm
         public var a: Point2
         public var normal: Bool
-        public init(tMs: Int64, a: Point2, normal: Bool) { self.tMs = tMs; self.a = a; self.normal = normal }
+        public var cameraRotation: CameraRotation?
+        public var heightCm: Double?
+
+        public init(tMs: Int64, a: Point2, normal: Bool, cameraRotation: CameraRotation? = nil, heightCm: Double? = nil) {
+            self.tMs = tMs
+            self.a = a
+            self.normal = normal
+            self.cameraRotation = cameraRotation
+            self.heightCm = heightCm
+        }
     }
 
     public struct Anchor {
@@ -34,6 +57,9 @@ public struct SurveySession {
     /// 有就用它去偏置，不用「原始 − iOS 校准」的中位数：iOS 校准在店里会漂几十 µT（门店 A 2026-11-25：
     /// 一次会话里 z 在 −379～−619 之间晃，中位数和画 8 字的差 36 µT，同一条通道一去一回 |B| 差 15 µT）
     public var appBias: (Double, Double, Double)?
+    /// Opaque, map-scoped installation identity. A missing identity limits fitting to this session.
+    public var magneticCalibrationDevice: String?
+    var samePlaceBias: (Double, Double, Double)?
 
     /// 这个时刻采集时被判为质量差
     public func qualityDropped(_ t: Int64) -> Bool { qualityDrops.contains { $0.contains(t) } }
@@ -61,6 +87,8 @@ public struct SurveySessionReport {
     public var offsetUT: MagneticFeature?
     /// prepare 返回的每个样本的时间（和样本一一对应）
     public var sampleTimes: [Int64] = []
+    /// ARKit horizontal world to map rotation at the exported sample times, before external rigid edits.
+    public var sampleVectorFrames: [Int64: Double] = [:]
 }
 
 /// 在手机上把建图采集会话变成磁场图（与 tools/magmap.py 同一套算法，另加「自动贴通道」）。
@@ -98,6 +126,7 @@ public final class SurveyMapBuilder {
     public var sampleFilter: ((Int64) -> Bool)?
     /// 标签锚定的轨迹修正（时间 → 平移，见 TagTrajectoryCorrector）：贴完通道后加上，再贴一次通道
     public var correction: ((Int64) -> Point2)?
+    public var includeVectorFrames = false
 
     public init(widthCm: Double, heightCm: Double, crosses: [CrossSegment], cellCm: Double = 50) {
         field = MagneticFieldBuilder(widthCm: widthCm, heightCm: heightCm, cellCm: cellCm)
@@ -133,23 +162,7 @@ public final class SurveyMapBuilder {
     /// 统一解出各会话的偏移再累积（见 MultiSessionFusion）。
     public func prepare(_ s: SurveySession) -> (SurveySessionReport, [(Point2, MagneticFeature)]) {
         var rep = SurveySessionReport(name: s.name)
-        let poses = s.poses.sorted { $0.tMs < $1.tMs }
-        guard poses.count > 30 else { rep.warnings.append("ARKit 位姿太少"); return (rep, []) }
-        let segs = segments(s.anchors.sorted { $0.tMs < $1.tMs }, poses, &rep)
-        guard !segs.isEmpty else { return (rep, []) }
-
-        // 1. 每个位姿换到地图坐标
-        var cum = [0.0]
-        for i in 1..<poses.count { cum.append(cum[i - 1] + poses[i].a.distance(to: poses[i - 1].a)) }
-        var mapped: [(t: Int64, p: Point2, path: Double, ok: Bool)] = []
-        var segIdx = 0
-        for (i, ps) in poses.enumerated() {
-            while segIdx + 1 < segs.count && ps.tMs >= segs[segIdx + 1].t0 { segIdx += 1 }
-            let sg = segs[segIdx]
-            guard ps.tMs >= sg.t0, ps.tMs <= sg.t1 || sg.tail else { continue }
-            if sg.tail, cum[i] - sg.path0 > tailMaxCm { continue }
-            mapped.append((ps.tMs, sg.toMap(ps.a, t: ps.tMs), cum[i], ps.normal))
-        }
+        guard var mapped = mappedTrajectory(s, report: &rep) else { return (rep, []) }
         guard mapped.count > 10 else { rep.warnings.append("对齐后没有可用的轨迹"); return (rep, []) }
 
         // 2. 自动贴通道
@@ -172,30 +185,113 @@ public final class SurveyMapBuilder {
         let feats = features(s, &rep)
 
         // 4. 按时间插值位置，过滤后累积
-        let times = mapped.map { $0.t }
-        func posAt(_ t: Int64) -> (Point2, Bool)? {
-            var lo = 0, hi = times.count - 1
-            guard t >= times[lo], t <= times[hi] else { return nil }
-            while hi - lo > 1 { let m = (lo + hi) / 2; if times[m] <= t { lo = m } else { hi = m } }
-            let a = mapped[lo], b = mapped[hi]
-            guard b.t - a.t <= 200 else { return nil }
-            let f = b.t > a.t ? Double(t - a.t) / Double(b.t - a.t) : 0
-            return (Point2(a.p.x + (b.p.x - a.p.x) * f, a.p.y + (b.p.y - a.p.y) * f), a.ok && b.ok)
-        }
         var samples: [(Point2, MagneticFeature)] = []
         for (t, f) in feats {
-            guard let (p, ok) = posAt(t) else { rep.dropped["不在对齐范围内", default: 0] += 1; continue }
-            guard ok else { rep.dropped["ARKit 跟踪受限", default: 0] += 1; continue }
-            guard let (q, _) = posAt(t - 500), p.distance(to: q) / 0.5 >= minSpeedCmS else {
+            guard let at = poseAt(t, in: mapped) else { rep.dropped["不在对齐范围内", default: 0] += 1; continue }
+            guard at.ok else { rep.dropped["ARKit 跟踪受限", default: 0] += 1; continue }
+            guard let before = poseAt(t - 500, in: mapped), at.p.distance(to: before.p) / 0.5 >= minSpeedCmS else {
                 rep.dropped["站着不动", default: 0] += 1
                 continue
             }
             if s.qualityDropped(t) { rep.dropped["采集时质量差丢掉", default: 0] += 1; continue }
             if let keep = sampleFilter, !keep(t) { rep.dropped["质量筛选丢掉", default: 0] += 1; continue }
-            samples.append((p, f))
+            samples.append((at.p, f))
             rep.sampleTimes.append(t)
+            if includeVectorFrames, let yaw = at.yaw { rep.sampleVectorFrames[t] = yaw }
         }
         return (rep, samples)
+    }
+
+    private struct MappedPose {
+        let t: Int64
+        var p: Point2
+        let path: Double
+        let ok: Bool
+        var yaw: Double?
+        let segment: Int
+        let heightCm: Double?
+        let anchorDistanceCm: Double
+    }
+
+    private func mappedTrajectory(_ session: SurveySession, report: inout SurveySessionReport) -> [MappedPose]? {
+        let poses = session.poses.sorted { $0.tMs < $1.tMs }
+        guard poses.count > 30 else { report.warnings.append("ARKit 位姿太少"); return nil }
+        let segs = segments(session.anchors.sorted { $0.tMs < $1.tMs }, poses, &report)
+        guard !segs.isEmpty else { return nil }
+        var cum = [0.0]
+        for i in 1..<poses.count { cum.append(cum[i - 1] + poses[i].a.distance(to: poses[i - 1].a)) }
+        var mapped: [MappedPose] = []
+        var segIdx = 0
+        let includeYaw = includeVectorFrames && poses.contains { $0.cameraRotation != nil }
+        for (i, ps) in poses.enumerated() {
+            while segIdx + 1 < segs.count && ps.tMs >= segs[segIdx + 1].t0 { segIdx += 1 }
+            let sg = segs[segIdx]
+            guard ps.tMs >= sg.t0, ps.tMs <= sg.t1 || sg.tail else { continue }
+            if sg.tail, cum[i] - sg.path0 > tailMaxCm { continue }
+            let endDistance = sg.tail ? Double.infinity : ps.a.distance(to: sg.endAR)
+            mapped.append(MappedPose(t: ps.tMs, p: sg.toMap(ps.a, t: ps.tMs), path: cum[i], ok: ps.normal,
+                                     yaw: includeYaw ? sg.phi : nil, segment: segIdx, heightCm: ps.heightCm,
+                                     anchorDistanceCm: min(ps.a.distance(to: sg.a), endDistance)))
+        }
+        return mapped
+    }
+
+    private func poseAt(_ t: Int64, in mapped: [MappedPose], maxGapMs: Int64 = 200) -> MappedPose? {
+        guard let first = mapped.first, let last = mapped.last, t >= first.t, t <= last.t else { return nil }
+        var lo = 0, hi = mapped.count - 1
+        while hi - lo > 1 { let m = (lo + hi) / 2; if mapped[m].t <= t { lo = m } else { hi = m } }
+        let a = mapped[lo], b = mapped[hi]
+        guard b.t - a.t <= maxGapMs else { return nil }
+        let f = b.t > a.t ? Double(t - a.t) / Double(b.t - a.t) : 0
+        let sameSegment = a.segment == b.segment
+        let yaw: Double?
+        if sameSegment, let left = a.yaw, let right = b.yaw {
+            yaw = left + atan2(sin(right - left), cos(right - left)) * f
+        } else {
+            yaw = nil
+        }
+        let height = a.heightCm.flatMap { left in b.heightCm.map { left + ($0 - left) * f } }
+        return MappedPose(t: t, p: a.p + (b.p - a.p) * f, path: a.path + (b.path - a.path) * f,
+                          ok: a.ok && b.ok, yaw: yaw, segment: sameSegment ? a.segment : -1, heightCm: height,
+                          anchorDistanceCm: max(a.anchorDistanceCm, b.anchorDistanceCm))
+    }
+
+    /// Use only surveyed anchors and normal AR poses for pairing, before any magnetic registration.
+    /// Stationary turns and revisits can constrain the bias even when excluded from map accumulation.
+    func biasObservations(_ session: SurveySession, index: Int,
+                          edits: SurveySegments.SessionEdits?) -> [SamePlaceBiasCalibration.Observation] {
+        guard session.raw.count > 100 else { return [] }
+        var report = SurveySessionReport(name: session.name)
+        guard let trajectory = mappedTrajectory(session, report: &report) else { return [] }
+        let imu = session.imu.sorted { $0.tMs < $1.tMs }
+        let referenceHeight = trajectory.first(where: { $0.ok && $0.heightCm != nil })?.heightCm
+        var cursor = 0
+        var last: Int64?
+        var observations: [SamePlaceBiasCalibration.Observation] = []
+        for sample in session.raw.sorted(by: { $0.tMs < $1.tMs }) {
+            let t = sample.tMs
+            guard last.map({ Double(t) - Double($0) >= 125 }) ?? true,
+                  !session.qualityDropped(t), edits?.deleted(t) != true,
+                  let pose = poseAt(t, in: trajectory, maxGapMs: 100),
+                  pose.ok, pose.segment >= 0, pose.anchorDistanceCm <= 1_500,
+                  pose.p.x >= 0, pose.p.x < field.widthCm, pose.p.y >= 0, pose.p.y < field.heightCm else { continue }
+            while cursor + 1 < imu.count && imu[cursor + 1].tMs <= t { cursor += 1 }
+            guard cursor < imu.count else { break }
+            let next = min(cursor + 1, imu.count - 1)
+            let firstDistance = abs(Double(imu[cursor].tMs) - Double(t))
+            let nextDistance = abs(Double(imu[next].tMs) - Double(t))
+            let motion = firstDistance <= nextDistance ? imu[cursor] : imu[next]
+            guard min(firstDistance, nextDistance) <= 30, !session.qualityDropped(motion.tMs),
+                  let gravity = motion.gravity else { continue }
+            let up = FusionVec3(gravity.x, gravity.y, gravity.z)
+            let spin = FusionVec3(motion.gx, motion.gy, motion.gz)
+            let raw = FusionVec3(sample.v.0, sample.v.1, sample.v.2)
+            guard (7...13).contains(up.norm), spin.norm <= 2.5, raw.norm.isFinite, raw.norm > 1, raw.norm < 16_000 else { continue }
+            let height = referenceHeight.flatMap { zero in pose.heightCm.map { $0 - zero } }
+            observations.append(.init(session: index, tMs: t, p: pose.p, heightCm: height, raw: raw, up: up.normalized))
+            last = t
+        }
+        return observations
     }
 
     @discardableResult
@@ -224,6 +320,7 @@ public final class SurveyMapBuilder {
         var resid: Point2
         var tail: Bool
         var path0: Double = 0
+        var endAR: Point2 = .zero
 
         func toMap(_ ar: Point2, t: Int64) -> Point2 {
             let d = ar - a
@@ -269,7 +366,7 @@ public final class SurveyMapBuilder {
                 guard let ph = phi else { rep.warnings.append("缺少朝向，无法对齐第一段"); continue }
                 let c = cos(ph), s = sin(ph)
                 let end = Point2(da.x * c - da.y * s, da.x * s + da.y * c)
-                out.append(Segment(t0: a.tMs, t1: n.tMs, p: a.map, a: a.ar, phi: ph, resid: dm - end, tail: false))
+                out.append(Segment(t0: a.tMs, t1: n.tMs, p: a.map, a: a.ar, phi: ph, resid: dm - end, tail: false, endAR: n.ar))
                 phiPrev = ph
             } else {
                 guard let ph = phiPrev else { rep.warnings.append("缺少朝向（设朝向后要直走 1.5 m）"); continue }
@@ -291,7 +388,7 @@ public final class SurveyMapBuilder {
     // MARK: 自动贴通道
 
     /// 按时间顺序用 CorridorLock 修正轨迹：累积一个刚体变换，每次修正绕当前点转一点、平移一点。
-    private func lockToCorridors(_ mapped: inout [(t: Int64, p: Point2, path: Double, ok: Bool)]) {
+    private func lockToCorridors(_ mapped: inout [MappedPose]) {
         let lock = CorridorLock(crosses: crosses)
         lock.lateralGain = lockLateralGain
         var th = 0.0, tr = Point2.zero          // 当前变换：p' = R(th) p + tr
@@ -312,6 +409,7 @@ public final class SurveyMapBuilder {
                 lock.reset()
             }
             mapped[i].p = p
+            if let yaw = mapped[i].yaw { mapped[i].yaw = yaw + th }
         }
     }
 
@@ -337,7 +435,7 @@ public final class SurveyMapBuilder {
 
     /// 按路程分段，每段估一个小的 (旋转 θ, 平移 tx, ty)，最小化轨迹点到通道中心线的垂直距离；
     /// 段与段之间按路程线性插值，避免接缝处跳变。沿通道方向的平移看不出来，靠正则项保持不动。
-    private func snapToCorridors(_ mapped: inout [(t: Int64, p: Point2, path: Double, ok: Bool)]) {
+    private func snapToCorridors(_ mapped: inout [MappedPose]) {
         guard let first = mapped.first, let last = mapped.last else { return }
         let total = last.path - first.path
         let nWin = max(Int((total / snapWindowCm).rounded(.up)), 1)
@@ -400,15 +498,21 @@ public final class SurveyMapBuilder {
                 let co = cos(c.theta), si = sin(c.theta)
                 return Point2(c.pivot.x + rel.x * co - rel.y * si + c.t.x, c.pivot.y + rel.x * si + rel.y * co + c.t.y)
             }
+            let yawDelta: Double
             if s <= corr[0].center || corr.count == 1 {
                 mapped[i].p = apply(0)
+                yawDelta = corr[0].theta
             } else if j + 1 >= corr.count {
                 mapped[i].p = apply(corr.count - 1)
+                yawDelta = corr[j].theta
             } else {
                 let f = (s - corr[j].center) / (corr[j + 1].center - corr[j].center)
                 let a = apply(j), b = apply(j + 1)
                 mapped[i].p = Point2(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+                yawDelta = atan2((1 - f) * sin(corr[j].theta) + f * sin(corr[j + 1].theta),
+                                 (1 - f) * cos(corr[j].theta) + f * cos(corr[j + 1].theta))
             }
+            if let yaw = mapped[i].yaw { mapped[i].yaw = yaw + yawDelta }
         }
     }
 
@@ -437,11 +541,31 @@ public final class SurveyMapBuilder {
             return out
         }
         let raw = s.raw.sorted { $0.tMs < $1.tMs }
-        if let b = s.appBias, HardIronCheck.medianField(raw: raw.map { $0.v }, bias: [b.0, b.1, b.2]).map(HardIronCheck.plausibleUT.contains) == true {
-            // App 标定的偏置：扣掉之后 |B| 在地磁正常范围才用（偏置在录制前就变了的话退回下面的老办法）
+        if let b = s.samePlaceBias {
             rep.bias = b
-            rep.magSource = "raw:app-bias"
+            rep.magSource = "raw:same-place-bias"
             return rawFeatures(raw, imu: imu, bias: b, ex: ex)
+        }
+        if let (bias, source) = baselineRawBias(appBias: s.appBias, raw: raw, imu: imu) {
+            rep.bias = bias
+            rep.magSource = source
+            return rawFeatures(raw, imu: imu, bias: bias, ex: ex)
+        }
+        for x in imu { if let f = ex.process(x) { out.append((x.tMs, f)) } }
+        return out
+    }
+
+    func baselineRawBias(_ s: SurveySession) -> (Double, Double, Double)? {
+        guard s.raw.count > 100 else { return nil }
+        return baselineRawBias(appBias: s.appBias, raw: s.raw.sorted { $0.tMs < $1.tMs },
+                               imu: s.imu.sorted { $0.tMs < $1.tMs })?.0
+    }
+
+    private func baselineRawBias(appBias: (Double, Double, Double)?, raw: [(tMs: Int64, v: (Double, Double, Double))],
+                                 imu: [IMUSample]) -> ((Double, Double, Double), String)? {
+        if let b = appBias, HardIronCheck.medianField(raw: raw.map { $0.v }, bias: [b.0, b.1, b.2]).map(HardIronCheck.plausibleUT.contains) == true {
+            // App 标定的偏置：扣掉之后 |B| 在地磁正常范围才用（偏置在录制前就变了的话退回下面的老办法）
+            return (b, "raw:app-bias")
         }
         // 偏置 = 原始 − 校准 的中位数（整次会话）
         var dx: [Double] = [], dy: [Double] = [], dz: [Double] = []
@@ -451,13 +575,8 @@ public final class SurveyMapBuilder {
             guard abs(raw[j].tMs - x.tMs) <= 20, IMUSample.calibratedFieldValid((x.mx, x.my, x.mz)) else { continue }
             dx.append(raw[j].v.0 - x.mx); dy.append(raw[j].v.1 - x.my); dz.append(raw[j].v.2 - x.mz)
         }
-        guard let bx = median(dx), let by = median(dy), let bz = median(dz) else {
-            for x in imu { if let f = ex.process(x) { out.append((x.tMs, f)) } }
-            return out
-        }
-        rep.bias = (bx, by, bz)
-        rep.magSource = "raw"
-        return rawFeatures(raw, imu: imu, bias: (bx, by, bz), ex: ex)
+        guard let bx = median(dx), let by = median(dy), let bz = median(dz) else { return nil }
+        return ((bx, by, bz), "raw")
     }
 
     /// 原始磁力计扣掉固定偏置出特征（时间顺序：加速度更新重力方向，原始磁力计逐个出特征）

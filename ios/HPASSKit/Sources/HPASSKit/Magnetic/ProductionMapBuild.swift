@@ -22,9 +22,14 @@ extension MultiSessionFusion {
         public var registration: Bool?
         /// 每段自动对齐（SegmentRefinement，在多遍整体对齐之后）：nil = 环境变量 HPASS_SEGMENT_REFINE=1 时做（试验中）
         public var segmentRefine: Bool?
-        public init(qualityGate: Bool = true, mainComponentOnly: Bool = true, registration: Bool? = nil, segmentRefine: Bool? = nil) {
+        /// Experimental raw magnetometer bias fit from geometrically matched revisits.
+        /// nil enables the fit only when HPASS_SAME_PLACE_BIAS=1.
+        public var samePlaceBias: Bool?
+        public init(qualityGate: Bool = true, mainComponentOnly: Bool = true, registration: Bool? = nil,
+                    segmentRefine: Bool? = nil, samePlaceBias: Bool? = nil) {
             self.qualityGate = qualityGate; self.mainComponentOnly = mainComponentOnly; self.registration = registration
             self.segmentRefine = segmentRefine
+            self.samePlaceBias = samePlaceBias
         }
         /// hpass-build 出云端地图包用的
         public static let cloud = ProductionOptions()
@@ -60,16 +65,36 @@ extension MultiSessionFusion {
         public var autoRigid: [SessionRegistration.Rigid?] = []
         /// 每段自动对齐的结果（会话名 → 段修改，作用在原始位置上；没做为空）
         public var segmentAuto: [String: [SurveySegments.Edit]] = [:]
+        public var samePlaceBias: SamePlaceBiasCalibration.Report?
+        /// Accepted device-frame biases by original input index. Reuse for segment export.
+        public var samePlaceBiases: [Int: (Double, Double, Double)] = [:]
     }
 
     /// 云端出图流水线（见类型说明）。没有合格会话时返回 nil（云端不出图）。
     /// - ble / signs: 和 sessions 一一对应（缺的当空）
     /// - tagPositions: 标签位置表（标签 id → 地图位置）；空 = 没有表
     /// - options: 哪些步骤做（云端 = .cloud，全做）
-    public func buildProduction(_ sessions: [SurveySession], ble: [[BLESample]], signs: [[SignSample]] = [],
+    public func buildProduction(_ inputSessions: [SurveySession], ble: [[BLESample]], signs: [[SignSample]] = [],
                                 tagPositions: [String: Point2] = [:], options: ProductionOptions = .cloud,
                                 edits: [String: SurveySegments.SessionEdits] = [:],
                                 onAllRejected: (([SessionQualityGate.Report]) -> Void)? = nil) -> ProductionBuild? {
+        var sessions = inputSessions
+        var samePlaceReport: SamePlaceBiasCalibration.Report?
+        var samePlaceBiases: [Int: (Double, Double, Double)] = [:]
+        if options.samePlaceBias ?? (ProcessInfo.processInfo.environment["HPASS_SAME_PLACE_BIAS"] == "1") {
+            let survey = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: [], cellCm: cellCm)
+            let walkable = SessionEvaluator.walkable(map)
+            let inputs = sessions.enumerated().map { index, session in
+                let points = survey.biasObservations(session, index: index, edits: edits[session.name])
+                let baseline = points.isEmpty ? nil : survey.baselineRawBias(session).map { FusionVec3($0.0, $0.1, $0.2) }
+                return SamePlaceBiasCalibration.Input(index: index, device: session.magneticCalibrationDevice,
+                                                       observations: points, baseline: baseline)
+            }
+            let (summary, biases) = SamePlaceBiasCalibration.fit(inputs) { a, b in walkable?.isSegmentClear(from: a, to: b) ?? true }
+            samePlaceReport = summary
+            samePlaceBiases = biases.mapValues { ($0.x, $0.y, $0.z) }
+            for (index, bias) in samePlaceBiases { sessions[index].samePlaceBias = bias }
+        }
         let n = sessions.count
         // 采集时质量打分判为差的时段，蓝牙读数也不用（磁场样本在 SurveyMapBuilder.prepare 里丢）
         let bleIn: [[BLESample]] = (0..<n).map { k in
@@ -212,6 +237,7 @@ extension MultiSessionFusion {
         }
         return ProductionBuild(magnetic: rm, all: r, keptIndices: keepIdx, keptBLE: keptBLE, magExcluded: excluded, offMain: offMain,
                                quality: quality, corrections: corrStats, gate: gate, signObservations: nSigns,
-                               registration: registration, rigid: rigid, autoRigid: autoRigid, segmentAuto: segmentAuto)
+                               registration: registration, rigid: rigid, autoRigid: autoRigid, segmentAuto: segmentAuto,
+                               samePlaceBias: samePlaceReport, samePlaceBiases: samePlaceBiases)
     }
 }
