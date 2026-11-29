@@ -16,6 +16,9 @@
 //
 // 鉴权：所有接口都要口令（secret TOKEN），放在 Authorization: Bearer … 或 ?token=…（WebSocket 用后者）。
 //       另可加只读口令（secret READ_TOKEN_<名字>，可多个、各自吊销），只能 GET /api/…（不含 /api/builds），见 README。
+//       名字列在 DEV_ONLY_READ_TOKENS（wrangler.toml）里的只读口令是「开发集口令」：只看得到数据集清单
+//       （R2 config/datasets.json，PUT /api/datasets）里 dev 的会话和地图平面图，别的一律 403。
+// - GET|PUT /api/datasets         开发集 / 封存集清单（开发集口令拿到的版本去掉了封存会话名）
 
 import { Hub } from "./hub.js";
 import DASHBOARD from "./dashboard.html";
@@ -34,9 +37,10 @@ function sameToken(a, b) {
   return diff === 0;
 }
 
-// 返回 "full"（主口令 TOKEN）、"read"（只读口令）或 null。
+// 返回 "full"（主口令 TOKEN）、"read"（只读口令）、"dev"（开发集口令）或 null。
 // 只读口令：Worker secret 名字是 READ_TOKEN 或 READ_TOKEN_<随便>（如 READ_TOKEN_AGENT），每个一个口令，
 // 删掉那个 secret 就单独吊销，不影响主口令和别的只读口令。
+// 开发集口令：只读口令里 <随便> 那部分列在 env.DEV_ONLY_READ_TOKENS（逗号分隔，如 "AGENT"）里的。
 function authorize(request, env, url) {
   if (!env.TOKEN) return null; // 没配口令就全部拒绝，防止裸奔
   const h = request.headers.get("authorization") || "";
@@ -44,9 +48,40 @@ function authorize(request, env, url) {
   if (!t) return null;
   if (sameToken(t, env.TOKEN)) return "full";
   for (const [k, v] of Object.entries(env)) {
-    if (/^READ_TOKEN(_[A-Za-z0-9_]+)?$/.test(k) && typeof v === "string" && v.length >= 16 && sameToken(t, v)) return "read";
+    if (/^READ_TOKEN(_[A-Za-z0-9_]+)?$/.test(k) && typeof v === "string" && v.length >= 16 && sameToken(t, v)) {
+      const devOnly = String(env.DEV_ONLY_READ_TOKENS || "").split(",").map((x) => x.trim()).filter(Boolean);
+      return devOnly.includes(k.replace(/^READ_TOKEN_?/, "")) ? "dev" : "read";
+    }
   }
   return null;
+}
+
+// 开发集口令能做的（全是 GET/HEAD）：会话列表（会被过滤）、dev 会话下载（另查清单）、地图平面图、数据集清单。
+// 不能：封存 / 未列入的会话、地图包（磁场里有封存会话）、路线分段、日志、报告、配置、构建。
+function devAllowed(request, path) {
+  if (request.method !== "GET" && request.method !== "HEAD") return false;
+  return path === "/api/sessions" || /^\/api\/sessions\/[^/]+$/.test(path)
+    || /^\/api\/maps\/[^/]+$/.test(path) || path === "/api/datasets";
+}
+
+// 清单里 dev 的会话名（去掉 .zip）；没有清单 → 空集合（开发集口令什么会话都拿不到）
+function devSessionNames(manifest) {
+  const out = new Set();
+  for (const e of ((manifest && manifest.sets && manifest.sets.dev) || [])) {
+    const n = typeof e === "string" ? e : e && e.name;
+    if (typeof n === "string") out.add(n.replace(/\.zip$/, ""));
+  }
+  return out;
+}
+
+// 给开发集口令看的清单：封存集只留数量
+function devView(manifest) {
+  const m = JSON.parse(JSON.stringify(manifest || {}));
+  if (m.sets) {
+    for (const k of Object.keys(m.sets)) if (k !== "dev") m.sets[k] = { sealed: true, count: (manifest.sets[k] || []).length };
+  }
+  delete m.excluded;
+  return m;
 }
 
 // 只读口令能做的：GET/HEAD 采集会话、地图、报告、分段、配置、日志、包。
@@ -135,6 +170,28 @@ export default {
     const role = authorize(request, env, url);
     if (!role) return json({ error: "口令不对" }, 401);
     if (role === "read" && !readAllowed(request, path)) return json({ error: "只读口令不能做这个" }, 403);
+    if (role === "dev" && !devAllowed(request, path)) return json({ error: "开发集口令只能读开发集会话、地图平面图和 /api/datasets" }, 403);
+    const loadDatasets = async () => {
+      const o = await env.DATA.get("config/datasets.json");
+      if (!o) return null;
+      try { return JSON.parse(await o.text()); } catch (_) { return null; }
+    };
+
+    // 开发集 / 封存集清单
+    if (path === "/api/datasets") {
+      if (request.method === "PUT") {
+        let b;
+        try { b = await request.json(); } catch (_) { return json({ error: "要 JSON" }, 400); }
+        if (!b || !b.sets || !Array.isArray(b.sets.dev)) return json({ error: "要 {sets:{dev:[…], holdout:[…]}}" }, 400);
+        await env.DATA.put("config/datasets.json", JSON.stringify(b), { httpMetadata: { contentType: "application/json" } });
+        return json({ ok: true, dev: b.sets.dev.length });
+      }
+      if (request.method === "GET" || request.method === "HEAD") {
+        const m = await loadDatasets();
+        if (!m) return json({ error: "还没有数据集清单" }, 404);
+        return json(role === "dev" ? devView(m) : m);
+      }
+    }
 
     // WebSocket → Hub（全局一个实例）
     if (path === "/ws") {
@@ -145,12 +202,18 @@ export default {
 
     // 会话
     if (path === "/api/sessions" && request.method === "GET") {
-      return json(await listPrefix(env, "sessions/"));
+      const all = await listPrefix(env, "sessions/");
+      if (role !== "dev") return json(all);
+      const dev = devSessionNames(await loadDatasets());
+      return json(all.filter((o) => dev.has(o.key.slice("sessions/".length).replace(/\.zip$/, ""))));
     }
     let m = path.match(/^\/api\/sessions\/([^/]+)$/);
     if (m) {
       const name = decodeURIComponent(m[1]);
       if (!safeName(name)) return json({ error: "名字不合法" }, 400);
+      if (role === "dev" && !devSessionNames(await loadDatasets()).has(name.replace(/\.zip$/, ""))) {
+        return json({ error: "这个会话不在开发集里" }, 403);
+      }
       const key = "sessions/" + name;
       if (request.method === "PUT") {
         await env.DATA.put(key, request.body, { httpMetadata: { contentType: "application/zip" } });

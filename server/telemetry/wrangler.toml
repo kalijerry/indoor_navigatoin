@@ -7,6 +7,10 @@ compatibility_date = "2026-09-01"
 routes = [{ pattern = "hpass.gui.ink", custom_domain = true }]
 workers_dev = true
 
+# 开发集口令：这些只读口令（READ_TOKEN_<名字> 的 <名字>）只能读数据集清单里 dev 的会话，见 README「开发集口令」
+[vars]
+DEV_ONLY_READ_TOKENS = "AGENT"
+
 # 看板网页按文本模块打包进 Worker
 [[rules]]
 type = "Text"

@@ -90,3 +90,17 @@ npx wrangler secret put READ_TOKEN_AGENT          # 粘贴进去；或 Cloudflar
 npx wrangler secret delete READ_TOKEN_AGENT       # 吊销：只影响这一个
 ```
 
+### 开发集口令（只给外部 agent 看开发数据）
+
+`wrangler.toml` 的 `DEV_ONLY_READ_TOKENS`（逗号分隔，现在是 `AGENT`）里列出的只读口令是「开发集口令」：
+只能 `GET` `/api/sessions`（只列开发集会话）、`/api/sessions/<开发集会话>`、`/api/maps/<id>`（平面图）和 `/api/datasets`，
+其余（地图包、分段、日志、报告、配置、构建、封存会话）一律 403。
+
+开发集 / 封存集清单存在 R2 `config/datasets.json`，仓库里的副本是 `docs/datasets/office-v1.json`：
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" --data-binary @docs/datasets/office-v1.json https://hpass-telemetry.kalijerry.workers.dev/api/datasets
+```
+
+没上传清单时开发集口令一个会话都拿不到。开发集口令拿 `/api/datasets` 时，封存集只给数量、不给会话名。
+
