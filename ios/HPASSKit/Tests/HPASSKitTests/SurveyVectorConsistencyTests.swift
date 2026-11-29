@@ -63,7 +63,7 @@ final class SurveyVectorConsistencyTests: XCTestCase {
     }
 
     func testInclinedCameraAndBothWorldToMapYawSigns() {
-        let c = cos(.pi / 4), s = sin(.pi / 4)
+        let c = cos(Double.pi / 4), s = sin(Double.pi / 4)
         let gravity = (x: 9.81 * c, y: 0.0, z: -9.81 * s)
         let magnetic = (45 * c - 6 * s, -10.0, -45 * s - 6 * c)
         let bias = (3.0, -4.0, 5.0)
@@ -71,7 +71,7 @@ final class SurveyVectorConsistencyTests: XCTestCase {
         let poses: [SurveySession.Pose] = times.enumerated().map { i, t in
             let sign = i.isMultiple(of: 2) ? 1.0 : -1.0
             return .init(tMs: t, a: .zero, normal: true,
-                         cameraRotation: .init(x: sign * sin(.pi / 8), y: 0, z: 0, w: sign * cos(.pi / 8)))
+                         cameraRotation: .init(x: sign * sin(Double.pi / 8), y: 0, z: 0, w: sign * cos(Double.pi / 8)))
         }
         let inputs = times.map { $0 + 10 }.dropLast()
         let imu = inputs.map { t in

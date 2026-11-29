@@ -194,13 +194,21 @@ final class SamePlaceBiasCalibrationTests: XCTestCase {
         let off = MultiSessionFusion.ProductionOptions(registration: false, samePlaceBias: false)
         var on = off
         on.samePlaceBias = true
-        let baseline = try XCTUnwrap(fusion.buildProduction(sessions, ble: ble, tagPositions: tags, options: off))
-        let candidate = try XCTUnwrap(fusion.buildProduction(sessions, ble: ble, tagPositions: tags, options: on))
+        let edit = SurveySegments.Edit(session: sessions[0].name, t0Ms: start + 25_000, t1Ms: start + 27_000,
+                                       dx: 0, dy: 25, rotDeg: 0)
+        let edits = [sessions[0].name: SurveySegments.SessionEdits(edits: [edit])]
+        let baseline = try XCTUnwrap(fusion.buildProduction(sessions, ble: ble, tagPositions: tags, options: off, edits: edits))
+        let candidate = try XCTUnwrap(fusion.buildProduction(sessions, ble: ble, tagPositions: tags, options: on, edits: edits))
 
         XCTAssertEqual(baseline.keptIndices, [0, 1, 2])
         XCTAssertEqual(candidate.keptIndices, baseline.keptIndices)
         XCTAssertEqual(candidate.quality.map(\.droppedSpans), baseline.quality.map(\.droppedSpans))
         XCTAssertEqual(candidate.quality[2].droppedSpans, [[0, 20]])
+        XCTAssertEqual(candidate.registration, baseline.registration)
+        XCTAssertEqual(candidate.rigid, baseline.rigid)
+        XCTAssertEqual(candidate.all.tracks.map { $0.map(\.tMs) }, baseline.all.tracks.map { $0.map(\.tMs) })
+        XCTAssertEqual(candidate.all.tracks.map { $0.map(\.p) }, baseline.all.tracks.map { $0.map(\.p) })
+        XCTAssertTrue(candidate.all.tracks[0].contains { $0.tMs == start + 26_000 && $0.p.y == 85 })
         XCTAssertEqual(candidate.all.samples[2].map(\.tMs), baseline.all.samples[2].map(\.tMs))
         XCTAssertTrue(candidate.all.samples[2].allSatisfy { $0.tMs >= start + 140_000 })
         XCTAssertNil(baseline.samePlaceBias)
