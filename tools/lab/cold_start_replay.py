@@ -218,6 +218,7 @@ def score_trial(trial, updates, has_support):
         result[f"eligible{horizon}"] = eligible
         result[f"active{horizon}"] = None
         result[f"error{horizon}_m"] = None
+        result[f"within1m_at{horizon}"] = None
         result[f"within2m_at{horizon}"] = None
         result[f"unique{horizon}"] = None
         result[f"wrong{horizon}"] = None
@@ -235,6 +236,7 @@ def score_trial(trial, updates, has_support):
             error = math.dist(point, position) / 100 if position is not None else None
             result[f"active{horizon}"] = position is not None
             result[f"error{horizon}_m"] = error
+            result[f"within1m_at{horizon}"] = error is not None and error <= 1
             result[f"within2m_at{horizon}"] = error is not None and error <= 2
             result[f"unique{horizon}"] = error is not None and error <= 3
             result[f"wrong{horizon}"] = (error is not None and error > 5) or any(
@@ -693,7 +695,7 @@ def summarize_acquisition(rows):
             }
         data[f"eligible{horizon}"] = sum(row[f"eligible{horizon}"] for row in rows)
         data[f"inactive_at{horizon}"] = sum(row[f"active{horizon}"] is False for row in rows)
-        for name in ("unique", "wrong", "nofix", "within2m_at"):
+        for name in ("unique", "wrong", "nofix", "within1m_at", "within2m_at"):
             field = f"{name}{horizon}"
             data[field] = rate(rows, field)
     return data
