@@ -1,4 +1,4 @@
-# 办公室数据集划分 office-v1（状态：proposed）
+# 办公室数据集划分 office-v1（状态：approved，2026-11-29 Jerry 确认）
 
 机器可读清单：[office-v1.json](office-v1.json)（后台 `GET /api/datasets` 同一份；开发集口令拿到的版本没有封存会话名）。
 地图：`room_20261109_140938`（办公室）。平面图 `GET /api/maps/room_20261109_140938`。
