@@ -370,3 +370,38 @@ python3 tools/lab/magnetic_sparse_retrieval.py --work "$WORK" \
 | --- | --- |
 | `ilc-imu-build-sparse-retrieval.json` | `996020f55b0e9a474bf9ad351ee5e7d0120646c8de7ccbca64c8f939dad97bc5` |
 | `ilc-imu-build-sparse-retrieval-raw.json` | `3dc75a194cf0701a33eac5a50f8090290e95070b109330796a8f4bb6596b7c1d` |
+
+## 整图相同位姿的弱偏移先验
+
+冻结程序提交 `6b896cd9c08c1229e28df2619f3e05a9b1974eb5`、ILC site1/F1 数据提交 `8ab177cd7be2700442714b7d13fa452bedc685f5`。偏移尺度只用原 101 个公开建图会话。跨折且相距 ≤1 m 的 1,071 个近点供体机会，740 个配对有因果特征，覆盖 494 个查询、93 个查询会话及 93 个供体会话。两分量绝对差按供体、查询和会话逐级取中位数，得到 3.840 和 2.919 µT，再除以 0.67448975，尺度下限 1 µT，得到 Bz／Bh 先验尺度 5.693／4.328 µT。[公开数据版本](https://github.com/location-competition/indoor-location-competition-20/commit/8ab177cd7be2700442714b7d13fa452bedc685f5)
+
+公开测试集的 15 个会话各冻结一个新盲启动起点、种子 1。在留足 20 m 参考路程的 2 m 网格起点中，排除以往 PR 档配对起点，按时间取中间一个。冻结起点计划 SHA-256 为 `718452bc0760e25597c445104bafbe2c8f6c4f50f48d2af784d8fa8b0cf6f825`。每窗用累积惯导路程至少 9 m 后首个就绪采样节拍，低变化量和其他弃计原因均留在原分母。参考位置和两种方法使用同一采样节拍。新起点来自已经用于公开探索的会话。
+
+两臂均在同一地板并集地图对整图格心、24 个航向及 3 个倍率评分，共享每个位姿的可行性和残差。对照为两通道居中 RMS；偏移先验在其平方上加 `Σ_c mean(residual_c)^2 / [2(1 + τ_c² / 3.5²)]`，把整窗视为一次有效偏移观测。每臂独立取各格心的最佳位姿，沿用 3 m 空间去重，排名本身用于评分。预设保留条件为前五 1 m 命中净增至少 2 个不同会话，且 3 m 前五命中数不降。达到时可继续诊断性回放。
+
+15 个会话均捕获首窗口，累积惯导路程 9.004–9.734 m，原地磁读数早于采样节拍 19–20 ms。其中 13 个窗口通过变化量门限并得到排名，2 个窗口在门限处淘汰。13 窗各遍历 27,005 个格心的 1,944,360 个位姿，两臂每窗共享全部可行位姿（705,874–1,060,086 个）。独立盲放和离线居中的可行端点、全排名及前五一致，最大复现残差差为 8.88×10⁻¹⁵ µT。
+
+| 15 个已冻结会话的排名命中 | 居中 | 弱偏移先验 |
+| --- | ---: | ---: |
+| 1 m 前一／前三／前五 | 0/15，0/15，0/15 | 0/15，0/15，0/15 |
+| 3 m 前一／前三／前五 | 2/15，2/15，2/15 | 2/15，3/15，3/15 |
+
+3 m 前五新增 1 次命中，无丢失。11 个具有可行 1 m 内端点的已计分窗口中，先验使附近最佳端点的原始排名提高 5 次、降低 6 次。1 m 前五没有新增命中，冻结的弱偏移先验未达保留条件，继续沿用居中评分。3 m 的单次命中变化作为诊断记录。本轮的指标为首窗口候选命中，办公室封存验收仍未判定。
+
+```sh
+swift build --package-path ios/HPASSKit -c release --product hpass-eval
+python3 tools/lab/sequence_offset_audit.py --work "$WORK" --geometry-only --out offset-start-plan.json
+python3 tools/lab/sequence_offset_audit.py --work "$WORK" \
+  --features ilc-imu-build-waypoint-repeatability-raw.json --prior-only --out ilc-imu-sequence-offset-prior.json
+python3 tools/lab/sequence_offset_audit.py --work "$WORK" \
+  --eval ios/HPASSKit/.build/release/hpass-eval --features ilc-imu-build-waypoint-repeatability-raw.json \
+  --out ilc-imu-sequence-offset-audit.json --raw-out ilc-imu-sequence-offset-audit-raw.json
+```
+
+本地 Linux x86-64、Swift 6.2.4 release 的二进制 SHA-256 为 `7d915712c697ad20d9c7cad1ab527ff58e1bede014bca2ef1d8bd9121567b2f7`，全精度地磁图为 `c7288a1122bc72741911b68f2e11d6810d02a66c532f10632828ec334aaee865`，公开建图特征输入为 `823d39f4966aa0f2ec011ab1d30b1dc031ee20e8f237ed70441e9fc9ebd6ba02`。
+
+| 本地结果文件 | SHA-256 |
+| --- | --- |
+| `ilc-imu-sequence-offset-prior.json` | `bec9a84c5db1ec26712cf4276c9ce8674b9ba70eb288cce86133dd930371d1e7` |
+| `ilc-imu-sequence-offset-audit.json` | `bec541a3815ada713eb73187e1fa02e2a88d4212c8114b5d0c5861883c7d8507` |
+| `ilc-imu-sequence-offset-audit-raw.json` | `6d1a2a93e30983b7174e3817f7b10ecce6ac69769c9dbb95ff68d8f330d1311b` |
