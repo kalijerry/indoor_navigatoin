@@ -20,7 +20,7 @@ public final class ShadowLocalizer {
     public var fixedBias: (Double, Double, Double)?
     private var lastRaw: (t: Int64, v: (Double, Double, Double))?
     private var latest: MagneticFeature?
-    private var lastSequenceSampleMs: Int64?
+    private(set) var lastSequenceSampleMs: Int64?
     /// 最近一次的磁场特征（诊断用：量读数和地图的残差）
     public var latestFeature: MagneticFeature? { latest }
     private var lastA: Point2?

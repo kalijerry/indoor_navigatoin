@@ -367,6 +367,7 @@ public enum SessionEvaluator {
                                 scaleDiagnostics: Bool = false, posteriorStepScale: Bool = false,
                                 blindTrack: Bool = false, resetAtMs: Int64? = nil, recoveryWarmStart: Bool = false,
                                 sequenceRetrievalDiagnostics: Bool = false,
+                                onSequenceAudit: ((Int64, Int64?, SequenceRetrievalAudit) -> Void)? = nil,
                                 onTrack: ((TrackPoint) -> Void)? = nil) throws -> EvalReport {
         // 公开数据集基准 / 盲测会话：会话里有 truth.csv（t_ms,x_cm,y_cm）就直接当参考轨迹（位姿是合成的或根本没有，不能再对齐）；
         // 这时不需要 anchors.csv（盲测机不建图、没有锚点）
@@ -410,7 +411,8 @@ public enum SessionEvaluator {
         } else {
             sh.fixedBias = Self.usableAppBias(s)
         }
-        sh.localizer.coldSequenceDiagnostics = blindTrack && (resetAtMs == nil || sequenceRetrievalDiagnostics) && onTrack != nil
+        sh.localizer.coldSequenceDiagnostics = blindTrack && (resetAtMs == nil || sequenceRetrievalDiagnostics)
+            && (onTrack != nil || onSequenceAudit != nil)
         sh.bleMap = ble
         sh.crossCheckEnabled = crossCheck
         // 真实计步：惯导引擎和 App 实时定位页同一份配置（FusionEngine.live，罗盘关）。
@@ -506,7 +508,12 @@ public enum SessionEvaluator {
             if covered && est.converged { inMapErr.append(est.position.distance(to: r)) }
         }
         // 每个运动节拍（位姿 / 惯导输出）都写一行轨迹，滤波器这一拍没更新时用它最新的估计
+        var auditedSequence = false
         func track(_ t: Int64, odometry: Point2? = nil, forcedReset: Bool = false) {
+            if !auditedSequence, let onSequenceAudit, let audit = sh.localizer.sequenceAudit() {
+                auditedSequence = true
+                onSequenceAudit(t, sh.lastSequenceSampleMs, audit)
+            }
             guard let cb = onTrack else { return }
             let r = refAt(t)
             guard blindTrack || r != nil else { return }

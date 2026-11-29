@@ -1,6 +1,24 @@
 import Foundation
 import Dispatch
 
+public struct SequenceRetrievalAudit: Encodable {
+    public struct Arm: Encodable {
+        public let status: String
+        public let method: String
+        public let poses: Int
+        public let elapsedMs: Double?
+        public let endpoints: [Point2]
+        public let errorsUT: [Double?]
+        public let topFive: [Point2]
+    }
+
+    public let distanceCm: Double
+    public let observations: Int
+    public let mappedEndpoints: [Point2]
+    public let bounded: Arm
+    public let exhaustive: Arm
+}
+
 /// A bounded, independent full-map check of the particle filter's first global fix.
 /// The path uses only relative inertial motion, so neither map location nor yaw is assumed.
 struct ColdMagneticSequence {
@@ -60,6 +78,8 @@ struct ColdMagneticSequence {
     private(set) var searchedPoses = 0
     private(set) var searchIndex = 0
     private(set) var searchElapsedMs: Double?
+    private var captureAuditScores = false
+    private var auditScores: [Candidate] = []
     var collectRanking = false
     var allowCoarseToFine = false
     // Tests may compare against a larger offline exhaustive oracle.
@@ -76,6 +96,29 @@ struct ColdMagneticSequence {
 
     var retrievalStatus: RetrievalStatus { readyDistanceCm == searchedAtCm ? completedStatus : .waiting }
     var retrievalMethod: RetrievalMethod { readyDistanceCm == searchedAtCm ? completedMethod : .none }
+
+    /// Compare the same sampled prefix on diagnostic copies. The callback scores the
+    /// final sampled observation at its own replay timestamp.
+    func audit(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?,
+               rooms: RoomGraph?) -> SequenceRetrievalAudit? {
+        guard let readyDistanceCm, readyDistanceCm == distanceCm else { return nil }
+        func evaluate(exhaustive: Bool) -> SequenceRetrievalAudit.Arm {
+            var snapshot = self
+            snapshot.searchedAtCm = nil
+            snapshot.collectRanking = true
+            snapshot.captureAuditScores = true
+            snapshot.allowCoarseToFine = true
+            if exhaustive { snapshot.exhaustiveEndpointLimit = endpoints.count }
+            _ = snapshot.agrees(with: .zero, field: field, endpoints: endpoints, walkable: walkable, rooms: rooms)
+            return .init(status: snapshot.retrievalStatus.rawValue, method: snapshot.retrievalMethod.rawValue,
+                         poses: snapshot.searchedPoses, elapsedMs: snapshot.searchElapsedMs,
+                         endpoints: snapshot.auditScores.map(\.endpoint),
+                         errorsUT: snapshot.auditScores.map { $0.errorUT.isFinite ? $0.errorUT : nil },
+                         topFive: snapshot.ranked.map(\.endpoint))
+        }
+        return SequenceRetrievalAudit(distanceCm: readyDistanceCm, observations: observations.count, mappedEndpoints: endpoints,
+                                      bounded: evaluate(exhaustive: false), exhaustive: evaluate(exhaustive: true))
+    }
 
     mutating func reset() {
         let previousIndex = searchIndex
@@ -153,6 +196,7 @@ struct ColdMagneticSequence {
 
     private mutating func search(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?, rooms: RoomGraph?) -> Point2? {
         ranked = []
+        if captureAuditScores { auditScores = [] }
         searchedPoses = 0
         completedMethod = .none
         let needsCoarseSearch = endpoints.count > exhaustiveEndpointLimit
@@ -189,6 +233,7 @@ struct ColdMagneticSequence {
         let scores = score(endpoints: exactEndpoints, motion: motion, features: features,
                            headingCount: Self.headings, scales: Self.scales,
                            field: field, walkable: walkable, rooms: rooms)
+        if captureAuditScores { auditScores = scores }
         if collectRanking {
             for i in Self.rankedIndices(scores) where ranked.allSatisfy({ $0.endpoint.distance(to: scores[i].endpoint) >= Self.separationCm }) {
                 ranked.append(scores[i])

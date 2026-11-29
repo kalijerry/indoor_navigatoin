@@ -206,6 +206,25 @@ final class ColdMagneticSequenceTests: XCTestCase {
         XCTAssertEqual(sequence.retrievalMethod, .none)
     }
 
+    func testAuditScoresTheLatestObservationWithoutChangingSequenceState() throws {
+        let map = field(alias: true)
+        var sequence = observations(from: map)
+        sequence.exhaustiveEndpointLimit = 1
+        let report = try XCTUnwrap(sequence.audit(field: map, endpoints: [end, other], walkable: nil, rooms: nil))
+        XCTAssertEqual(report.distanceCm, 800)
+        XCTAssertEqual(report.observations, 9)
+        XCTAssertEqual(report.mappedEndpoints, [end, other])
+        XCTAssertEqual(report.bounded.method, "coarse_to_fine")
+        XCTAssertEqual(report.exhaustive.method, "exhaustive")
+        XCTAssertEqual(report.bounded.endpoints, report.exhaustive.endpoints)
+        XCTAssertEqual(report.bounded.errorsUT, report.exhaustive.errorsUT)
+        XCTAssertEqual(report.bounded.topFive, report.exhaustive.topFive)
+        XCTAssertEqual(sequence.searchIndex, 0)
+        XCTAssertNil(sequence.searchElapsedMs)
+        sequence.observe(delta: Point2(0, 45), feature: nil)
+        XCTAssertNil(sequence.audit(field: map, endpoints: [end, other], walkable: nil, rooms: nil))
+    }
+
     func testBoundedLargeMapRetrievalRecallsTwoRemoteAliasesComparedWithExhaustive() {
         compareLargeMapRetrieval(cellOffset: 0, heading: 0)
     }

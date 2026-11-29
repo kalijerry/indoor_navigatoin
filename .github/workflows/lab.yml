@@ -117,15 +117,20 @@ jobs:
             replay:
               - '.github/workflows/lab.yml'
               - 'tools/lab/cold_start_replay.py'
+              - 'tools/lab/sequence_retrieval_audit.py'
               - 'tools/tests/test_cold_start_replay.py'
+              - 'tools/tests/test_sequence_retrieval_audit.py'
               - 'ios/HPASSKit/Sources/HPASSKit/Eval/SessionEvaluator.swift'
               - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/MagneticLocalizer.swift'
+              - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/ShadowLocalizer.swift'
               - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/*Cold*.swift'
               - 'ios/HPASSKit/Sources/hpass-eval/main.swift'
 
       - name: Test cold-start metrics and replay
         if: steps.cold_start_changes.outputs.replay == 'true' || (github.event_name == 'workflow_dispatch' && inputs.only == 'cold-start')
-        run: python3 -m unittest discover -s tools/tests -p test_cold_start_replay.py -v
+        run: |
+          python3 -m unittest discover -s tools/tests -p test_cold_start_replay.py -v
+          python3 -m unittest discover -s tools/tests -p test_sequence_retrieval_audit.py -v
 
       - uses: actions/cache@v4
         with:

@@ -522,6 +522,10 @@ public final class MagneticLocalizer {
         guard coldSequenceDiagnostics else { return [] }
         return coldSequence.diagnostics(field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph)
     }
+
+    func sequenceAudit() -> SequenceRetrievalAudit? {
+        coldSequence.audit(field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph)
+    }
     private var usesColdSequence: Bool {
         (config.coldSequenceValidation || config.coldSequenceVeto) && coldStart && !hasConverged && !externalPriorApplied
     }

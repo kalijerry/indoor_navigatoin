@@ -10,6 +10,7 @@ import HPASSKit
 //   --motion poses|pdr-imu        粒子滤波的运动：位姿（默认）/ 真实 IMU 计步推算（同 App 实时定位页的 FusionEngine 配置）
 //   --start-heading truth|unknown 已知起点（--oracle-start）的起步朝向：真值前 1.5 m 方向（默认）/ 整圆撒开
 //   --track-out track.csv         每个运动节拍一行估计 + 参考（tools/lab/office_metrics.py 用）
+//   --sequence-audit-out audit.json  盲测首个就绪地磁窗口的限额检索和离线穷举
 //   --carry-motion                pdr-imu 时打开携带无关的运动模型 + 粒子按携带模式重撒 + 步长 K 在线标定（App 同一套接法）
 //   --stationary-freeze           pdr-imu 时打开静止冻结（惯导说没在动就算静止；办公室坐着不动用，配合 --rooms）
 //   --dr-dump dr.csv              诊断：只对 --test 跑纯计步推算（起点 / 朝向取参考轨迹），逐拍写 CSV，给 tools/bench/dr_decompose.py 拆误差
@@ -41,6 +42,7 @@ let cli = CommandLine.arguments
 let blindTrack = cli.contains("--blind-track")
 let coldSequence = arg("--cold-sequence") ?? "0"
 let sequenceRetrievalDiagnostics = cli.contains("--sequence-retrieval-diagnostics")
+let sequenceAuditOut = arg("--sequence-audit-out")
 let resetAtMs = arg("--reset-at-ms").flatMap(Int64.init)
 let recoveryWarmStart = cli.contains("--recovery-warm-start")
 guard ["0", "1", "2", "3", "4", "5"].contains(coldSequence), !cli.contains("--cold-sequence") || arg("--cold-sequence") != nil else {
@@ -55,10 +57,15 @@ guard !recoveryWarmStart || (blindTrack && resetAtMs != nil) else {
     print("--recovery-warm-start requires --blind-track and --reset-at-ms, with one warm_start.csv per test session")
     exit(2)
 }
-if blindTrack && (arg("--motion") != "pdr-imu" || arg("--track-out") == nil || !cli.contains("--no-ble")
+guard !cli.contains("--sequence-audit-out") || (sequenceAuditOut.map { !$0.hasPrefix("--") } == true
+       && blindTrack && coldSequence == "0" && resetAtMs == nil && (arg("--runs") ?? "1") == "1") else {
+    print("--sequence-audit-out requires a path, --blind-track, --cold-sequence 0, one run, and no forced reset")
+    exit(2)
+}
+if blindTrack && (arg("--motion") != "pdr-imu" || (arg("--track-out") == nil && sequenceAuditOut == nil) || !cli.contains("--no-ble")
     || ["--oracle-start", "--wifi", "--track-compass", "--cold-compass-deg", "--carry-k", "--k-state", "--vio-k",
         "--dr-dump", "--residual-out"].contains(where: cli.contains)) {
-    print("--blind-track requires --motion pdr-imu, --no-ble, and --track-out, with no oracle or reference-motion options")
+    print("--blind-track requires --motion pdr-imu, --no-ble, and --track-out or --sequence-audit-out, with no oracle or reference-motion options")
     exit(2)
 }
 
@@ -285,6 +292,13 @@ do {
         ? ",sequence_endpoint_count,sequence_retrieval_status,sequence_retrieval_method,sequence_search_index,sequence_search_poses,sequence_search_elapsed_ms" : ""
     var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset,sequence_candidates,sequence_handoff"
                       + retrievalColumns]
+    struct SequenceAuditEntry: Encodable {
+        let session: String
+        let observationMs: Int64?
+        let magneticSampleMs: Int64?
+        let audit: SequenceRetrievalAudit?
+    }
+    var sequenceAuditEntries: [SequenceAuditEntry] = []
     let carryMotion = CommandLine.arguments.contains("--carry-motion")
     let stationaryFreeze = CommandLine.arguments.contains("--stationary-freeze")
     if motion == .pdrIMU && (carryMotion || stationaryFreeze) {
@@ -313,6 +327,7 @@ do {
             let kIn: [CarryMode: Double] = carryK
                 ? Dictionary(uniqueKeysWithValues: (kState.runs[String(k + 1)] ?? [:]).compactMap { kv in CarryMode(rawValue: kv.key).map { ($0, kv.value) } })
                 : [:]
+            var auditEntry = SequenceAuditEntry(session: t.lastPathComponent, observationMs: nil, magneticSampleMs: nil, audit: nil)
             var r = try SessionEvaluator.evaluate(dir: t, map: map, field: field, ble: ble, walkable: walk,
                                                   crossCheck: !CommandLine.arguments.contains("--no-crosscheck"), configure: { cfg in
                 if let correlatedLikelihood { cfg.correlatedLikelihood = correlatedLikelihood }
@@ -391,6 +406,10 @@ do {
                                                   blindTrack: blindTrack, resetAtMs: resetAtMs,
                                                   recoveryWarmStart: recoveryWarmStart,
                                                   sequenceRetrievalDiagnostics: sequenceRetrievalDiagnostics,
+                                                  onSequenceAudit: sequenceAuditOut == nil ? nil : { tMs, magneticSampleMs, audit in
+                auditEntry = SequenceAuditEntry(session: t.lastPathComponent, observationMs: tMs,
+                                                magneticSampleMs: magneticSampleMs, audit: audit)
+            },
                                                   onTrack: trackOut == nil && odoOut == nil && diagOut == nil ? nil : { p in
                 func f1(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? "" }
                 func f3(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }
@@ -428,6 +447,7 @@ do {
                                   + p.sequenceCandidates.map { "\($0.x):\($0.y)" }.joined(separator: "|")
                                   + ",\(p.sequenceHandoff ? 1 : 0)" + retrieval)
             })
+            if sequenceAuditOut != nil { sequenceAuditEntries.append(auditEntry) }
             if carryK {
                 r.sequenceIndex = kState.sessions + ti
                 var kOut = r.learnedStepScales ?? [:]
@@ -503,6 +523,11 @@ do {
     if let p = trackOut {
         try (trackLines.joined(separator: "\n") + "\n").write(toFile: p, atomically: true, encoding: .utf8)
         print("逐点轨迹已写到 \(p)（\(trackLines.count - 1) 行）")
+    }
+    if let p = sequenceAuditOut {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(sequenceAuditEntries).write(to: URL(fileURLWithPath: p), options: .atomic)
     }
     if let j = arg("--json") {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
