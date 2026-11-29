@@ -628,3 +628,125 @@ extension ColdMagneticSequence {
                      nativeReference: path(window.reference), alignedPDR: path(window.alignedPDR))
     }
 }
+
+/// Offline evaluation of frozen sequence poses against later magnetic observations.
+public enum SequencePersistenceAudit {
+    public struct Request: Decodable {
+        let prefix: [SequenceRetrievalAudit.Sample]
+        let continuation: [SequenceRetrievalAudit.Sample]
+    }
+
+    public struct Check: Encodable {
+        public let position: Point2
+        public let futureRMS: Double
+    }
+
+    public struct Candidate: Encodable {
+        public let endpoint: Point2
+        public let headingRad: Double
+        public let scale: Double
+        public let prefixErrorUT: Double
+        public let checks: [Check?]
+    }
+
+    public struct Result: Encodable {
+        public let prefixStatus: String
+        public let checkpoints: [Int]
+        public let candidates: [Candidate]
+        public let winners: [Int?]
+        public let marginsUT: [Double?]
+        public let stableWinner: Int?
+    }
+
+    public enum InputError: Error { case invalidObservations }
+
+    public static func evaluate(_ request: Request, field: MagneticFieldMap, walkable: WalkableMap?,
+                                rooms: RoomGraph?) throws -> Result {
+        let samples = request.prefix + request.continuation
+        guard (2...11).contains(request.prefix.count), request.continuation.count <= 6,
+              samples.allSatisfy({
+                  $0.position.x.isFinite && $0.position.y.isFinite && $0.distanceCm.isFinite
+                      && $0.vertical.isFinite && $0.horizontal.isFinite && $0.magneticMs >= 0
+                      && $0.magneticMs <= $0.motionMs && $0.motionMs - $0.magneticMs <= 250
+              }), zip(samples, samples.dropFirst()).allSatisfy({
+                  $0.distanceCm < $1.distanceCm && $0.motionMs < $1.motionMs && $0.magneticMs < $1.magneticMs
+              }) else { throw InputError.invalidObservations }
+        return ColdMagneticSequence.persistence(prefix: request.prefix, continuation: request.continuation, field: field,
+                                                walkable: walkable, rooms: rooms)
+    }
+}
+
+extension ColdMagneticSequence {
+    fileprivate static func persistence(prefix: [SequenceRetrievalAudit.Sample],
+                                        continuation: [SequenceRetrievalAudit.Sample], field: MagneticFieldMap,
+                                        walkable: WalkableMap?, rooms: RoomGraph?) -> SequencePersistenceAudit.Result {
+        let last = prefix[prefix.count - 1]
+        let future = continuation.prefix { $0.distanceCm - last.distanceCm <= 400 }
+        var checkpoints: [Int] = []
+        if let first = future.firstIndex(where: {
+            $0.distanceCm - last.distanceCm >= 100 && $0.motionMs - last.motionMs >= 1_000
+        }) {
+            checkpoints.append(first)
+            if let next = future.dropFirst(first + 1).firstIndex(where: {
+                $0.distanceCm - future[first].distanceCm >= 100
+            }) {
+                checkpoints.append(next)
+            }
+        }
+
+        let endpoints = MagneticLocalizer.mappedCells(field: field, walkable: walkable)
+        let features = prefix.reversed().map { MagneticFeature(total: 0, vertical: $0.vertical, horizontal: $0.horizontal) }
+        let motion = prefix.reversed().map { $0.position - last.position }
+        let signalPresent = variation(features) >= minimumVariationUT
+        let ranking = signalPresent ? separatedRanking(Self().score(endpoints: endpoints, motion: motion, features: features,
+                                                                     headingCount: headings, scales: scales, field: field,
+                                                                     walkable: walkable, rooms: rooms)) : []
+        let status = !signalPresent ? "variation_blocked"
+            : (ranking.first.map { $0.errorUT <= maximumErrorUT } == true ? "ranked" : "no_match")
+        let candidates = ranking.map { candidate -> SequencePersistenceAudit.Candidate in
+            let offsets = poseOffsets(motion, angle: candidate.headingRad, scale: candidate.scale)
+            let bias = Self().residual(at: candidate.endpoint, offsets: offsets, features: features,
+                                       field: field, walkable: walkable, rooms: rooms)
+            var checks = [SequencePersistenceAudit.Check?](repeating: nil, count: checkpoints.count)
+            if let bias, let lastCheck = checkpoints.last {
+                let futureOffsets = poseOffsets(future.map { $0.position - last.position },
+                                                angle: candidate.headingRad, scale: candidate.scale)
+                var previous = candidate.endpoint
+                var sumSquared = 0.0
+                var scored = 0
+                for i in 0...lastCheck {
+                    let point = candidate.endpoint + futureOffsets[i]
+                    guard let mapped = field.sample(at: point)?.mean, mapped.vertical.isFinite, mapped.horizontal.isFinite,
+                          walkable?.isSegmentClear(from: previous, to: point) ?? true,
+                          !(rooms?.crossesWithoutDoor(from: previous, to: point) ?? false) else { break }
+                    previous = point
+                    guard let check = checkpoints.firstIndex(of: i) else { continue }
+                    let vertical = future[i].vertical - mapped.vertical - bias.verticalMean
+                    let horizontal = future[i].horizontal - mapped.horizontal - bias.horizontalMean
+                    sumSquared += vertical * vertical + horizontal * horizontal
+                    scored += 1
+                    checks[check] = .init(position: point, futureRMS: sqrt(sumSquared / (2 * Double(scored))))
+                }
+            }
+            return .init(endpoint: candidate.endpoint, headingRad: candidate.headingRad, scale: candidate.scale,
+                         prefixErrorUT: candidate.errorUT, checks: checks)
+        }
+        var winners: [Int?] = []
+        var margins: [Double?] = []
+        for checkpoint in checkpoints.indices {
+            let scored: [(rank: Int, error: Double)] = candidates.indices.compactMap { rank in
+                guard let check = candidates[rank].checks[checkpoint] else { return nil }
+                return (rank, check.futureRMS)
+            }
+            let sorted = scored.sorted { a, b in
+                a.error == b.error ? a.rank < b.rank : a.error < b.error
+            }
+            winners.append(sorted.first?.rank)
+            margins.append(sorted.count >= 2 ? sorted[1].error - sorted[0].error : nil)
+        }
+        let stable = winners.count == 2 && winners[0] == winners[1]
+            && margins.allSatisfy { ($0 ?? -.infinity) >= minimumMarginUT } ? winners[0] : nil
+        return .init(prefixStatus: status, checkpoints: checkpoints, candidates: candidates,
+                     winners: winners, marginsUT: margins, stableWinner: stable)
+    }
+}

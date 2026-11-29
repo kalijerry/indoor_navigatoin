@@ -145,6 +145,21 @@ do {
     let correlatedLikelihood = correlatedParameters()
     let mapData = try Data(contentsOf: URL(fileURLWithPath: mapPath))
     let map = try StoreDataLoader.loadMap(mapData)
+    if let input = arg("--sequence-persistence-in") {
+        guard !blindTrack, let output = arg("--sequence-persistence-out"),
+              let field = try StoreDataLoader.loadMagneticField(mapData) else {
+            print("--sequence-persistence-in requires --sequence-persistence-out and an offline map with magField")
+            exit(2)
+        }
+        let request = try JSONDecoder().decode(SequencePersistenceAudit.Request.self,
+                                              from: Data(contentsOf: URL(fileURLWithPath: input)))
+        let walkable = SessionEvaluator.walkable(map, rooms: cli.contains("--rooms"))
+        let result = try SequencePersistenceAudit.evaluate(request, field: field, walkable: walkable, rooms: walkable?.rooms)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(result).write(to: URL(fileURLWithPath: output), options: .atomic)
+        exit(0)
+    }
     if let input = arg("--sequence-offset-audit-in") {
         guard !blindTrack, let output = arg("--sequence-offset-audit-out"),
               let field = try StoreDataLoader.loadMagneticField(mapData) else {
