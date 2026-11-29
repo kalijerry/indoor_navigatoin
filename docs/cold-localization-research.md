@@ -218,3 +218,16 @@ python3 tools/lab/sequence_geometry_audit.py --work "$WORK" \
 | --- | --- |
 | `ilc-imu-sequence-geometry-audit.json` | `bd5ae524579803a90caaccd22c19db78da88e9888511f488da9f34feb1520f04` |
 | `ilc-imu-sequence-geometry-audit-raw.json` | `81916c9c046f6779a97db4aeca63a73fe67ac450f4c102e492725f0463bb4413` |
+
+## 公开 ILC 的地板多边形并集
+
+程序提交 `92034b1f0dedcbafeb65970e10fac8c20ed1c828` 将 Lab 的 `public/ilc-imu` 改用地板多边形并集进行通行检查。办公室继续使用原房间与门约束。历史 ILC 对照可用 `--legacy-ilc-rooms` 复现。上面的几何诊断命令加 `--geometry union`，在同一 release 构建和数据版本上复核这次改动。
+
+三个独立会话的离线请求和全部 27,005 个端点次序逐项一致。三条原位参考路径从 0/3 可通行变为 3/3，原来的 1、1、6 段无门跨房间判定全部消失，磁残差一致。通过生产变化量门限的唯一窗口，其惯导路径的可评分端点数由 20,148 增至 26,962。以并集为准，同相位参考形状把 1 m 内最优残差从 6.217 降至 4.382 µT，排名 26,122→22,550。3 m 内残差 3.359→2.505 µT，排名 10,689→3,428。两种路径的 1 m、3 m 内前五命中仍均为 0/1。另两条未通过变化量门限的窗口只作诊断，所有路径对照的 3 m 内前五命中均为 0/2。
+
+本地 release 二进制 SHA-256 为 `d0963fb0c978de67ee8db917890e897dead658b0a7b029042fe78a8671c944c2`。
+
+| 本地结果文件 | SHA-256 |
+| --- | --- |
+| `ilc-imu-sequence-geometry-union-audit.json` | `aa13930cc95d8c32d6703c3ace168803b8f12e80c95cb7053b051888e053ea4a` |
+| `ilc-imu-sequence-geometry-union-audit-raw.json` | `521d7c91f891df28b089650da642c56ed9894a2e1e5c5d2e7848f51fa987db30` |
