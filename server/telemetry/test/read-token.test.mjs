@@ -5,7 +5,8 @@ import vm from "node:vm";
 
 const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
 const code = src.slice(src.indexOf("function sameToken("), src.indexOf("const safeName"));
-const { authorize, readAllowed } = vm.runInNewContext(code + "({ authorize, readAllowed })", { Object });
+const { authorize, readAllowed, devAllowed, devSessionNames, devView } = vm.runInNewContext(
+  code + "({ authorize, readAllowed, devAllowed, devSessionNames, devView })", { Object, String, Set, JSON });
 
 const env = { TOKEN: "main-token-0123456789", READ_TOKEN_AGENT: "agent-token-0123456789", READ_TOKEN_SHORT: "short", OTHER: "x" };
 const req = (tok, method = "GET", path = "/api/sessions") => {
@@ -46,4 +47,33 @@ test("read token only allows GET on data APIs", () => {
   assert.ok(!ok("GET", "/ws"));
   assert.ok(!ok("GET", "/api/builds"));
   assert.ok(!ok("GET", "/api/builds/x.ipa"));
+});
+
+test("read token listed in DEV_ONLY_READ_TOKENS becomes dev-only", () => {
+  const e = { ...env, READ_TOKEN_OTHER: "other-token-0123456789", DEV_ONLY_READ_TOKENS: " AGENT , X" };
+  assert.equal(role("agent-token-0123456789", e), "dev");
+  assert.equal(role("other-token-0123456789", e), "read");
+  assert.equal(role("main-token-0123456789", e), "full");
+});
+
+test("dev token only reaches sessions, map geometry and the dataset manifest", () => {
+  const ok = (m, p) => devAllowed({ method: m }, p);
+  assert.ok(ok("GET", "/api/sessions"));
+  assert.ok(ok("GET", "/api/sessions/a.zip"));
+  assert.ok(ok("GET", "/api/maps/office"));
+  assert.ok(ok("GET", "/api/datasets"));
+  assert.ok(!ok("PUT", "/api/datasets"));
+  for (const p of ["/api/packages", "/api/packages/office", "/api/segments/office", "/api/logs", "/api/reports",
+                   "/api/config/exclude", "/api/builds", "/ws", "/"]) assert.ok(!ok("GET", p), p);
+});
+
+test("dev session set comes from manifest; holdout names hidden in dev view", () => {
+  const m = { sets: { dev: [{ name: "a" }, "b.zip"], holdout: [{ name: "h1" }, { name: "h2" }] }, excluded: [{ name: "x" }] };
+  assert.equal([...devSessionNames(m)].sort().join(","), "a,b");
+  assert.equal(devSessionNames(null).size, 0);
+  const v = devView(m);
+  assert.equal(JSON.stringify(v.sets.holdout), JSON.stringify({ sealed: true, count: 2 }));
+  assert.equal(v.excluded, undefined);
+  assert.ok(!JSON.stringify(v).includes("h1"));
+  assert.equal(m.sets.holdout.length, 2); // 原清单不被改
 });

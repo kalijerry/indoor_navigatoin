@@ -1,0 +1,938 @@
+{
+ "version": 1,
+ "id": "office-v1",
+ "created": "2026-11-29",
+ "status": "proposed",
+ "map": {
+  "map_id": "room_20261109_140938",
+  "name": "办公室",
+  "floor_plan": "GET /api/maps/room_20261109_140938",
+  "note": "云端地图包（/api/packages）里的磁场用到了封存集的 ios_survey_20261126_170144；开发时请只用开发集的建图会话自己建图"
+ },
+ "reference_types": {
+  "survey_anchor_registered": "arkit_pose.csv（与 imu.csv / mag_raw.csv 同一 epoch 毫秒时钟）+ anchors.csv 起点点击和朝向 → 地图坐标（meta.arkit_frame：map = pRef + R(phi)(a − aRef)，a = (x, z) cm），再按 registration_segments 逐段刚体修正：p' = pivot + R(rotDeg)(p − pivot) + (dx, dy)，单位 cm。arkit_time_shift_s 不为 0 时，arkit_pose.csv 的 t_ms 要加上这么多秒才和 IMU 对齐（App 早于 PR #68 时手机休眠导致 ARKit 时钟滞后）（参考实现 HPASSKit SurveySessionLoader.poseClockOffsetMs）。绝对真值；配准后误差估计在 0.5 m 量级（没逐条核实）。",
+  "survey_anchor_only": "同上但没有云端配准，可信度低。",
+  "arkit_relative": "arkit_pose.csv 只在 ARKit 自己的坐标系里（起点 = 原点），没有到地图的变换：只能做二维刚体对齐后的相对误差（tools/collection_eval.py 的 err_rms_m 口径），对齐会吃掉整体平移旋转，结果偏乐观。",
+  "visual_review_absolute": "review.csv 的 truth_x_cm/truth_y_cm 是视觉重定位后的地图绝对位置（逐 0.2 s），不用对齐。"
+ },
+ "sets": {
+  "dev": [
+   {
+    "name": "ios_survey_20261112_140007",
+    "file": "ios_survey_20261112_140007.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "survey",
+    "app_version": "0.1.21",
+    "duration_s": 65,
+    "arkit_s": 65,
+    "arkit_path_m": 49.2,
+    "arkit_tracking_normal": 0.99,
+    "camera_on": false,
+    "mag_calibration": null,
+    "reference": "survey_anchor_registered",
+    "arkit_time_shift_s": 0.0,
+    "registration_segments": [
+     {
+      "t0Ms": 1794492013915,
+      "t1Ms": 1794492024819,
+      "dx": -28.12,
+      "dy": 23.44,
+      "rotDeg": 2.812,
+      "pivotX": 1324.0,
+      "pivotY": 189.9,
+      "grade": "yellow",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794492024819,
+      "t1Ms": 1794492036624,
+      "dx": -28.12,
+      "dy": 23.44,
+      "rotDeg": 2.812,
+      "pivotX": 1324.0,
+      "pivotY": 189.9,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794492036624,
+      "t1Ms": 1794492048829,
+      "dx": -28.12,
+      "dy": 23.44,
+      "rotDeg": 2.812,
+      "pivotX": 1324.0,
+      "pivotY": 189.9,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794492048829,
+      "t1Ms": 1794492060233,
+      "dx": -28.12,
+      "dy": 23.44,
+      "rotDeg": 2.812,
+      "pivotX": 1324.0,
+      "pivotY": 189.9,
+      "grade": "yellow",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794492060233,
+      "t1Ms": 1794492073239,
+      "dx": -28.12,
+      "dy": 23.44,
+      "rotDeg": 2.812,
+      "pivotX": 1324.0,
+      "pivotY": 189.9,
+      "grade": "green",
+      "deleted": false
+     }
+    ]
+   },
+   {
+    "name": "ios_survey_20261112_143112",
+    "file": "ios_survey_20261112_143112.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "survey",
+    "app_version": "0.1.22",
+    "duration_s": 62,
+    "arkit_s": 61,
+    "arkit_path_m": 23.0,
+    "arkit_tracking_normal": 0.98,
+    "camera_on": false,
+    "mag_calibration": null,
+    "reference": "survey_anchor_registered",
+    "arkit_time_shift_s": 18.8,
+    "registration_segments": [
+     {
+      "t0Ms": 1794493876765,
+      "t1Ms": 1794493888769,
+      "dx": 0,
+      "dy": 23.44,
+      "rotDeg": -1.938,
+      "pivotX": 1292.2,
+      "pivotY": 179.6,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794493888769,
+      "t1Ms": 1794493894672,
+      "dx": 0,
+      "dy": 23.44,
+      "rotDeg": -1.938,
+      "pivotX": 1292.2,
+      "pivotY": 179.6,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794493894672,
+      "t1Ms": 1794493918681,
+      "dx": 0,
+      "dy": 23.44,
+      "rotDeg": -1.938,
+      "pivotX": 1292.2,
+      "pivotY": 179.6,
+      "grade": "gray",
+      "deleted": false
+     }
+    ]
+   },
+   {
+    "name": "ios_survey_20261112_143219",
+    "file": "ios_survey_20261112_143219.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "survey",
+    "app_version": "0.1.22",
+    "duration_s": 37,
+    "arkit_s": 36,
+    "arkit_path_m": 18.5,
+    "arkit_tracking_normal": 0.96,
+    "camera_on": false,
+    "mag_calibration": null,
+    "reference": "survey_anchor_registered",
+    "arkit_time_shift_s": 18.8,
+    "registration_segments": [
+     {
+      "t0Ms": 1794493945515,
+      "t1Ms": 1794493975760,
+      "dx": 70.31,
+      "dy": 26.56,
+      "rotDeg": -4.625,
+      "pivotX": 685.7,
+      "pivotY": 203.5,
+      "grade": "green",
+      "deleted": false
+     }
+    ]
+   },
+   {
+    "name": "ios_survey_20261112_150139",
+    "file": "ios_survey_20261112_150139.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "survey",
+    "app_version": "0.1.23",
+    "duration_s": 62,
+    "arkit_s": 61,
+    "arkit_path_m": 29.9,
+    "arkit_tracking_normal": 0.98,
+    "camera_on": false,
+    "mag_calibration": null,
+    "reference": "survey_anchor_registered",
+    "arkit_time_shift_s": 47.6,
+    "registration_segments": [
+     {
+      "t0Ms": 1794495704331,
+      "t1Ms": 1794495724272,
+      "dx": -21.88,
+      "dy": 37.5,
+      "rotDeg": 1.562,
+      "pivotX": 1354.1,
+      "pivotY": 180.8,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794495724272,
+      "t1Ms": 1794495748882,
+      "dx": -21.88,
+      "dy": 37.5,
+      "rotDeg": 1.562,
+      "pivotX": 1354.1,
+      "pivotY": 180.8,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794495748882,
+      "t1Ms": 1794495760587,
+      "dx": -21.88,
+      "dy": 37.5,
+      "rotDeg": 1.562,
+      "pivotX": 1354.1,
+      "pivotY": 180.8,
+      "grade": "gray",
+      "deleted": false
+     }
+    ]
+   },
+   {
+    "name": "ios_survey_20261112_153025",
+    "file": "ios_survey_20261112_153025.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "survey",
+    "app_version": "0.1.24",
+    "duration_s": 57,
+    "arkit_s": 56,
+    "arkit_path_m": 23.2,
+    "arkit_tracking_normal": 0.98,
+    "camera_on": false,
+    "mag_calibration": null,
+    "reference": "survey_anchor_registered",
+    "arkit_time_shift_s": 0.0,
+    "registration_segments": [
+     {
+      "t0Ms": 1794497433196,
+      "t1Ms": 1794497465242,
+      "dx": 0,
+      "dy": 0,
+      "rotDeg": 0,
+      "pivotX": 0,
+      "pivotY": 0,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794497465242,
+      "t1Ms": 1794497482149,
+      "dx": 0,
+      "dy": 0,
+      "rotDeg": 0,
+      "pivotX": 0,
+      "pivotY": 0,
+      "grade": "green",
+      "deleted": false
+     }
+    ]
+   },
+   {
+    "name": "ios_survey_20261112_153129",
+    "file": "ios_survey_20261112_153129.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "survey",
+    "app_version": "0.1.24",
+    "duration_s": 62,
+    "arkit_s": 61,
+    "arkit_path_m": 43.0,
+    "arkit_tracking_normal": 0.98,
+    "camera_on": false,
+    "mag_calibration": null,
+    "reference": "survey_anchor_registered",
+    "arkit_time_shift_s": 0.0,
+    "registration_segments": [
+     {
+      "t0Ms": 1794497494860,
+      "t1Ms": 1794497514067,
+      "dx": 18.75,
+      "dy": 0,
+      "rotDeg": 3.375,
+      "pivotX": 715.1,
+      "pivotY": 2280.5,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794497514067,
+      "t1Ms": 1794497524572,
+      "dx": 18.75,
+      "dy": 0,
+      "rotDeg": 3.375,
+      "pivotX": 715.1,
+      "pivotY": 2280.5,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794497524572,
+      "t1Ms": 1794497536576,
+      "dx": 18.75,
+      "dy": 0,
+      "rotDeg": 3.375,
+      "pivotX": 715.1,
+      "pivotY": 2280.5,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794497536576,
+      "t1Ms": 1794497551882,
+      "dx": 18.75,
+      "dy": 0,
+      "rotDeg": 3.375,
+      "pivotX": 715.1,
+      "pivotY": 2280.5,
+      "grade": "green",
+      "deleted": false
+     }
+    ]
+   },
+   {
+    "name": "ios_survey_20261112_153256",
+    "file": "ios_survey_20261112_153256.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "survey",
+    "app_version": "0.1.24",
+    "duration_s": 52,
+    "arkit_s": 52,
+    "arkit_path_m": 42.4,
+    "arkit_tracking_normal": 0.98,
+    "camera_on": false,
+    "mag_calibration": null,
+    "reference": "survey_anchor_registered",
+    "arkit_time_shift_s": 0.0,
+    "registration_segments": [
+     {
+      "t0Ms": 1794497580645,
+      "t1Ms": 1794497596152,
+      "dx": 35.94,
+      "dy": 23.44,
+      "rotDeg": 2.812,
+      "pivotX": 808.1,
+      "pivotY": 2281.9,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794497596152,
+      "t1Ms": 1794497606456,
+      "dx": 35.94,
+      "dy": 23.44,
+      "rotDeg": 2.812,
+      "pivotX": 808.1,
+      "pivotY": 2281.9,
+      "grade": "green",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794497606456,
+      "t1Ms": 1794497617560,
+      "dx": 35.94,
+      "dy": 23.44,
+      "rotDeg": 2.812,
+      "pivotX": 808.1,
+      "pivotY": 2281.9,
+      "grade": "yellow",
+      "deleted": false
+     },
+     {
+      "t0Ms": 1794497617560,
+      "t1Ms": 1794497628965,
+      "dx": 35.94,
+      "dy": 23.44,
+      "rotDeg": 2.812,
+      "pivotX": 808.1,
+      "pivotY": 2281.9,
+      "grade": "yellow",
+      "deleted": false
+     }
+    ]
+   },
+   {
+    "name": "ios_survey_20261112_135825",
+    "file": "ios_survey_20261112_135825.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "survey",
+    "app_version": "0.1.21",
+    "duration_s": 49,
+    "arkit_s": 49,
+    "arkit_path_m": 22.7,
+    "arkit_tracking_normal": 0.98,
+    "camera_on": false,
+    "mag_calibration": null,
+    "reference": "survey_anchor_only",
+    "note": "云端建图拒收（轨迹不可信：5 段里 3 段对不上），没有配准；只当 PDR/磁场原始数据用，不要当真值",
+    "arkit_time_shift_s": null
+   },
+   {
+    "name": "mag_20261112_110801_files",
+    "file": "mag_20261112_110801_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "1.0",
+    "duration_s": 19,
+    "arkit_s": 13,
+    "arkit_path_m": 13.0,
+    "arkit_tracking_normal": 0.92,
+    "camera_on": true,
+    "mag_calibration": "ios",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_110821_files",
+    "file": "mag_20261112_110821_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "1.0",
+    "duration_s": 13,
+    "arkit_s": 8,
+    "arkit_path_m": 6.1,
+    "arkit_tracking_normal": 0.89,
+    "camera_on": true,
+    "mag_calibration": "ios",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_110907_files",
+    "file": "mag_20261112_110907_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "1.0",
+    "duration_s": 34,
+    "arkit_s": 29,
+    "arkit_path_m": 25.8,
+    "arkit_tracking_normal": 0.96,
+    "camera_on": true,
+    "mag_calibration": "ios",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_110947_files",
+    "file": "mag_20261112_110947_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "1.0",
+    "duration_s": 13,
+    "arkit_s": 8,
+    "arkit_path_m": 7.4,
+    "arkit_tracking_normal": 0.87,
+    "camera_on": true,
+    "mag_calibration": "ios",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_120244_files",
+    "file": "mag_20261112_120244_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "1.0",
+    "duration_s": 18,
+    "arkit_s": 12,
+    "arkit_path_m": 12.2,
+    "arkit_tracking_normal": 0.93,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:rejected",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_120303_files",
+    "file": "mag_20261112_120303_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "1.0",
+    "duration_s": 15,
+    "arkit_s": 10,
+    "arkit_path_m": 8.2,
+    "arkit_tracking_normal": 0.91,
+    "camera_on": true,
+    "mag_calibration": "ios",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_135919_files",
+    "file": "mag_20261112_135919_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.21",
+    "duration_s": 21,
+    "arkit_s": 16,
+    "arkit_path_m": 10.3,
+    "arkit_tracking_normal": 0.95,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_140119_files",
+    "file": "mag_20261112_140119_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.21",
+    "duration_s": 14,
+    "arkit_s": 9,
+    "arkit_path_m": 8.8,
+    "arkit_tracking_normal": 0.91,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_140206_files",
+    "file": "mag_20261112_140206_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.21",
+    "duration_s": 36,
+    "arkit_s": 23,
+    "arkit_path_m": 19.8,
+    "arkit_tracking_normal": 0.96,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_142738_files",
+    "file": "mag_20261112_142738_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.22",
+    "duration_s": 19,
+    "arkit_s": 14,
+    "arkit_path_m": 13.9,
+    "arkit_tracking_normal": 0.93,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_142758_files",
+    "file": "mag_20261112_142758_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.22",
+    "duration_s": 20,
+    "arkit_s": 10,
+    "arkit_path_m": 4.1,
+    "arkit_tracking_normal": 0.92,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_142822_files",
+    "file": "mag_20261112_142822_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.22",
+    "duration_s": 36,
+    "arkit_s": 11,
+    "arkit_path_m": 3.5,
+    "arkit_tracking_normal": 0.94,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative",
+    "note": "App 早于 PR #68，ARKit 时钟没逐帧对齐，可能偏几秒，先核对再用"
+   },
+   {
+    "name": "mag_20261112_152212_files",
+    "file": "mag_20261112_152212_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.24",
+    "duration_s": 43,
+    "arkit_s": 33,
+    "arkit_path_m": 31.4,
+    "arkit_tracking_normal": 0.97,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_153352_files",
+    "file": "mag_20261112_153352_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.24",
+    "duration_s": 21,
+    "arkit_s": 15,
+    "arkit_path_m": 14.0,
+    "arkit_tracking_normal": 0.93,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_154427_files",
+    "file": "mag_20261112_154427_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.24",
+    "duration_s": 15,
+    "arkit_s": 9,
+    "arkit_path_m": 8.0,
+    "arkit_tracking_normal": 0.9,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_154442_files",
+    "file": "mag_20261112_154442_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.24",
+    "duration_s": 32,
+    "arkit_s": 26,
+    "arkit_path_m": 22.2,
+    "arkit_tracking_normal": 0.97,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_165249_files",
+    "file": "mag_20261112_165249_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.24",
+    "duration_s": 69,
+    "arkit_s": 64,
+    "arkit_path_m": 64.4,
+    "arkit_tracking_normal": 0.99,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   }
+  ],
+  "holdout": [
+   {
+    "name": "ios_survey_20261126_170144",
+    "file": "ios_survey_20261126_170144.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "survey",
+    "app_version": "0.1.38",
+    "duration_s": 74,
+    "arkit_s": 73,
+    "arkit_path_m": 65.4,
+    "arkit_tracking_normal": 0.99,
+    "camera_on": false,
+    "mag_calibration": "calibrated",
+    "reference": "survey_anchor_registered"
+   },
+   {
+    "name": "mag_20261126_170302_files",
+    "file": "mag_20261126_170302_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.38",
+    "duration_s": 64,
+    "arkit_s": 47,
+    "arkit_path_m": 30.8,
+    "arkit_tracking_normal": 0.74,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "visual_review_absolute"
+   },
+   {
+    "name": "mag_20261112_170809_files",
+    "file": "mag_20261112_170809_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.27",
+    "duration_s": 23,
+    "arkit_s": 16,
+    "arkit_path_m": 14.9,
+    "arkit_tracking_normal": 0.94,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_170832_files",
+    "file": "mag_20261112_170832_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.27",
+    "duration_s": 54,
+    "arkit_s": 41,
+    "arkit_path_m": 32.7,
+    "arkit_tracking_normal": 0.98,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_171016_files",
+    "file": "mag_20261112_171016_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.27",
+    "duration_s": 25,
+    "arkit_s": 19,
+    "arkit_path_m": 16.3,
+    "arkit_tracking_normal": 0.95,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_171041_files",
+    "file": "mag_20261112_171041_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.27",
+    "duration_s": 18,
+    "arkit_s": 6,
+    "arkit_path_m": 4.7,
+    "arkit_tracking_normal": 0.87,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_171549_files",
+    "file": "mag_20261112_171549_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.27",
+    "duration_s": 55,
+    "arkit_s": 43,
+    "arkit_path_m": 41.9,
+    "arkit_tracking_normal": 0.98,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_174001_files",
+    "file": "mag_20261112_174001_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.27",
+    "duration_s": 12,
+    "arkit_s": 7,
+    "arkit_path_m": 5.5,
+    "arkit_tracking_normal": 0.85,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_174038_files",
+    "file": "mag_20261112_174038_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.27",
+    "duration_s": 27,
+    "arkit_s": 22,
+    "arkit_path_m": 16.6,
+    "arkit_tracking_normal": 0.96,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   },
+   {
+    "name": "mag_20261112_175918_files",
+    "file": "mag_20261112_175918_files.zip",
+    "map_id": "room_20261109_140938",
+    "kind": "live",
+    "app_version": "0.1.28",
+    "duration_s": 53,
+    "arkit_s": 43,
+    "arkit_path_m": 33.1,
+    "arkit_tracking_normal": 0.96,
+    "camera_on": true,
+    "mag_calibration": "app_hard_iron:learned",
+    "reference": "arkit_relative"
+   }
+  ]
+ },
+ "excluded": [
+  {
+   "name": "ios_survey_20261109_141104",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "ios_survey_20261109_141321",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "ios_survey_20261109_141403",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "ios_survey_20261109_152146",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_141313_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_141650_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_145950_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_150116_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_151236_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_151309_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_152430_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_153306_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_155709_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_161512_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_161801_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_161846_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_161905_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261109_183552_files",
+   "reason": "11/9 采集时手机带磁性配件（硬铁偏置差约 190 µT），磁场不可用"
+  },
+  {
+   "name": "mag_20261111_181229_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  },
+  {
+   "name": "mag_20261112_135942_files",
+   "reason": "ARKit 路程太短（<3 m），没有评估价值"
+  },
+  {
+   "name": "mag_20261112_140004_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  },
+  {
+   "name": "mag_20261112_142730_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  },
+  {
+   "name": "mag_20261112_143005_files",
+   "reason": "ARKit 时钟滞后约 19 s 且没有锚点可修"
+  },
+  {
+   "name": "mag_20261112_143016_files",
+   "reason": "ARKit 时钟滞后约 19 s 且没有锚点可修"
+  },
+  {
+   "name": "mag_20261112_152009_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  },
+  {
+   "name": "mag_20261112_171004_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  },
+  {
+   "name": "mag_20261112_174025_files",
+   "reason": "ARKit 路程太短（<3 m），没有评估价值"
+  },
+  {
+   "name": "mag_20261112_174107_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  },
+  {
+   "name": "mag_20261112_174128_files",
+   "reason": "ARKit 路程太短（<3 m），没有评估价值"
+  },
+  {
+   "name": "mag_20261112_175851_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  },
+  {
+   "name": "mag_20261112_175852_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  },
+  {
+   "name": "mag_20261126_170112_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  },
+  {
+   "name": "mag_20261127_172459_files",
+   "reason": "ARKit 几乎没正常跟踪"
+  },
+  {
+   "name": "mag_20261127_172524_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  },
+  {
+   "name": "mag_20261127_172542_files",
+   "reason": "没有 ARKit 位姿，没有参考轨迹"
+  }
+ ],
+ "rules": [
+  "开发、调参、看图只用 dev。",
+  "holdout 只在定版后由 Jerry 跑一次评估，结果只给汇总数字。",
+  "map 的建图会话只能来自 dev 的 survey。"
+ ]
+}
