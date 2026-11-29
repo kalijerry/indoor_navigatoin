@@ -11,6 +11,8 @@ import HPASSKit
 //   --start-heading truth|unknown 已知起点（--oracle-start）的起步朝向：真值前 1.5 m 方向（默认）/ 整圆撒开
 //   --track-out track.csv         每个运动节拍一行估计 + 参考（tools/lab/office_metrics.py 用）
 //   --sequence-audit-out audit.json  盲测首个就绪地磁窗口的限额检索和离线穷举
+//   --sequence-audit-field-out field.json  审计专用的全精度地磁图
+//   --sequence-geometry-in windows.json --sequence-geometry-out scores.json  离线形状对照，地图须含 magField
 //   --carry-motion                pdr-imu 时打开携带无关的运动模型 + 粒子按携带模式重撒 + 步长 K 在线标定（App 同一套接法）
 //   --stationary-freeze           pdr-imu 时打开静止冻结（惯导说没在动就算静止；办公室坐着不动用，配合 --rooms）
 //   --dr-dump dr.csv              诊断：只对 --test 跑纯计步推算（起点 / 朝向取参考轨迹），逐拍写 CSV，给 tools/bench/dr_decompose.py 拆误差
@@ -114,7 +116,23 @@ guard let mapPath = arg("--map") else {
 }
 do {
     let correlatedLikelihood = correlatedParameters()
-    let map = try StoreDataLoader.loadMap(Data(contentsOf: URL(fileURLWithPath: mapPath)))
+    let mapData = try Data(contentsOf: URL(fileURLWithPath: mapPath))
+    let map = try StoreDataLoader.loadMap(mapData)
+    if let input = arg("--sequence-geometry-in") {
+        guard !blindTrack, let output = arg("--sequence-geometry-out"),
+              let field = try StoreDataLoader.loadMagneticField(mapData) else {
+            print("--sequence-geometry-in requires --sequence-geometry-out and an offline map with magField")
+            exit(2)
+        }
+        let request = try JSONDecoder().decode(SequenceGeometryAudit.Request.self,
+                                              from: Data(contentsOf: URL(fileURLWithPath: input)))
+        let walkable = SessionEvaluator.walkable(map, rooms: true)
+        let results = try SequenceGeometryAudit.evaluate(request, field: field, walkable: walkable, rooms: walkable?.rooms)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(results).write(to: URL(fileURLWithPath: output), options: .atomic)
+        exit(0)
+    }
     if let path = arg("--reference-out") {
         let sessions = list(arg("--test"))
         guard !blindTrack, !sessions.isEmpty else { print("--reference-out requires --test sessions"); exit(2) }
@@ -219,6 +237,10 @@ do {
     // 诊断：把建好的磁场图（magField 节点）写出来
     if let fp = arg("--field-out") {
         try JSONSerialization.data(withJSONObject: field.jsonObject()).write(to: URL(fileURLWithPath: fp))
+    }
+    if let fp = arg("--sequence-audit-field-out"), sequenceAuditOut != nil {
+        try JSONSerialization.data(withJSONObject: SequenceGeometryAudit.fieldObject(field), options: [.sortedKeys])
+            .write(to: URL(fileURLWithPath: fp), options: .atomic)
     }
     // 诊断：只导出测试会话「实测特征 vs 地图在参考位置」的残差（每 50 cm 一条），不跑定位
     if let rp = arg("--residuals") {

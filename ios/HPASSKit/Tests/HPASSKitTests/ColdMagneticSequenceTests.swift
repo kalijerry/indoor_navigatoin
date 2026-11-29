@@ -225,6 +225,48 @@ final class ColdMagneticSequenceTests: XCTestCase {
         XCTAssertNil(sequence.audit(field: map, endpoints: [end, other], walkable: nil, rooms: nil))
     }
 
+    func testOfflineGeometryScoresTheSameFeaturesAndKeepsTheFlatGateVisible() throws {
+        let map = field()
+        let positions = (0...8).map { Point2(250 + Double($0) * 100, 50) }
+        let samples = try positions.enumerated().map { i, mapped -> SequenceRetrievalAudit.Sample in
+            let magnetic = try XCTUnwrap(map.sample(at: mapped)).mean
+            return .init(position: Point2(0, Double(i) * 100), distanceCm: Double(i) * 100,
+                         vertical: magnetic.vertical + 13, horizontal: magnetic.horizontal - 9,
+                         motionMs: Int64(i * 500 + 100), magneticMs: Int64(i * 500 + 80))
+        }
+        let flat = samples.map {
+            SequenceRetrievalAudit.Sample(position: $0.position, distanceCm: $0.distanceCm,
+                                          vertical: 30, horizontal: 26, motionMs: $0.motionMs, magneticMs: $0.magneticMs)
+        }
+        let request = SequenceGeometryAudit.Request(windows: [
+            .init(id: "signal", samples: samples, reference: positions,
+                  referenceInPDRFrame: samples.map(\.position), alignedPDR: positions),
+            .init(id: "flat", samples: flat, reference: positions,
+                  referenceInPDRFrame: flat.map(\.position), alignedPDR: positions)
+        ])
+        let results = try SequenceGeometryAudit.evaluate(request, field: map, walkable: nil, rooms: nil)
+        XCTAssertTrue(results[0].passesVariationGate)
+        XCTAssertEqual(results[0].nativeReference.supportedSamples, positions.count)
+        XCTAssertTrue(results[0].nativeReference.feasible)
+        XCTAssertEqual(try XCTUnwrap(results[0].nativeReference.centeredErrorUT), 0, accuracy: 0.001)
+        XCTAssertEqual(results[0].pdr.topFive.first, end)
+        XCTAssertEqual(results[0].referenceShape.topFive.first, end)
+        XCTAssertEqual(results[0].referenceShapeMapFrame.topFive.first, end)
+        XCTAssertEqual(results[0].referenceShape.errorsUT, results[0].pdr.errorsUT)
+        XCTAssertFalse(results[1].passesVariationGate)
+        XCTAssertGreaterThan(results[1].pdr.poses, 0)
+        XCTAssertEqual(results[1].pdr.poses, results[1].referenceShape.poses)
+    }
+
+    func testAuditFieldExportRetainsOriginalFeaturePrecision() throws {
+        let feature = MagneticFeature(total: 48.123456789, vertical: 31.765432189, horizontal: 29.012345678)
+        let map = MagneticFieldMap(widthCm: 100, heightCm: 100, cellCm: 100, cells: [feature], sigmas: [feature])
+        let defaultCells = try XCTUnwrap(map.jsonObject()["cells"] as? [[Double]])
+        XCTAssertEqual(defaultCells.first, [48.123, 31.765, 29.012])
+        let auditCells = try XCTUnwrap(SequenceGeometryAudit.fieldObject(map)["cells"] as? [[Double]])
+        XCTAssertEqual(auditCells.first, [feature.total, feature.vertical, feature.horizontal])
+    }
+
     func testBoundedLargeMapRetrievalRecallsTwoRemoteAliasesComparedWithExhaustive() {
         compareLargeMapRetrieval(cellOffset: 0, heading: 0)
     }

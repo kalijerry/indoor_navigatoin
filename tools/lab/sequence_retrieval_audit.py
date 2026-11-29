@@ -97,6 +97,28 @@ def frozen_trials(args, cohort, temp):
     }
 
 
+def capture(args, cohort, trials, temp, *, lossless_field=False):
+    audit_path, field_path = temp / "audit.json", temp / "field.json"
+    directories = []
+    for name, trial in sorted(trials.items()):
+        path = temp / name
+        replay.write_trial(trial, path)
+        directories.append(path)
+    replay.evaluator(args, [
+        "--map", str(cohort.map_path), "--build", ",".join(map(str, cohort.build)),
+        "--test", ",".join(map(str, directories)), "--map-build", "fusion",
+        "--blind-track", "--cold-sequence", "0", "--runs", "1",
+        "--sequence-audit-out", str(audit_path),
+        "--sequence-audit-field-out" if lossless_field else "--field-out", str(field_path),
+        *replay.BASIC_FLAGS,
+    ])
+    data = audit_path.read_bytes()
+    entries = {entry["session"]: entry for entry in json.loads(data)}
+    if entries.keys() != trials.keys():
+        raise ValueError("unexpected audit window set")
+    return entries, data, field_path
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True)
@@ -114,25 +136,9 @@ def main(argv=None):
     with TemporaryDirectory(prefix="hpass-public-sequence-audit-") as directory:
         temp = Path(directory)
         trials = frozen_trials(args, cohort, temp)
-        audit_path, field_path = temp / "audit.json", temp / "field.json"
         entries = {}
         if trials:
-            directories = []
-            for name, trial in sorted(trials.items()):
-                path = temp / name
-                replay.write_trial(trial, path)
-                directories.append(path)
-            replay.evaluator(args, [
-                "--map", str(cohort.map_path), "--build", ",".join(map(str, cohort.build)),
-                "--test", ",".join(map(str, directories)), "--map-build", "fusion",
-                "--blind-track", "--cold-sequence", "0", "--runs", "1",
-                "--sequence-audit-out", str(audit_path), "--field-out", str(field_path),
-                *replay.BASIC_FLAGS,
-            ])
-            data = audit_path.read_bytes()
-            entries = {entry["session"]: entry for entry in json.loads(data)}
-            if entries.keys() != trials.keys():
-                raise ValueError("unexpected audit window set")
+            entries, data, field_path = capture(args, cohort, trials, temp)
             if args.raw_out:
                 args.raw_out.write_bytes(data)
             supported = replay.coverage_sampler(field_path)

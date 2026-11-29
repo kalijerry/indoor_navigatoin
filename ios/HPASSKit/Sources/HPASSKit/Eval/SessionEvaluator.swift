@@ -413,6 +413,7 @@ public enum SessionEvaluator {
         }
         sh.localizer.coldSequenceDiagnostics = blindTrack && (resetAtMs == nil || sequenceRetrievalDiagnostics)
             && (onTrack != nil || onSequenceAudit != nil)
+        sh.captureSequenceObservationTimes = onSequenceAudit != nil
         sh.bleMap = ble
         sh.crossCheckEnabled = crossCheck
         // 真实计步：惯导引擎和 App 实时定位页同一份配置（FusionEngine.live，罗盘关）。

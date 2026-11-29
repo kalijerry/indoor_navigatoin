@@ -21,6 +21,7 @@ public final class ShadowLocalizer {
     private var lastRaw: (t: Int64, v: (Double, Double, Double))?
     private var latest: MagneticFeature?
     private(set) var lastSequenceSampleMs: Int64?
+    var captureSequenceObservationTimes = false
     /// 最近一次的磁场特征（诊断用：量读数和地图的残差）
     public var latestFeature: MagneticFeature? { latest }
     private var lastA: Point2?
@@ -226,6 +227,9 @@ public final class ShadowLocalizer {
                 fresh = false
             }
             e = localizer.step(delta: step, feature: latest, trust: 1, magneticReadingFresh: fresh)
+            if captureSequenceObservationTimes, fresh, let tMs, let sample = lastSequenceSampleMs {
+                localizer.stampSequenceObservation(motionMs: tMs, magneticMs: sample)
+            }
         }
         estimate = e
         estimateA = a

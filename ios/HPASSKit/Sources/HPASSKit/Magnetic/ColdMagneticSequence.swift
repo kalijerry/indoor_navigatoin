@@ -2,6 +2,15 @@ import Foundation
 import Dispatch
 
 public struct SequenceRetrievalAudit: Encodable {
+    public struct Sample: Codable {
+        public let position: Point2
+        public let distanceCm: Double
+        public let vertical: Double
+        public let horizontal: Double
+        public let motionMs: Int64
+        public let magneticMs: Int64
+    }
+
     public struct Arm: Encodable {
         public let status: String
         public let method: String
@@ -14,6 +23,7 @@ public struct SequenceRetrievalAudit: Encodable {
 
     public let distanceCm: Double
     public let observations: Int
+    public let samples: [Sample]
     public let mappedEndpoints: [Point2]
     public let bounded: Arm
     public let exhaustive: Arm
@@ -50,6 +60,7 @@ struct ColdMagneticSequence {
         let distanceCm: Double
         let position: Point2
         let feature: MagneticFeature
+        var timing: (motionMs: Int64, magneticMs: Int64)?
     }
 
     private static let spacingCm = 80.0
@@ -87,6 +98,12 @@ struct ColdMagneticSequence {
         / (ColdMagneticSequence.headings * ColdMagneticSequence.scales.count)
     var currentDistanceCm: Double { distanceCm }
 
+    mutating func stampObservation(motionMs: Int64, magneticMs: Int64) {
+        guard let index = observations.indices.last, observations[index].distanceCm == distanceCm,
+              observations[index].timing == nil else { return }
+        observations[index].timing = (motionMs, magneticMs)
+    }
+
     private var readyDistanceCm: Double? {
         guard let first = observations.first, let last = observations.last,
               last.distanceCm - first.distanceCm >= Self.minimumSpanCm,
@@ -116,7 +133,13 @@ struct ColdMagneticSequence {
                          errorsUT: snapshot.auditScores.map { $0.errorUT.isFinite ? $0.errorUT : nil },
                          topFive: snapshot.ranked.map(\.endpoint))
         }
-        return SequenceRetrievalAudit(distanceCm: readyDistanceCm, observations: observations.count, mappedEndpoints: endpoints,
+        let samples = observations.compactMap { observation -> SequenceRetrievalAudit.Sample? in
+            guard let timing = observation.timing else { return nil }
+            return .init(position: observation.position, distanceCm: observation.distanceCm, vertical: observation.feature.vertical,
+                         horizontal: observation.feature.horizontal, motionMs: timing.motionMs, magneticMs: timing.magneticMs)
+        }
+        return SequenceRetrievalAudit(distanceCm: readyDistanceCm, observations: observations.count, samples: samples,
+                                      mappedEndpoints: endpoints,
                                       bounded: evaluate(exhaustive: false), exhaustive: evaluate(exhaustive: true))
     }
 
@@ -194,7 +217,8 @@ struct ColdMagneticSequence {
             }
     }
 
-    private mutating func search(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?, rooms: RoomGraph?) -> Point2? {
+    private mutating func search(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?, rooms: RoomGraph?,
+                                 ignoreVariationGate: Bool = false) -> Point2? {
         ranked = []
         if captureAuditScores { auditScores = [] }
         searchedPoses = 0
@@ -209,9 +233,7 @@ struct ColdMagneticSequence {
 
         let motion = observations.reversed().map { $0.position - last.position }
         let features = observations.reversed().map(\.feature)
-        var variation = CenteredError()
-        for f in features { variation.add(vertical: f.vertical, horizontal: f.horizontal) }
-        guard variation.rms >= Self.minimumVariationUT else { return nil }
+        guard ignoreVariationGate || Self.variation(features) >= Self.minimumVariationUT else { return nil }
 
         let exactEndpoints: [Point2]
         if needsCoarseSearch {
@@ -366,5 +388,132 @@ struct ColdMagneticSequence {
         }
 
         var rms: Double { sqrt(max(0, sumOfSquares) / (2 * count)) }
+    }
+
+    private static func variation(_ features: [MagneticFeature]) -> Double {
+        var variation = CenteredError()
+        for feature in features { variation.add(vertical: feature.vertical, horizontal: feature.horizontal) }
+        return variation.rms
+    }
+}
+
+public struct SequenceGeometryAudit {
+    public struct Window: Decodable {
+        let id: String
+        let samples: [SequenceRetrievalAudit.Sample]
+        let reference: [Point2]
+        let referenceInPDRFrame: [Point2]
+        let alignedPDR: [Point2]
+    }
+
+    public struct Request: Decodable {
+        let windows: [Window]
+    }
+
+    public struct PathScore: Encodable {
+        public let supportedSamples: Int
+        public let walkableSamples: Int
+        public let blockedSegments: Int
+        public let doorlessRoomCrossings: Int
+        public let centeredErrorUT: Double?
+        public let feasible: Bool
+    }
+
+    public struct Result: Encodable {
+        public let id: String
+        public let variationUT: Double
+        public let passesVariationGate: Bool
+        public let pdr: SequenceRetrievalAudit.Arm
+        public let referenceShape: SequenceRetrievalAudit.Arm
+        public let referenceShapeMapFrame: SequenceRetrievalAudit.Arm
+        public let translatedReference: SequenceRetrievalAudit.Arm
+        public let nativeReference: PathScore
+        public let alignedPDR: PathScore
+    }
+
+    public enum InputError: Error { case invalidWindow(String) }
+
+    public static func fieldObject(_ field: MagneticFieldMap) -> [String: Any] {
+        func features(_ values: [MagneticFeature?]) -> [Any] {
+            values.map { value -> Any in
+                guard let value else { return NSNull() }
+                return [value.total, value.vertical, value.horizontal]
+            }
+        }
+        return ["cellCm": field.cellCm, "cols": field.cols, "rows": field.rows,
+                "cells": features(field.cells), "sigma": features(field.sigmas)]
+    }
+
+    public static func evaluate(_ request: Request, field: MagneticFieldMap,
+                                walkable: WalkableMap?, rooms: RoomGraph?) throws -> [Result] {
+        let endpoints = MagneticLocalizer.mappedCells(field: field, walkable: walkable)
+        return try request.windows.map { window in
+            guard let truth = window.reference.last, (2...11).contains(window.samples.count),
+                  window.reference.count == window.samples.count, window.alignedPDR.count == window.samples.count,
+                  window.referenceInPDRFrame.count == window.samples.count,
+                  window.samples.allSatisfy({ $0.distanceCm.isFinite && $0.vertical.isFinite && $0.horizontal.isFinite }),
+                  (window.reference + window.referenceInPDRFrame + window.alignedPDR + window.samples.map(\.position)).allSatisfy({
+                      $0.x.isFinite && $0.y.isFinite
+                  }) else { throw InputError.invalidWindow(window.id) }
+            let nearby = endpoints.filter { $0.distance(to: truth) <= 300 }
+            return ColdMagneticSequence.compareGeometry(window, field: field, endpoints: endpoints, nearby: nearby,
+                                                       walkable: walkable, rooms: rooms)
+        }
+    }
+}
+
+extension ColdMagneticSequence {
+    fileprivate static func compareGeometry(_ window: SequenceGeometryAudit.Window, field: MagneticFieldMap,
+                                            endpoints: [Point2], nearby: [Point2], walkable: WalkableMap?,
+                                            rooms: RoomGraph?) -> SequenceGeometryAudit.Result {
+        let pdr = window.samples.map(\.position)
+        let features = window.samples.map { MagneticFeature(total: 0, vertical: $0.vertical, horizontal: $0.horizontal) }
+        let variationUT = variation(Array(features.reversed()))
+        func exact(_ positions: [Point2]) -> SequenceRetrievalAudit.Arm {
+            var snapshot = Self()
+            snapshot.collectRanking = true
+            snapshot.captureAuditScores = true
+            snapshot.exhaustiveEndpointLimit = endpoints.count
+            snapshot.observations = positions.indices.map { i in
+                Observation(distanceCm: window.samples[i].distanceCm, position: positions[i], feature: features[i])
+            }
+            let started = DispatchTime.now().uptimeNanoseconds
+            _ = snapshot.search(field: field, endpoints: endpoints, walkable: walkable, rooms: rooms,
+                                ignoreVariationGate: true)
+            return .init(status: snapshot.completedStatus.rawValue, method: snapshot.completedMethod.rawValue,
+                         poses: snapshot.searchedPoses, elapsedMs: Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000,
+                         endpoints: snapshot.auditScores.map(\.endpoint),
+                         errorsUT: snapshot.auditScores.map { $0.errorUT.isFinite ? $0.errorUT : nil },
+                         topFive: snapshot.ranked.map(\.endpoint))
+        }
+        func path(_ points: [Point2]) -> SequenceGeometryAudit.PathScore {
+            var residual = CenteredError()
+            var supported = 0
+            for (position, feature) in zip(points, features).reversed() {
+                guard let mapped = field.sample(at: position)?.mean,
+                      mapped.vertical.isFinite, mapped.horizontal.isFinite else { continue }
+                residual.add(vertical: feature.vertical - mapped.vertical, horizontal: feature.horizontal - mapped.horizontal)
+                supported += 1
+            }
+            let walkableSamples = points.filter { walkable?.isWalkable($0) ?? true }.count
+            let segments = zip(points, points.dropFirst())
+            let blocked = segments.filter { !(walkable?.isSegmentClear(from: $0.0, to: $0.1) ?? true) }.count
+            let crossings = segments.filter { rooms?.crossesWithoutDoor(from: $0.0, to: $0.1) ?? false }.count
+            return .init(supportedSamples: supported, walkableSamples: walkableSamples, blockedSegments: blocked,
+                         doorlessRoomCrossings: crossings, centeredErrorUT: supported == points.count ? residual.rms : nil,
+                         feasible: supported == points.count && walkableSamples == points.count && blocked == 0 && crossings == 0)
+        }
+        // The native translated control uses map-frame orientation and unit scale, on the same nearby grid.
+        let offsets = window.reference.reversed().map { $0 - window.reference[window.reference.count - 1] }
+        let started = DispatchTime.now().uptimeNanoseconds
+        let translated = Self().score(endpoints: nearby, motion: offsets, features: Array(features.reversed()),
+                                      headingCount: 1, scales: [1], field: field, walkable: walkable, rooms: rooms)
+        let translatedArm = SequenceRetrievalAudit.Arm(status: "diagnostic", method: "native_translated", poses: nearby.count,
+            elapsedMs: Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000, endpoints: nearby,
+            errorsUT: translated.map { $0.errorUT.isFinite ? $0.errorUT : nil }, topFive: [])
+        return .init(id: window.id, variationUT: variationUT, passesVariationGate: variationUT >= minimumVariationUT,
+                     pdr: exact(pdr), referenceShape: exact(window.referenceInPDRFrame),
+                     referenceShapeMapFrame: exact(window.reference), translatedReference: translatedArm,
+                     nativeReference: path(window.reference), alignedPDR: path(window.alignedPDR))
     }
 }

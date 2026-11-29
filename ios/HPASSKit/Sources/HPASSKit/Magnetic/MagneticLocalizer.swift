@@ -526,6 +526,10 @@ public final class MagneticLocalizer {
     func sequenceAudit() -> SequenceRetrievalAudit? {
         coldSequence.audit(field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph)
     }
+
+    func stampSequenceObservation(motionMs: Int64, magneticMs: Int64) {
+        coldSequence.stampObservation(motionMs: motionMs, magneticMs: magneticMs)
+    }
     private var usesColdSequence: Bool {
         (config.coldSequenceValidation || config.coldSequenceVeto) && coldStart && !hasConverged && !externalPriorApplied
     }
@@ -699,7 +703,7 @@ public final class MagneticLocalizer {
         reset(start: nil)
     }
 
-    private static func mappedCells(field: MagneticFieldMap, walkable: WalkableMap?) -> [Point2] {
+    static func mappedCells(field: MagneticFieldMap, walkable: WalkableMap?) -> [Point2] {
         var out: [Point2] = []
         for j in 0..<field.rows {
             for i in 0..<field.cols {
