@@ -103,12 +103,17 @@ final class SamePlaceBiasCalibrationTests: XCTestCase {
 
     func testUsesAcceptedBiasForRawFeaturesAndRequiresTimedGravity() throws {
         let t: Int64 = 1_700_000_000_000
-        let raw = (0..<160).map { k in (t + Int64(k * 20), (bias.x + 20, bias.y + 5, bias.z + 40)) }
-        var session = SurveySession(name: "test", imu: raw.map { row in
-            IMUSample(tMs: row.0, ax: 0, ay: 0, az: 9.81, gx: 0, gy: 0, gz: 0, mx: 20, my: 5, mz: 45)
-        }, raw: raw, poses: raw.enumerated().map { i, row in
-            .init(tMs: row.0, a: Point2(Double(i * 3), 0), normal: true)
-        }, anchors: [
+        var raw: [(tMs: Int64, v: (Double, Double, Double))] = []
+        var inertial: [IMUSample] = []
+        var poses: [SurveySession.Pose] = []
+        let rawField = (bias.x + 20, bias.y + 5, bias.z + 40)
+        for k in 0..<160 {
+            let timestamp = t + Int64(k * 20)
+            raw.append((timestamp, rawField))
+            inertial.append(IMUSample(tMs: timestamp, ax: 0, ay: 0, az: 9.81, gx: 0, gy: 0, gz: 0, mx: 20, my: 5, mz: 45))
+            poses.append(SurveySession.Pose(tMs: timestamp, a: Point2(Double(k * 3), 0), normal: true))
+        }
+        var session = SurveySession(name: "test", imu: inertial, raw: raw, poses: poses, anchors: [
             .init(tMs: t, kind: "start", map: Point2(60, 60), ar: .zero, heading: nil),
             .init(tMs: t, kind: "heading", map: Point2(60, 60), ar: .zero, heading: .pi / 2),
         ])
@@ -116,9 +121,9 @@ final class SamePlaceBiasCalibrationTests: XCTestCase {
         XCTAssertTrue(builder.biasObservations(session, index: 0, edits: nil).isEmpty)
         for i in session.imu.indices { session.imu[i].gravity = (0, 0, 9.81) }
         session.qualityDrops = [t...(t + 600)]
-        let points = builder.biasObservations(session, index: 0, edits: nil)
+        let points = builder.biasObservations(session, index: 0, edits: nil) { $0 >= t + 1_000 }
         XCTAssertGreaterThan(points.count, 10)
-        XCTAssertTrue(points.allSatisfy { $0.tMs > t + 600 })
+        XCTAssertTrue(points.allSatisfy { $0.tMs >= t + 1_000 })
         let fallback = builder.prepare(session)
         XCTAssertEqual(fallback.0.magSource, "raw")
         session.samePlaceBias = (bias.x, bias.y, bias.z)
@@ -126,5 +131,84 @@ final class SamePlaceBiasCalibrationTests: XCTestCase {
         XCTAssertEqual(corrected.0.magSource, "raw:same-place-bias")
         XCTAssertEqual(try XCTUnwrap(corrected.1.last?.1.vertical), 40, accuracy: 1e-7)
         XCTAssertEqual(fallback.0.sampleTimes, corrected.0.sampleTimes)
+    }
+
+    private func writeRoute(_ directory: URL, start: Int64, pose: Int, rawShift: FusionVec3 = .zero) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var imu = ["t_ms,ax,ay,az,gx,gy,gz,mx,my,mz,mag_acc,qw,qx,qy,qz,heading_deg,gvx,gvy,gvz"]
+        var raw = ["t_ms,mx,my,mz"]
+        var ar = ["t_ms,x_m,y_m,z_m,qx,qy,qz,qw,tracking,limited_reason"]
+        var anchors = ["t_ms,kind,map_x_cm,map_y_cm,ar_x_cm,ar_z_cm,heading_rad,note"]
+        let up = toDevice(gravity, pose: pose) * 9.81
+        let saved = bias + FusionVec3(8, -5, 11) + rawShift
+        for i in 0...2160 {
+            let time = start + Int64(i * 20)
+            let arX = Double(i * 2)
+            let mapX = arX + 60
+            let rawField = toDevice(field(at: mapX), pose: pose) + bias + rawShift
+            let calibrated = rawField - saved
+            imu.append("\(time),\(up.x),\(up.y),\(up.z),0,0,0,\(calibrated.x),\(calibrated.y),\(calibrated.z),2,0,0,0,0,,\(up.x),\(up.y),\(up.z)")
+            raw.append("\(time),\(rawField.x),\(rawField.y),\(rawField.z)")
+            ar.append("\(time),\(arX / 100),1.5,0,0,0,0,1,2,0")
+            if i.isMultiple(of: 720) {
+                let kind = i == 0 ? "start" : "reanchor"
+                anchors.append("\(time),\(kind),\(mapX),60,\(arX),0,,")
+            }
+        }
+        let csv = ["imu.csv": imu, "mag_raw.csv": raw, "arkit_pose.csv": ar, "anchors.csv": anchors]
+        for (name, rows) in csv {
+            try rows.joined(separator: "\n").write(to: directory.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        let metadata: [String: Any] = [
+            "imu_format": 4, "mag_calibration_device": device, "mag_bias_ut": [saved.x, saved.y, saved.z],
+        ]
+        try JSONSerialization.data(withJSONObject: metadata).write(to: directory.appendingPathComponent("meta.json"))
+    }
+
+    func testProductionBuildUsesLoadedBiasAndRetainsBaselineQualityAdmission() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("same-place-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let map = StoreMap(width: 4_500, height: 300, shelves: [], crosses: [])
+        let start: Int64 = 1_700_000_000_000
+        var sessions: [SurveySession] = []
+        var ble: [[BLESample]] = []
+        for i in 0..<4 {
+            let time = start + Int64(i * 60_000)
+            let dir = root.appendingPathComponent("route-\(i)")
+            let shift = i == 3 ? FusionVec3(25, -12, 19) : .zero
+            try writeRoute(dir, start: time, pose: min(i, 2), rawShift: shift)
+            let session = try SurveySessionLoader.load(dir)
+            XCTAssertEqual(session.magneticCalibrationDevice, device)
+            sessions.append(session)
+            let badWindows: [Int] = i == 3 ? [0, 1, 2, 3] : (i == 2 ? [0] : [])
+            var readings: [BLESample] = []
+            for window in badWindows {
+                for delta in [1_000, 2_000, 3_000] {
+                    readings.append(BLESample(tMs: time + Int64(window * 10_000 + delta), id: "far-tag", rssi: -60))
+                }
+            }
+            ble.append(readings)
+        }
+        let fusion = MultiSessionFusion(map: map)
+        let tags = ["far-tag": Point2(50, 2_000)]
+        let off = MultiSessionFusion.ProductionOptions(registration: false, samePlaceBias: false)
+        var on = off
+        on.samePlaceBias = true
+        let baseline = try XCTUnwrap(fusion.buildProduction(sessions, ble: ble, tagPositions: tags, options: off))
+        let candidate = try XCTUnwrap(fusion.buildProduction(sessions, ble: ble, tagPositions: tags, options: on))
+
+        XCTAssertEqual(baseline.keptIndices, [0, 1, 2])
+        XCTAssertEqual(candidate.keptIndices, baseline.keptIndices)
+        XCTAssertEqual(candidate.quality.map(\.droppedSpans), baseline.quality.map(\.droppedSpans))
+        XCTAssertEqual(candidate.quality[2].droppedSpans, [[0, 20]])
+        XCTAssertEqual(candidate.all.samples[2].map(\.tMs), baseline.all.samples[2].map(\.tMs))
+        XCTAssertTrue(candidate.all.samples[2].allSatisfy { $0.tMs >= start + 140_000 })
+        XCTAssertNil(baseline.samePlaceBias)
+        XCTAssertEqual(try XCTUnwrap(candidate.samePlaceBias).attemptedSessions, 3)
+        XCTAssertEqual(try XCTUnwrap(candidate.samePlaceBias).appliedSessions, 3)
+        XCTAssertEqual(Set(candidate.samePlaceBiases.keys), Set([0, 1, 2]))
+        XCTAssertEqual(candidate.all.reports.map(\.magSource), Array(repeating: "raw:same-place-bias", count: 3))
+        let fitted = try XCTUnwrap(candidate.samePlaceBiases[2])
+        XCTAssertLessThan((FusionVec3(fitted.0, fitted.1, fitted.2) - bias).norm, 1.5)
     }
 }

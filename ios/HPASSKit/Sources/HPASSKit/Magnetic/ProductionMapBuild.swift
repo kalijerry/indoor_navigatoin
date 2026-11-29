@@ -78,23 +78,52 @@ extension MultiSessionFusion {
                                 tagPositions: [String: Point2] = [:], options: ProductionOptions = .cloud,
                                 edits: [String: SurveySegments.SessionEdits] = [:],
                                 onAllRejected: (([SessionQualityGate.Report]) -> Void)? = nil) -> ProductionBuild? {
-        var sessions = inputSessions
-        var samePlaceReport: SamePlaceBiasCalibration.Report?
-        var samePlaceBiases: [Int: (Double, Double, Double)] = [:]
-        if options.samePlaceBias ?? (ProcessInfo.processInfo.environment["HPASS_SAME_PLACE_BIAS"] == "1") {
-            let survey = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: [], cellCm: cellCm)
-            let walkable = SessionEvaluator.walkable(map)
-            let inputs = sessions.enumerated().map { index, session in
-                let points = survey.biasObservations(session, index: index, edits: edits[session.name])
-                let baseline = points.isEmpty ? nil : survey.baselineRawBias(session).map { FusionVec3($0.0, $0.1, $0.2) }
-                return SamePlaceBiasCalibration.Input(index: index, device: session.magneticCalibrationDevice,
-                                                       observations: points, baseline: baseline)
-            }
-            let (summary, biases) = SamePlaceBiasCalibration.fit(inputs) { a, b in walkable?.isSegmentClear(from: a, to: b) ?? true }
-            samePlaceReport = summary
-            samePlaceBiases = biases.mapValues { ($0.x, $0.y, $0.z) }
-            for (index, bias) in samePlaceBiases { sessions[index].samePlaceBias = bias }
+        guard options.samePlaceBias ?? (ProcessInfo.processInfo.environment["HPASS_SAME_PLACE_BIAS"] == "1") else {
+            return productionPass(inputSessions, ble: ble, signs: signs, tagPositions: tagPositions,
+                                  options: options, edits: edits, onAllRejected: onAllRejected)
         }
+
+        var admission: ProductionAdmission?
+        guard var baseline = productionPass(inputSessions, ble: ble, signs: signs, tagPositions: tagPositions,
+                                            options: options, edits: edits, onAdmission: { admission = $0 },
+                                            onAllRejected: onAllRejected), let admission else { return nil }
+        // Keep quality eligibility independent of the candidate bias. Use the same admitted sessions and
+        // interval filters for calibration and the resulting map, including in the second production pass.
+        let survey = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: [], cellCm: cellCm)
+        let walkable = SessionEvaluator.walkable(map)
+        let inputs = admission.indices.enumerated().map { admittedIndex, inputIndex in
+            let session = inputSessions[inputIndex]
+            let points = survey.biasObservations(session, index: inputIndex, edits: edits[session.name],
+                                                 keep: admission.filters[admittedIndex])
+            let reference = points.isEmpty ? nil : survey.baselineRawBias(session).map { FusionVec3($0.0, $0.1, $0.2) }
+            return SamePlaceBiasCalibration.Input(index: inputIndex, device: session.magneticCalibrationDevice,
+                                                   observations: points, baseline: reference)
+        }
+        let (summary, biases) = SamePlaceBiasCalibration.fit(inputs) { a, b in walkable?.isSegmentClear(from: a, to: b) ?? true }
+        baseline.samePlaceBias = summary
+        guard !biases.isEmpty else { return baseline }
+
+        var sessions = inputSessions
+        let applied = biases.mapValues { ($0.x, $0.y, $0.z) }
+        for (index, bias) in applied { sessions[index].samePlaceBias = bias }
+        guard var candidate = productionPass(sessions, ble: ble, signs: signs, tagPositions: tagPositions,
+                                             options: options, edits: edits, fixedAdmission: admission) else { return nil }
+        candidate.samePlaceBias = summary
+        candidate.samePlaceBiases = applied
+        return candidate
+    }
+
+    private struct ProductionAdmission {
+        var quality: [SessionQualityGate.Report]
+        var filters: [((Int64) -> Bool)?]
+        var indices: [Int]
+    }
+
+    private func productionPass(_ sessions: [SurveySession], ble: [[BLESample]], signs: [[SignSample]],
+                                tagPositions: [String: Point2], options: ProductionOptions,
+                                edits: [String: SurveySegments.SessionEdits], fixedAdmission: ProductionAdmission? = nil,
+                                onAdmission: ((ProductionAdmission) -> Void)? = nil,
+                                onAllRejected: (([SessionQualityGate.Report]) -> Void)? = nil) -> ProductionBuild? {
         let n = sessions.count
         // 采集时质量打分判为差的时段，蓝牙读数也不用（磁场样本在 SurveyMapBuilder.prepare 里丢）
         let bleIn: [[BLESample]] = (0..<n).map { k in
@@ -199,7 +228,11 @@ extension MultiSessionFusion {
         var quality: [SessionQualityGate.Report] = []
         var filters: [((Int64) -> Bool)?] = []
         var keepIdx: [Int] = []
-        if !options.qualityGate {
+        if let fixedAdmission {
+            quality = fixedAdmission.quality
+            filters = fixedAdmission.filters
+            keepIdx = fixedAdmission.indices
+        } else if !options.qualityGate {
             filters = Array(repeating: nil, count: n); keepIdx = Array(0..<n)
         } else {
         // 第 2 遍：带修正对齐，做质量检查
@@ -217,6 +250,7 @@ extension MultiSessionFusion {
         }
         // 全部没过：把各会话的筛选结果交给调用方（云端建图要打印出来，不然只看到「没有合格的会话」）
         guard !keepIdx.isEmpty else { onAllRejected?(quality); return nil }
+        onAdmission?(ProductionAdmission(quality: quality, filters: filters, indices: keepIdx))
         // 第 3 遍：只用合格的会话和合格的段
         let kept = keepIdx.map { sessions[$0] }
         let keptCorr = keepIdx.map { corrections[$0] }
@@ -237,7 +271,6 @@ extension MultiSessionFusion {
         }
         return ProductionBuild(magnetic: rm, all: r, keptIndices: keepIdx, keptBLE: keptBLE, magExcluded: excluded, offMain: offMain,
                                quality: quality, corrections: corrStats, gate: gate, signObservations: nSigns,
-                               registration: registration, rigid: rigid, autoRigid: autoRigid, segmentAuto: segmentAuto,
-                               samePlaceBias: samePlaceReport, samePlaceBiases: samePlaceBiases)
+                               registration: registration, rigid: rigid, autoRigid: autoRigid, segmentAuto: segmentAuto)
     }
 }

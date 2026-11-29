@@ -283,7 +283,7 @@ public final class SurveyMapBuilder {
     /// Use only surveyed anchors and normal AR poses for pairing, before any magnetic registration.
     /// Stationary turns and revisits can constrain the bias even when excluded from map accumulation.
     func biasObservations(_ session: SurveySession, index: Int,
-                          edits: SurveySegments.SessionEdits?) -> [SamePlaceBiasCalibration.Observation] {
+                          edits: SurveySegments.SessionEdits?, keep: ((Int64) -> Bool)? = nil) -> [SamePlaceBiasCalibration.Observation] {
         guard session.raw.count > 100 else { return [] }
         var report = SurveySessionReport(name: session.name)
         guard let trajectory = mappedTrajectory(session, report: &report, forCalibration: true) else { return [] }
@@ -294,7 +294,7 @@ public final class SurveyMapBuilder {
         for sample in session.raw.sorted(by: { $0.tMs < $1.tMs }) {
             let t = sample.tMs
             guard last.map({ Double(t) - Double($0) >= 125 }) ?? true,
-                  !session.qualityDropped(t), edits?.deleted(t) != true, edits?.pinned(t) == nil,
+                  keep?(t) != false, !session.qualityDropped(t), edits?.deleted(t) != true, edits?.pinned(t) == nil,
                   let pose = poseAt(t, in: trajectory, maxGapMs: 100),
                   pose.ok, pose.segment >= 0, pose.anchorDistanceCm <= 1_500,
                   pose.p.x >= 0, pose.p.x < field.widthCm, pose.p.y >= 0, pose.p.y < field.heightCm else { continue }
@@ -304,7 +304,7 @@ public final class SurveyMapBuilder {
             let firstDistance = abs(Double(imu[cursor].tMs) - Double(t))
             let nextDistance = abs(Double(imu[next].tMs) - Double(t))
             let motion = firstDistance <= nextDistance ? imu[cursor] : imu[next]
-            guard min(firstDistance, nextDistance) <= 30, !session.qualityDropped(motion.tMs),
+            guard min(firstDistance, nextDistance) <= 30, keep?(motion.tMs) != false, !session.qualityDropped(motion.tMs),
                   let gravity = motion.gravity else { continue }
             let up = FusionVec3(gravity.x, gravity.y, gravity.z)
             let spin = FusionVec3(motion.gx, motion.gy, motion.gz)
