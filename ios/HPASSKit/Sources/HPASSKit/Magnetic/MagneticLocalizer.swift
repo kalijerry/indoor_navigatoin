@@ -116,6 +116,8 @@ public struct MagneticConfig {
     public var wallSlide = false
     /// 贴墙滑过去的粒子的对数惩罚（比原地不动轻：方向偏了一点，但不是穿墙）。
     public var wallSlidePenalty: Double = -1
+    /// 小场地计步冷启动定到后，整团撞墙时先在当前位置重试运动假设。
+    var wallStallRecovery = false
     /// 房间约束（办公室地图，可走区域要用 `WalkableMap(roomsOf:)` / `WalkableMap(units:doors:walls:obstacles:)` 建，带 `rooms`）：
     /// 粒子一步换了房间却没经过连接两个房间的门洞，就当穿墙：原地不动，扣 `blockedPenalty` 之外再扣 `roomCrossingPenalty`；
     /// 重采样抖动跨了房间也退回来源粒子。false = 原有行为（墙缝本来就不可走，但 IMDF 地图相邻单元贴着，没有这条就能直接穿过去）。
@@ -221,7 +223,7 @@ public struct MagneticConfig {
     // 只靠地磁冷启动定到之后，后台再跑一个从零开始的冷启动搜索（挑战者）。粒子滤波的权重是相对的：
     // 整团粒子都锁在错的地方时，归一化之后它照样「很有把握」，自己判不了丢；随机注入的零星新粒子在
     // 位置 × 航向 × 步长比例里几乎碰不到对的假设。挑战者也定到了、而且离主滤波器的位置远（两个不同的假设）时，
-    // 两边在接下来同一段观测上比证据（每次观测更新的 log Σ w·L，同一套似然），对数贝叶斯因子超过门限就换成挑战者的粒子；
+    // 两边在接下来同一段观测上比证据（只比有地图数据粒子的地磁预测似然，不把运动扣分当成新观测），对数贝叶斯因子超过门限就换成挑战者的粒子；
     // 主滤波器先到门限、或比满一个窗口都没分出胜负，就留主滤波器（维持现状），挑战者从零重新搜。
     // 挑战者定到的位置离主滤波器很近 = 印证，也从零重新搜。用过外部位置先验（蓝牙 / 区域观测）或已知起点时不跑。
 
@@ -669,6 +671,7 @@ public final class MagneticLocalizer {
     public func replaceGeometry(walkable w: WalkableMap?, raycaster rc: ShelfRaycaster?) {
         walkable = w
         raycaster = rc
+        clearWallStall()
         mappedCells = Self.mappedCells(field: field, walkable: w)
         if let w {
             for i in xs.indices {
@@ -812,6 +815,9 @@ public final class MagneticLocalizer {
         challenger = nil
         duelLogRatio = 0
         duelUpdates = 0
+        lastLogEvidence = -.infinity
+        lastMappedWeight = 0
+        clearWallStall()
     }
 
     /// 是否已经收敛（有把握）
@@ -848,6 +854,7 @@ public final class MagneticLocalizer {
     }
 
     public func declareLost() {
+        clearWallStall()
         if config.correlatedLikelihood != nil { resetResidualHistory() }
         pathSinceResetCm = 0
         searchPathCm = 0
@@ -1153,6 +1160,53 @@ public final class MagneticLocalizer {
 
     private var meanMotion = Point2.zero
 
+    private var wallBlockedCm = 0.0
+    private var wallRetryRemainingCm = 0.0
+    private var wallRetryMotion = Point2.zero
+    private var wallRetryExhausted = false
+    private var wallClearCm = 0.0
+    private var tryingWallLocally: Bool {
+        config.wallStallRecovery && !externalPriorApplied && !wallRetryExhausted && (wallBlockedCm > 0 || wallRetryRemainingCm > 0)
+    }
+
+    private func clearWallStall() {
+        wallBlockedCm = 0
+        wallRetryRemainingCm = 0
+        wallRetryMotion = .zero
+        wallRetryExhausted = false
+        wallClearCm = 0
+    }
+
+    private func updateWallStall(blockedShare: Double, dist: Double) {
+        let blocked = blockedShare >= 0.9
+        if wallRetryRemainingCm > 0 {
+            wallRetryRemainingCm = max(0, wallRetryRemainingCm - dist)
+            wallRetryMotion = wallRetryMotion + meanMotion
+            if !blocked && wallRetryMotion.length >= 75 {
+                clearWallStall()
+            } else if wallRetryRemainingCm == 0 {
+                // 局部重试未恢复：允许后台全图搜索再凭新观测竞争，不直接搬走正在报告的粒子。
+                wallRetryExhausted = true
+            }
+        } else if wallRetryExhausted {
+            // 同一次贴墙只局部重试一次；确实重新走起来后才重新武装。
+            wallClearCm = !blocked && meanMotion.length >= 0.35 * dist ? wallClearCm + dist : 0
+            if wallClearCm >= 100 { clearWallStall() }
+        } else {
+            wallBlockedCm = blocked ? wallBlockedCm + dist : 0
+            guard wallBlockedCm >= 100 else { return }
+            // 只重撒运动参数：位置、权重及当前位置的磁场匹配历史保持不动。
+            for i in xs.indices {
+                bias[i] = (rng.uniform() * 2 - 1) * Double.pi
+                scale[i] = min(max(1 + rng.normal() * config.initialScaleSigma, config.scaleRange.lowerBound),
+                               config.scaleRange.upperBound)
+            }
+            wallRetryRemainingCm = 250
+            wallRetryMotion = .zero
+            lowStreak = 0
+        }
+    }
+
     /// 房间约束打开且可走区域带房间图时的房间图
     private var roomGraph: RoomGraph? { config.roomConstraints ? walkable?.rooms : nil }
 
@@ -1168,7 +1222,12 @@ public final class MagneticLocalizer {
         let scaleWalk = config.scaleWalkPerM * distM.squareRoot()
         let hs = config.corridorHeadingSigmaDeg * Double.pi / 180
         let useHeading = config.corridorHeadingWeight > 0 && dist >= 10
+        let monitorWall = config.wallStallRecovery && hasConverged && !externalPriorApplied && walkable != nil
+        let priorMax = monitorWall ? (logw.max() ?? 0) : 0
+        var priorMass = 0.0, blockedMass = 0.0
         for i in 0..<xs.count {
+            let prior = monitorWall ? exp(logw[i] - priorMax) : 0
+            var blocked = false
             bias[i] += rng.normal() * biasWalk
             scale[i] = min(max(scale[i] + rng.normal() * scaleWalk, config.scaleRange.lowerBound), config.scaleRange.upperBound)
             let c = cos(bias[i]), s = sin(bias[i])
@@ -1177,7 +1236,8 @@ public final class MagneticLocalizer {
             let old = Point2(xs[i], ys[i])
             var nx = old.x + dx + rng.normal() * posSigma
             var ny = old.y + dy + rng.normal() * posSigma
-            if nx < 0 || nx > field.widthCm || ny < 0 || ny > field.heightCm {
+            let hitBounds = nx < 0 || nx > field.widthCm || ny < 0 || ny > field.heightCm
+            if hitBounds {
                 nx = min(max(nx, 0), field.widthCm)
                 ny = min(max(ny, 0), field.heightCm)
                 logw[i] -= 2           // 撞墙：扣分
@@ -1194,10 +1254,12 @@ public final class MagneticLocalizer {
                         logw[i] += config.wallSlidePenalty
                     } else {
                         np = old                      // 不能穿货架：原地不动并扣分
+                        blocked = true
                         logw[i] += config.blockedPenalty
                     }
                 } else if let g = roomGraph, g.crossesWithoutDoor(from: old, to: np) {
                     np = old                          // 不经门换房间：当穿墙，原地不动，再多扣一笔
+                    blocked = true
                     logw[i] += config.blockedPenalty + config.roomCrossingPenalty
                 } else if useHeading, let ax = w.axisAngle(at: np) {
                     // 行走方向相对通道轴线的夹角（模 π：沿轴线正反两个方向都可以）
@@ -1207,12 +1269,17 @@ public final class MagneticLocalizer {
                     logw[i] -= config.corridorHeadingWeight * 0.5 * (d / hs) * (d / hs)
                 }
             }
+            if monitorWall {
+                priorMass += prior
+                if blocked || (hitBounds && (np - old).length < 0.1 * dist) { blockedMass += prior }
+            }
             let w = exp(logw[i])
             mx += (np.x - old.x) * w; my += (np.y - old.y) * w; mw += w
             xs[i] = np.x
             ys[i] = np.y
         }
         meanMotion = mw > 0 ? Point2(mx / mw, my / mw) : delta
+        if monitorWall && priorMass > 0 { updateWallStall(blockedShare: blockedMass / priorMass, dist: dist) }
     }
 
     // MARK: 观测更新
@@ -1332,14 +1399,7 @@ public final class MagneticLocalizer {
         // 没数据的罚分代替的是一次地磁观测，按同一个相关长度折算（不然地磁变软之后它相对重了 corrFactor 倍）。
         // 撞墙 / 走向这些运动约束不折算：它们是地图的物理约束，不是地磁证据
         let missing = (hasConverged || recoveringLocally) ? neutral : (missingDataPenaltyOverride ?? config.missingDataPenalty) / corrFactor
-        for i in 0..<xs.count {
-            if let ll = lls[i] {
-                logw[i] += ll * gate
-            } else {
-                logw[i] += missing
-            }
-        }
-        lastLogEvidence = normalize()
+        applyMagneticScores(lls, multiplier: gate, missing: missing)
         // 混合模式：定到之后慢慢跟踪偏移（读数 − 地图在当前位置的值）
         if poTemp != nil {
             offsetEst = weightedParticleOffset()
@@ -1386,9 +1446,35 @@ public final class MagneticLocalizer {
             }
             missing = (maxPosterior - maxPrior) + log(posterior / prior)
         }
-        for i in xs.indices { logw[i] += scores[i] ?? missing }
-        lastLogEvidence = normalize()
+        applyMagneticScores(scores, missing: missing)
         finishMagneticUpdate()
+    }
+
+    /// 比较 E[L | 有读数、预测位置]。运动约束仍然改变相对先验权重，但不能贡献先验总质量的得失；
+    /// 没地图数据时用于跟踪的中性分/惩罚也不是观测，不能凭它在挑战者比较中占便宜。
+    private func applyMagneticScores(_ scores: [Double?], multiplier: Double = 1, missing: Double) {
+        let priorMax = logw.max() ?? -.infinity
+        var total = 0.0, mapped = 0.0
+        var posteriorMax = -Double.infinity
+        for i in xs.indices {
+            let prior = priorMax.isFinite ? exp(logw[i] - priorMax) : 0
+            total += prior
+            if let score = scores[i] {
+                mapped += prior
+                logw[i] += multiplier * score
+                posteriorMax = max(posteriorMax, logw[i])
+            } else {
+                logw[i] += missing
+            }
+        }
+        lastMappedWeight = total > 0 ? mapped / total : 0
+        lastLogEvidence = -.infinity
+        if mapped > 0 && posteriorMax.isFinite {
+            var posterior = 0.0
+            for i in xs.indices where scores[i] != nil { posterior += exp(logw[i] - posteriorMax) }
+            lastLogEvidence = (posteriorMax - priorMax) + log(posterior / mapped)
+        }
+        normalize()
     }
 
     private func finishMagneticUpdate() {
@@ -1477,6 +1563,12 @@ public final class MagneticLocalizer {
         holdingAgainstFar = false
         let best = cluster(from: nil)
         guard hasConverged, let c = committed else { committed = best.center; switchStreak = 0; return }
+        if config.wallStallRecovery && best.center.distance(to: c) > config.jumpGateCm
+            && (tryingWallLocally || !hasRelocationCoverage(at: best.center)) {
+            committed = cluster(from: c).center
+            switchStreak = 0
+            return
+        }
         // 携带模式刚重撒：位置本来就在重新挑，不走远跳的 15 次确认（那是给稳定跟踪防「长得像」用的），
         // 但也不每次都跳到最重的簇（两团粒子势均力敌时估计会来回闪）：另一团明显更重才换过去
         if lostSuppressRemainingCm > 0 {
@@ -1535,6 +1627,7 @@ public final class MagneticLocalizer {
             }
             return
         }
+        if tryingWallLocally { lowStreak = 0; return }
         if holdingAgainstFar { return }       // 远跳确认期间：丢失计数不动（远跳要么确认、要么原来的簇恢复）
         if lostSuppressRemainingCm > 0 { lowStreak = 0; return }   // 携带模式刚重撒：航向整圆撒开后置信度必然先掉，不算丢
         let bad = e.confidence < effectiveLostConfidence || unc > config.lostUncertaintyCm
@@ -1579,6 +1672,7 @@ public final class MagneticLocalizer {
 
     /// 自己判定丢了（置信度持续低）：退回没把握的状态；已知起点开始时保留最后一次可靠位置做局部找回。
     func loseTrack() {
+        clearWallStall()
         if config.correlatedLikelihood != nil { resetResidualHistory() }
         searchPathCm = 0
         hasConverged = false
@@ -1617,8 +1711,32 @@ public final class MagneticLocalizer {
     public private(set) var challengerDuels = 0
     /// 挑战者正在后台搜
     public var challengerActive: Bool { challenger != nil }
-    /// 最近一次观测更新的对数证据 log Σ w·L（含上次归一化之后运动约束的扣分），比证据用
-    public private(set) var lastLogEvidence = 0.0
+    /// 最近一次有数据支持的地磁预测对数似然（没有可比较的读数时为 −∞）。
+    public private(set) var lastLogEvidence = -Double.infinity
+    private var lastMappedWeight = 0.0
+
+    /// 跳到远处至少要有一片可达的磁场网格支撑，单个孤立格或隔墙的格子不算。
+    func hasRelocationCoverage(at p: Point2) -> Bool {
+        guard field.sample(at: p) != nil else { return false }
+        if let w = walkable, !w.isWalkable(p) { return false }
+        let col = min(Int(p.x / field.cellCm), field.cols - 1)
+        let row = min(Int(p.y / field.cellCm), field.rows - 1)
+        var reachable = 0, mapped = 0
+        for j in max(0, row - 1)...min(field.rows - 1, row + 1) {
+            for i in max(0, col - 1)...min(field.cols - 1, col + 1) {
+                let c = Point2((Double(i) + 0.5) * field.cellCm, (Double(j) + 0.5) * field.cellCm)
+                guard field.contains(c) else { continue }
+                if let w = walkable,
+                   !w.isWalkable(c) || !w.isSegmentClear(from: p, to: c) || (roomGraph?.crossesWithoutDoor(from: p, to: c) ?? false) {
+                    continue
+                }
+                reachable += 1
+                let k = j * field.cols + i
+                if field.cells[k] != nil && field.sigmas[k] != nil { mapped += 1 }
+            }
+        }
+        return mapped >= 3 && 2 * mapped >= reachable
+    }
 
     /// 挑战者该不该跑：冷启动、已定到、没用过外部位置先验
     private var challengerEligible: Bool {
@@ -1629,6 +1747,7 @@ public final class MagneticLocalizer {
     private func spawnChallenger() {
         var c = config
         c.coldChallenger = false
+        c.wallStallRecovery = false
         if let n = config.coldChallengerParticleCount { c.coldStartParticleCount = n }
         challengerSeed &+= 0x9E37_79B9_7F4A_7C15
         let ch = challenger ?? MagneticLocalizer(field: field, walkable: walkable, config: c, seed: challengerSeed)
@@ -1657,15 +1776,23 @@ public final class MagneticLocalizer {
         let cu = ch.updateCount
         ch.step(delta: delta, feature: feature, trust: trust)
         guard ch.hasConverged else { duelLogRatio = 0; duelUpdates = 0; return }
-        if ch.estimate(reportingUncertainty: false).position.distance(to: estimate(reportingUncertainty: false).position) <= config.coldChallengerSeparationCm {
+        guard !tryingWallLocally else { duelLogRatio = 0; duelUpdates = 0; return }
+        let candidate = ch.estimate(reportingUncertainty: false).position
+        if candidate.distance(to: estimate(reportingUncertainty: false).position) <= config.coldChallengerSeparationCm {
             spawnChallenger()           // 印证了主滤波器：重新从零搜
             return
         }
         guard mainUpdated, ch.updateCount != cu else { return }
+        guard lastLogEvidence.isFinite, ch.lastLogEvidence.isFinite, ch.lastMappedWeight >= 0.5 else {
+            duelLogRatio = 0
+            duelUpdates = 0
+            return
+        }
         if duelUpdates == 0 { challengerDuels += 1 }
         duelLogRatio += ch.lastLogEvidence - lastLogEvidence
         duelUpdates += 1
         if duelLogRatio >= config.coldChallengerLogBayesFactor && !stationaryFrozen {
+            guard hasRelocationCoverage(at: candidate) else { spawnChallenger(); return }
             adopt(ch)
             challengerSwaps += 1
             spawnChallenger()
@@ -1676,6 +1803,7 @@ public final class MagneticLocalizer {
 
     /// 换成挑战者的粒子和匹配状态（仍是「冷启动后已定到」；携带模式、静止冻结、找回这些主滤波器自己的状态不动）
     private func adopt(_ o: MagneticLocalizer) {
+        clearWallStall()
         xs = o.xs; ys = o.ys; bias = o.bias; scale = o.scale; logw = o.logw
         ema0 = o.ema0; ema1 = o.ema1; ema2 = o.ema2
         off0 = o.off0; off1 = o.off1; off2 = o.off2

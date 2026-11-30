@@ -316,16 +316,16 @@ public enum SessionEvaluator {
                                 carryMotion: Bool = false, stationaryFreeze: Bool = false,
                                 stepLengthScale: Double = 1, learnedStepScales: [CarryMode: Double] = [:],
                                 scaleDiagnostics: Bool = false, posteriorStepScale: Bool = false,
-                                onTrack: ((TrackPoint) -> Void)? = nil) throws -> EvalReport {
+                                noReference: Bool = false, onTrack: ((TrackPoint) -> Void)? = nil) throws -> EvalReport {
         // 公开数据集基准 / 盲测会话：会话里有 truth.csv（t_ms,x_cm,y_cm）就直接当参考轨迹（位姿是合成的或根本没有，不能再对齐）；
         // 这时不需要 anchors.csv（盲测机不建图、没有锚点）
-        let truth = Self.loadTruth(dir)
-        let s = try SurveySessionLoader.load(dir, requireAnchors: truth == nil, mapOriginOffsetCm: map.originOffsetCm)
+        let truth = noReference ? nil : Self.loadTruth(dir)
+        let s = try SurveySessionLoader.load(dir, requireAnchors: !noReference && truth == nil, mapOriginOffsetCm: map.originOffsetCm)
         // 参考轨迹：这个会话自己的对齐结果（只用它的锚点和贴通道，不用磁场）；给了标签位置时再用标签锚定修正一遍
         // （采集轨迹中途偏航时，不修正的参考本身就是错的）
         let refB = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: map.crosses)
-        var ref = truth ?? refB.add(s).track
-        if truth == nil, let tp = refTagPositions, !map.crosses.isEmpty,
+        var ref = noReference ? [] : (truth ?? refB.add(s).track)
+        if !noReference, truth == nil, let tp = refTagPositions, !map.crosses.isEmpty,
            let (fn, _) = TagTrajectoryCorrector(tagPositions: tp).solve(track: ref, ble: SurveySessionLoader.loadBLE(dir)) {
             let b2 = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: map.crosses)
             b2.correction = fn
@@ -434,7 +434,9 @@ public enum SessionEvaluator {
         }
         // 每个运动节拍（位姿 / 惯导输出）都写一行轨迹，滤波器这一拍没更新时用它最新的估计
         func track(_ t: Int64, odometry: Point2? = nil) {
-            guard let cb = onTrack, let r = refAt(t) else { return }
+            guard let cb = onTrack else { return }
+            // Keep the existing track schema; the CLI writes these missing coordinates as blank.
+            guard let r = noReference ? Point2(.nan, .nan) : refAt(t) else { return }
             let e = sh.estimate
             var tp = TrackPoint(tMs: t, estimate: e?.position, converged: e?.converged ?? false,
                                 uncertaintyCm: e?.uncertaintyCm, reference: r, roomId: e?.roomId, roomMass: e?.roomMass ?? 0,

@@ -9,6 +9,7 @@ import HPASSKit
 //
 //   --motion poses|pdr-imu        粒子滤波的运动：位姿（默认）/ 真实 IMU 计步推算（同 App 实时定位页的 FusionEngine 配置）
 //   --start-heading truth|unknown 已知起点（--oracle-start）的起步朝向：真值前 1.5 m 方向（默认）/ 整圆撒开
+//   --no-reference               冷启动计步回放不读真值、不按参考时段裁切；CSV 的参考列留空
 //   --track-out track.csv         每个运动节拍一行估计 + 参考（tools/lab/office_metrics.py 用）
 //   --carry-motion                pdr-imu 时打开携带无关的运动模型 + 粒子按携带模式重撒 + 步长 K 在线标定（App 同一套接法）
 //   --stationary-freeze           pdr-imu 时打开静止冻结（惯导说没在动就算静止；办公室坐着不动用，配合 --rooms）
@@ -207,6 +208,11 @@ do {
     guard let motion = SessionEvaluator.MotionSource(rawValue: motionArg) else { print("--motion 只能是 poses 或 pdr-imu"); exit(2) }
     // 已知起点的起步朝向：truth = 真值前 1.5 m 的方向（默认；等于假定手机-行走夹角 δ≈0，只对手持看屏成立），
     // unknown = 整圆撒开（口袋 / 包 / 摆臂，不把真值航向漏给滤波器）
+    let noReference = CommandLine.arguments.contains("--no-reference")
+    if noReference && (motion != .pdrIMU || CommandLine.arguments.contains("--oracle-start") || CommandLine.arguments.contains("--vio-k")) {
+        print("--no-reference 只用于冷启动计步回放")
+        exit(2)
+    }
     let shArg = arg("--start-heading") ?? "truth"
     guard let startHeading = SessionEvaluator.StartHeading(rawValue: shArg) else { print("--start-heading 只能是 truth 或 unknown"); exit(2) }
     // 冷启动罗盘：和 App 一样，地图有朝向（房间图由云端建图按 MapBearingEstimator.estimateDeclination 估，商场图 --bearing / 建图估）
@@ -340,8 +346,9 @@ do {
                                                   stepLengthScale: fixedStepScale, learnedStepScales: kIn,
                                                   scaleDiagnostics: odoOut != nil,
                                                   posteriorStepScale: CommandLine.arguments.contains("--posterior-k"),
+                                                  noReference: noReference,
                                                   onTrack: trackOut == nil && odoOut == nil && diagOut == nil ? nil : { p in
-                func f1(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? "" }
+                func f1(_ v: Double?) -> String { v.flatMap { $0.isFinite ? String(format: "%.1f", $0) : nil } ?? "" }
                 func f3(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }
                 if diagOut != nil {
                     diagLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),\(p.converged ? 1 : 0),"
