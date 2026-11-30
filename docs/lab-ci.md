@@ -11,6 +11,8 @@
 | 每晚 北京时间 02:00 | nightly | 全部场景，5 个种子 | 看板「评估」，最上面是趋势表 |
 | 手动（Actions → Lab → Run workflow） | 可选 | 可只跑某些场景 | 可勾「把这次结果提成新基线」 |
 
+回放按托管机核数并行（`lab.py run --jobs`、`cold_start_replay.py --jobs`，CI 里取 `hw.ncpu`）：hpass-eval 单线程，各次回放互不共享文件、结果按固定顺序汇总，所以并行只缩短时间，不改变数字。
+
 工作流：[.github/workflows/lab.yml](../.github/workflows/lab.yml)；场景、门槛、档位：[tools/lab/suite.json](../tools/lab/suite.json)；运行器：[tools/lab/lab.py](../tools/lab/lab.py)。
 
 ## 数据和协议

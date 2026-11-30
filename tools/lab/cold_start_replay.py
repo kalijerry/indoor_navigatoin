@@ -19,6 +19,8 @@ import re
 import statistics
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from office_metrics import Unit, poly_distance
 
@@ -36,6 +38,11 @@ ARMS = ("existing", "candidate")
 LOSS_MODES = {"reacquisition": LOSS_LEAD_MS, "recovery_controlled": CONTROLLED_LEAD_MS}
 MODES = ("cold", *LOSS_MODES, "tracking")
 TRACK_STRATA = ("all", "turn", "adjacent_corridor", "parallel_barrier_proxy")
+# At most this many hpass-eval processes at once (main sets it from --jobs). hpass-eval is single-threaded, so
+# CI runs one per core. Each call writes its own files and results are gathered in a fixed order, so the
+# report is identical for any job count.
+JOBS = 1
+EVAL_SLOTS = threading.BoundedSemaphore(JOBS)
 BASIC_FLAGS = ("--motion", "pdr-imu", "--carry-motion", "--stationary-freeze", "--no-ble", "--no-cold-compass")
 
 
@@ -827,16 +834,26 @@ def evaluate_acquisition(before, after, mode):
 
 def evaluator(args, command):
     env = dict(os.environ, SWIFT_DETERMINISTIC_HASHING="1")
-    res = subprocess.run([str(args.eval), *command], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         check=False, timeout=args.eval_timeout_s)
+    with EVAL_SLOTS:
+        res = subprocess.run([str(args.eval), *command], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             check=False, timeout=args.eval_timeout_s)
     if res.returncode != 0:
         raise ValueError(f"evaluator exited with status {res.returncode}")
 
 
+def in_parallel(calls):
+    """Run zero-argument calls on threads and return results in call order (EVAL_SLOTS caps processes)."""
+    calls = list(calls)
+    if JOBS <= 1 or len(calls) <= 1:
+        return [call() for call in calls]
+    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+        return list(pool.map(lambda call: call(), calls))
+
+
 def replay_mode(args, cohort, trials, mode, temp):
-    variants = []
     map_mode = "fusion" if cohort.label.startswith("public/") else "production"
-    for index, arm in enumerate(ARMS):
+
+    def arm_variant(index, arm):
         track = temp / f"{mode}-{arm}.csv"
         sample = temp / f"{mode}-{arm}-field.json"
         flags = ["--cold-sequence", args.candidate_sequence if index else args.baseline_sequence]
@@ -858,8 +875,9 @@ def replay_mode(args, cohort, trials, mode, temp):
         expected = {(trial.name, seed) for trial in trials for seed in range(1, args.seeds + 1)}
         if set(updates) != expected:
             raise ValueError("missing or unmatched evaluator tracks")
-        variants.append((updates, coverage_sampler(sample)))
-    return variants
+        return updates, coverage_sampler(sample)
+
+    return in_parallel([lambda index=index, arm=arm: arm_variant(index, arm) for index, arm in enumerate(ARMS)])
 
 
 @dataclass(frozen=True)
@@ -1022,12 +1040,16 @@ def run_cohort(args, cohort, temp):
     result["status"] = "completed"
     result["tracking"] = {}
     result["attempts"] = []
+    # Replay every mode up front (in parallel when --jobs > 1), then score in the fixed MODES order.
+    ready = [mode for mode in MODES if trials[mode]]
+    replayed = dict(zip(ready, in_parallel(
+        [lambda mode=mode: replay_mode(args, cohort, trials[mode], mode, temp) for mode in ready])))
     for mode in MODES:
         current = trials[mode]
         if not current:
             result[mode] = {"status": "unavailable", "reason": "no_eligible_windows"}
             continue
-        variants = replay_mode(args, cohort, current, mode, temp)
+        variants = replayed[mode]
         strata = TRACK_STRATA if mode == "tracking" else ("turn",) if mode == "cold" else ()
         plans = {trial.name: tuple(tracking_plan(trial, geometry)) for trial in current} if strata else {}
         scored = []
@@ -1102,6 +1124,7 @@ def main(argv=None):
     companion.add_argument("--sealed-office-manifest", type=Path, help="JSON with frozen 'build' and 'test' arrays of prepared session names")
     parser.add_argument("--only", help="evaluate cohorts whose label contains this string")
     parser.add_argument("--eval-timeout-s", type=int, default=1800)
+    parser.add_argument("--jobs", type=int, default=1, help="hpass-eval processes to run at once (CI: one per core)")
     parser.add_argument("--require-public", action="store_true", help="fail on missing or incomplete public replay infrastructure")
     parser.add_argument("--fail-on-regression", action="store_true", help="fail for tracked regressions or incomplete required public run")
     args = parser.parse_args(argv)
@@ -1123,8 +1146,8 @@ def main(argv=None):
             args.sealed_office_hash = hashlib.sha256(serialized).hexdigest()
         except (OSError, TypeError, ValueError) as exc:
             parser.error(f"invalid sealed office manifest ({type(exc).__name__})")
-    if args.seeds <= 0 or args.eval_timeout_s <= 0 or (args.max_starts_per_session is not None and args.max_starts_per_session < 0):
-        parser.error("use positive seeds and timeout, and a nonnegative start cap")
+    if args.seeds <= 0 or args.eval_timeout_s <= 0 or args.jobs <= 0 or (args.max_starts_per_session is not None and args.max_starts_per_session < 0):
+        parser.error("use positive seeds, timeout and jobs, and a nonnegative start cap")
     if not args.eval.is_file():
         parser.error("hpass-eval executable is missing")
     args.eval = args.eval.resolve()
@@ -1138,17 +1161,21 @@ def main(argv=None):
               "recovery_lead_ms": LOSS_MODES, "cohorts": []}
     if args.sealed_office_sessions is not None:
         report["sealed_office_manifest_sha256"] = args.sealed_office_hash
-    for cohort in discover(args):
-        if args.only and args.only not in cohort.label:
-            continue
+    global EVAL_SLOTS, JOBS
+    JOBS, EVAL_SLOTS = args.jobs, threading.BoundedSemaphore(args.jobs)
+
+    def replay_cohort(cohort):
         with tempfile.TemporaryDirectory(prefix="hpass-cold-replay-") as directory:
             try:
                 result = run_cohort(args, cohort, Path(directory))
             except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as failure:
                 reason = str(failure) if isinstance(failure, ValueError) and str(failure).startswith("evaluator exited") else type(failure).__name__
                 result = {"cohort": cohort.label, "status": "error", "reason": reason}
-            report["cohorts"].append(result)
-            print(f"[cold-replay] {cohort.label} {result['status']}", flush=True)
+        print(f"[cold-replay] {cohort.label} {result['status']}", flush=True)
+        return result
+
+    cohorts = [cohort for cohort in discover(args) if not (args.only and args.only not in cohort.label)]
+    report["cohorts"].extend(in_parallel([lambda cohort=cohort: replay_cohort(cohort) for cohort in cohorts]))
     regressions = [(entry["cohort"], stratum) for entry in report["cohorts"]
                    for stratum, values in entry.get("tracking", {}).items() if values.get("status") == "regression"]
     failed = [entry["cohort"] for entry in report["cohorts"] if entry["status"] == "error"

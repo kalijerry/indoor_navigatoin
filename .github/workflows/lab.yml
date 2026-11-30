@@ -72,6 +72,11 @@ jobs:
       # （同一提交两次：P90 27.4 m / 34.0 m），把波动误判成退步。固定散列让回放可复现。
       SWIFT_DETERMINISTIC_HASHING: "1"
     steps:
+      # hpass-eval 是单线程的；回放按核数并行（macos-15 托管机 3 核）。每次回放各写各的文件、结果按固定顺序汇总，
+      # 并行不改变任何数字，只缩短时间。
+      - name: Count cores
+        run: echo "LAB_JOBS=$(sysctl -n hw.ncpu 2>/dev/null || nproc)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - uses: dorny/paths-filter@v3
@@ -216,7 +221,7 @@ jobs:
           python3 tools/lab/cold_start_replay.py --work "$WORK" \
             --eval ios/HPASSKit/.build/release/hpass-eval --tier "$TIER" --out cold-start-replay.json \
             --require-public --all-office-survey-folds --baseline-sequence "$COLD_BASELINE" --candidate-sequence "$COLD_CANDIDATE" \
-            --sequence-retrieval-diagnostics \
+            --sequence-retrieval-diagnostics --jobs "$LAB_JOBS" \
             --office-corridor tools/lab/office-corridor-mask.geojson
           status=$?
           set -e
@@ -235,7 +240,7 @@ jobs:
           ONLY: ${{ github.event.inputs.only }}
         run: |
           python3 tools/lab/lab.py run --tier "$TIER" --work "$WORK" \
-            --eval ios/HPASSKit/.build/release/hpass-eval --out lab-results.json ${ONLY:+--only "$ONLY"}
+            --eval ios/HPASSKit/.build/release/hpass-eval --out lab-results.json --jobs "$LAB_JOBS" ${ONLY:+--only "$ONLY"}
 
       - name: Replay survey overlap and same-place calibration
         id: survey_qa
