@@ -52,8 +52,9 @@ class OfficeWallReplayTests(unittest.TestCase):
         archived = []
         packages = []
 
-        def download(root):
-            return root / "map.json", [root / "fixture-survey"], [root / "fixture-private-live"]
+        def download(root, extra_live=()):
+            self.assertEqual(list(extra_live), [])
+            return root / "map.json", [root / "fixture-survey"], [root / "fixture-private-live"], []
 
         def git(argv, **kwargs):
             self.assertTrue(replay.PRIVATE_ENV.isdisjoint(kwargs["env"]))

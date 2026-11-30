@@ -124,6 +124,19 @@ public extension MagneticConfig {
         return c
     }
 
+    /// 跟踪档的跟踪策略（和 `tracking(odometry:)` 里「跟踪策略」那几项同值），冷启动定到之后打开
+    /// （`trackingAfterColdConvergence`）。只改策略，不改似然标定和运动参数。
+    mutating func applyTrackingStrategy() {
+        jumpConfirmUpdates = max(jumpConfirmUpdates, 15)
+        randomInjectionConverged = 0
+        keepClusterRequiresNear = true
+        zeroConfidenceOffMap = false
+        localRecovery = true
+        localRecoveryGlobalAfterCm = TrackingProfile.localRecoveryGlobalAfterCm
+        lostConfidence = TrackingProfile.lostConfidence
+        lostConfidenceWithExternalPrior = TrackingProfile.lostConfidenceWithExternalPrior
+    }
+
     /// 跟踪档换运动来源（只改和运动来源有关的那几项）。不是跟踪档时什么都不做。
     mutating func applyTrackingOdometry(_ odometry: OdometrySource) {
         guard trackingOdometry != nil else { return }
@@ -196,6 +209,9 @@ public extension MagneticConfig {
         c.honestUncertainty = true
         c.reportScaleSigma = visualOdometry ? ReportedUncertainty.vioScaleSigma : ReportedUncertainty.pdrScaleSigma
         c.magOnlyColdStartReports = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
+        // 定到之后换成跟踪档（顾客都是冷启动：没有这一步，走到没采过的地方置信度清零→判丢→全图跳，
+        // 远跳确认、附近找回这些跟踪策略也永远用不上）。2026-11-30 办公室实测：走进没采过的厨房后跳回走廊 9.9 m
+        c.trackingAfterColdConvergence = true
         if magOnlyColdStartAllowed(mapAreaM2: mapAreaM2) {
             c.coldStartParticleCount = SmallMapColdStart.particleCount
             c.coldChallenger = true

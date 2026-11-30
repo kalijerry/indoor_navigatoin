@@ -99,6 +99,7 @@ jobs:
               - 'ios/HPASSKit/Package.swift'
               - 'ios/HPASSKit/Sources/**'
               - 'tools/lab/office_wall_replay.py'
+              - 'tools/lab/office-live-extra.txt'
 
       - name: Replay office-v1 wall tracking (report only)
         id: office_wall
@@ -117,7 +118,7 @@ jobs:
           report="$RUNNER_TEMP/office-wall-report.md"
           status=0
           python3 tools/lab/office_wall_replay.py --baseline "$BASE_REF" --candidate "$CANDIDATE_REF" \
-            --runs 3 --format markdown > "$report" || status=$?
+            --runs 3 --extra-live tools/lab/office-live-extra.txt --format markdown > "$report" || status=$?
           if [ "$status" -ne 0 ]; then
             printf '\n### Office-v1 paired replay\n\nReplay unavailable (exit %s); see the replay step log.\n' "$status" > "$report"
           fi

@@ -34,7 +34,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def download_dev(root):
+def download_dev(root, extra_live=()):
     base = os.environ.get("HPASS_URL", "").rstrip("/")
     token = os.environ.get("HPASS_KEY", "")
     if not base or not token:
@@ -97,7 +97,24 @@ def download_dev(root):
         (survey if kind == "survey" else live).append(dst)
     if not survey or not live:
         raise ReplayError("No eligible dev survey or live sessions.")
-    return map_path, survey, live
+    # Extra live runs outside office-v1 (e.g. the latest field test): same camera-off inputs, reported separately.
+    extra = []
+    for name in extra_live:
+        if not re.fullmatch(r"mag_[0-9]{8}_[0-9]{6}_files", name):
+            raise ReplayError("Unexpected extra live session name.")
+        dst = root / "extra" / name
+        dst.mkdir(parents=True)
+        with zipfile.ZipFile(io.BytesIO(get("/api/sessions/" + urllib.parse.quote(name + ".zip", safe="")))) as archive:
+            for member in archive.infolist():
+                leaf = Path(member.filename).name
+                if not member.is_dir() and leaf in {"imu.csv", "mag_raw.csv", "meta.json"}:
+                    with (dst / leaf).open("xb") as out, archive.open(member) as src:
+                        shutil.copyfileobj(src, out)
+        (dst / "arkit_pose.csv").write_text("t_ms\n", encoding="utf-8")
+        if not (dst / "imu.csv").is_file():
+            raise ReplayError("An extra live archive is missing replay inputs.")
+        extra.append(dst)
+    return map_path, survey, live, extra
 
 
 def aggregate(path, expected):
@@ -148,15 +165,20 @@ def markdown(result):
              f'{result["dev_survey"]} dev surveys; {result["dev_live"]} dev live sessions.']
     if "runs_per_session" not in result:
         return "\n".join(lines)
-    lines.extend([f'{result["runs_per_session"]} runs per session and revision; no reference track.', "",
-                  "| Revision | Jumps > 3 m | Estimated path / matched PDR path | Reporting share |",
-                  "|---|---:|---:|---:|"])
-    for name in ("baseline", "candidate"):
-        m = result[name]
-        ratio = m["fused_pdr_ratio"]
-        path_ratio = "n/a" if ratio is None else f"{ratio:.3f}×"
-        lines.append(f'| {name.title()} (`{result[name + "_commit"][:12]}`) | {m["jumps_gt_3m"]} | '
-                     f'{path_ratio} | {m["report_share"]:.1%} |')
+    lines.append(f'{result["runs_per_session"]} runs per session and revision; no reference track.')
+    groups = [("", "")]
+    if result.get("extra_live"):
+        groups.append(("extra_", f'Extra live sessions outside office-v1 ({result["extra_live"]}), same map:'))
+    for prefix, title in groups:
+        lines.extend([""] + ([title, ""] if title else []) + [
+            "| Revision | Jumps > 3 m | Estimated path / matched PDR path | Reporting share |",
+            "|---|---:|---:|---:|"])
+        for name in ("baseline", "candidate"):
+            m = result[prefix + name]
+            ratio = m["fused_pdr_ratio"]
+            path_ratio = "n/a" if ratio is None else f"{ratio:.3f}×"
+            lines.append(f'| {name.title()} (`{result[name + "_commit"][:12]}`) | {m["jumps_gt_3m"]} | '
+                         f'{path_ratio} | {m["report_share"]:.1%} |')
     return "\n".join(lines)
 
 
@@ -167,6 +189,8 @@ def main(argv=None):
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--format", choices=("json", "markdown"), default="json",
                         help="Markdown reports missing credentials or HTTP 401/403 as a successful skip.")
+    parser.add_argument("--extra-live", default="",
+                        help="File listing extra live session names (one per line, # comments) replayed and reported separately.")
     parser.add_argument("--prepare-only", action="store_true", help="Check access to every dev input without compiling Swift.")
     args = parser.parse_args(argv)
     if args.runs <= 0:
@@ -181,15 +205,20 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="hpass-office-wall-") as tmp:
         root = Path(tmp)
         try:
-            map_path, survey, live = download_dev(root)
+            extra_names = []
+            if args.extra_live:
+                for line in Path(args.extra_live).read_text(encoding="utf-8").splitlines():
+                    line = line.split("#", 1)[0].strip()
+                    if line:
+                        extra_names.append(line)
+            map_path, survey, live, extra = download_dev(root, extra_names)
         except DatasetAccessDenied:
             if args.format != "markdown":
                 raise
             print(f"\n{HEADING}\n\nskipped: no access")
             return
-        result = {"dataset": "office-v1", "dev_survey": len(survey), "dev_live": len(live)}
+        result = {"dataset": "office-v1", "dev_survey": len(survey), "dev_live": len(live), "extra_live": len(extra)}
         if not args.prepare_only:
-            expected = {(p.name, run) for p in live for run in range(1, args.runs + 1)}
             env = {k: v for k, v in os.environ.items() if k not in PRIVATE_ENV}
             env["SWIFT_DETERMINISTIC_HASHING"] = "1"
             result["runs_per_session"] = args.runs
@@ -203,16 +232,20 @@ def main(argv=None):
                 except subprocess.CalledProcessError:
                     raise ReplayError(f"Could not archive the {name} HPASSKit revision.") from None
                 result[name + "_commit"] = commit
-                track = root / (name + ".csv")
-                with (root / (name + ".log")).open("w", encoding="utf-8") as log:
-                    process = subprocess.run([swift, "run", "-c", "release", "--package-path", str(package),
-                        "hpass-eval", "--map", str(map_path), "--build", ",".join(map(str, survey)),
-                        "--test", ",".join(map(str, live)), "--map-build", "production", "--motion", "pdr-imu",
-                        "--no-reference", "--no-ble", "--rooms", "--carry-motion", "--runs", str(args.runs),
-                        "--odo-out", str(track)], env=env, stdout=log, stderr=subprocess.STDOUT)
-                    if process.returncode:
-                        raise ReplayError(f"{name} hpass-eval failed (exit {process.returncode}).")
-                result[name] = aggregate(track, expected)
+                for prefix, tests in (("", live), ("extra_", extra)):
+                    if not tests:
+                        continue
+                    track = root / (prefix + name + ".csv")
+                    with (root / (prefix + name + ".log")).open("w", encoding="utf-8") as log:
+                        process = subprocess.run([swift, "run", "-c", "release", "--package-path", str(package),
+                            "hpass-eval", "--map", str(map_path), "--build", ",".join(map(str, survey)),
+                            "--test", ",".join(map(str, tests)), "--map-build", "production", "--motion", "pdr-imu",
+                            "--no-reference", "--no-ble", "--rooms", "--carry-motion", "--runs", str(args.runs),
+                            "--odo-out", str(track)], env=env, stdout=log, stderr=subprocess.STDOUT)
+                        if process.returncode:
+                            raise ReplayError(f"{name} hpass-eval failed (exit {process.returncode}).")
+                    result[prefix + name] = aggregate(
+                        track, {(p.name, run) for p in tests for run in range(1, args.runs + 1)})
         print(markdown(result) if args.format == "markdown" else json.dumps(result, indent=2))
 
 
