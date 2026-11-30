@@ -167,7 +167,7 @@ mx..mz = 0,0,0 的行（没有偏置时）不是校准值：离线估偏置（`S
 
 ## 实时定位 / 盲测会话（`mag-tracks/<时间>_files/`，`meta.json` 里 `live: true`）
 
-不开摄像头也录。文件：`imu.csv`（v4）、`mag_raw.csv`、`ble.csv`、`signs.csv`、`track.csv`（结束时拷入）、`meta.json`；
+不开摄像头也录。文件：`imu.csv`（v4）、`mag_raw.csv`、`ble.csv`、`signs.csv`、`track.csv`（结束时拷入）、`ui.csv`、`meta.json`；
 开了「视觉增强」且摄像头打开过时另有 `arkit_pose.csv` 等（`arkit: true`）。盲测会话另有 `acc_raw.csv`。
 
 `track.csv`：
@@ -182,6 +182,17 @@ t_ms,x_cm,y_cm,unc_cm,conf,pdr_x,pdr_y,heading_deg,steps,b_total,b_vert,b_horiz,
 - `carry_mode`：盲测会话声明的携带方式（中途切换后跟着变），普通定位为空。
 - `carry_auto`：惯导引擎自动判的携带方式（texting / upright / calling / swinging / pocket / bag / still / unknown；「按携带方式调整」关着时恒为 unknown）。
 - `frozen`：1 = 静止冻结中（房间图地图上坐着不动够久，粒子不随伪步移动）。
+
+`ui.csv`（随会话目录导出、上传；旧会话可能没有）：
+
+```csv
+t_ms,x_cm,y_cm,converged,loc_state,unc_cm,jump_reason
+```
+
+- 普通发布和 `track.csv` 共用传感器时间戳，坐标是平滑后实际送去绘制的蓝点，不是候选坐标。开始搜索、手动修正、直接视觉定点等即时事件用事件时刻，未必有对应的 `track.csv` 行。
+- 没有蓝点时坐标和 `unc_cm` 留空；丢失时保留最后画出的点和它的不确定度。距离及不确定度单位均为 cm；`converged` 为 0/1；`loc_state` 为 `searching`、`tracking`、`lost` 或 `coasting`。
+- 只有蓝点比上一次可见位置移动 **>3 m** 时才写 `jump_reason`，中间无点也保留比较基准；首次出现不是跳点。原因码：`cluster_switch`、`challenger_relocation`、`recovery_after_lost`（局部找回或旧版回捕兜底）、`reacquisition`（全局重获）、`manual_fix`、`coast_reanchor`、`visual_fix`、`unknown`。
+- `review.csv` 仍专供视觉真值复核，可能只有表头；缺少 `ui.csv` 不能解读为零跳点。
 
 `acc_raw.csv`（盲测机 / 伴随真值机，对时用）：`t_ms,ax,ay,az`，≈100 Hz 原始加速度计（`CMAccelerometerData`），
 m/s²，Android 约定（含重力，平放 az ≈ +9.81）。

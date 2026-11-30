@@ -1,0 +1,82 @@
+import XCTest
+@testable import HPASSKit
+
+final class SustainedClusterTests: XCTestCase {
+    private let sample = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
+
+    private func localizer(wall: Bool = false, updateCm: Double = 50) -> MagneticLocalizer {
+        let field = MagneticFieldMap(widthCm: 1200, heightCm: 2400, cellCm: 50,
+                                     cells: Array(repeating: sample, count: 24 * 48),
+                                     sigmas: Array(repeating: nil, count: 24 * 48))
+        let floor = [Point2(0, 0), Point2(1200, 0), Point2(1200, 2400), Point2(0, 2400)]
+        let walls = wall ? [MapRect(center: Point2(550, 1200), width: 2400, thickness: 50, rotationDeg: 90)] : []
+        let walk = WalkableMap(units: [MapUnit(id: "floor", polygon: floor)], doors: [], walls: walls,
+                               obstacles: [], widthCm: 1200, heightCm: 2400)
+        var c = MagneticConfig()
+        c.particleCount = 100
+        c.coldStartParticleCount = 100
+        c.updateDistanceCm = updateCm
+        c.sustainedClusterEvidence = true
+        c.uniformHeadingWhenUnknown = false
+        c.initialHeadingBiasSigmaDeg = 0
+        c.headingBiasWalkDegPerM = 0
+        c.initialScaleSigma = 0
+        c.scaleWalkPerM = 0
+        c.positionNoiseFraction = 0
+        c.positionNoiseFloorCm = 0
+        c.resampleThreshold = 0
+        c.jumpConfirmUpdates = 4
+        return MagneticLocalizer(field: field, walkable: walk, config: c, seed: 10)
+    }
+
+    func testColdLockNeedsSameWinnerMarginFreshUpdatesAndWalkedDistance() {
+        let l = localizer(updateCm: 25)
+        l.reset(start: nil)
+        var y = 225.0
+        func tick(left: Int, fresh: Bool = true) -> MagneticEstimate {
+            l.setParticleCloudForTesting { Point2($0 < left ? 275 : 825, y) }
+            y += 25
+            return l.step(delta: Point2(0, 25), feature: sample, magneticReadingFresh: fresh)
+        }
+        for i in 0..<8 {
+            let e = tick(left: i.isMultiple(of: 2) ? 80 : 20)
+            XCTAssertEqual(e.position.x, i.isMultiple(of: 2) ? 275 : 825, accuracy: 1e-6)
+            XCTAssertFalse(e.converged)
+        }
+        for _ in 0..<8 { XCTAssertFalse(tick(left: 63).converged, "势均力敌不能首锁") }
+        for _ in 0..<8 { XCTAssertFalse(tick(left: 80, fresh: false).converged, "旧读数不能累积证据") }
+        for _ in 0..<6 { XCTAssertFalse(tick(left: 80).converged, "更新够了、路程还不够") }
+        XCTAssertTrue(tick(left: 80).converged)
+    }
+
+    func testOrdinarySwitchCannotCrossWallEvenWithSustainedEvidence() {
+        for hasWall in [true, false] {
+            let l = localizer(wall: hasWall)
+            l.reset(start: Point2(275, 225), spreadCm: 0)
+            var y = 225.0
+            func tick() -> MagneticEstimate {
+                l.setParticleCloudForTesting { Point2($0 < 5 ? 275 : 825, y) }
+                y += 50
+                return l.step(delta: Point2(0, 50), feature: sample)
+            }
+            for _ in 0..<3 {
+                let e = tick()
+                XCTAssertTrue(e.converged)
+                XCTAssertEqual(e.position.x, 275, accuracy: 1e-6, "旧簇虽弱也不能立即换")
+            }
+            let confirmed = tick()
+            if hasWall {
+                XCTAssertNil(confirmed.positionChange)
+                XCTAssertGreaterThanOrEqual(confirmed.uncertaintyCm, l.config.lostUncertaintyCm)
+                for _ in 0..<6 {
+                    let e = tick()
+                    XCTAssertTrue(e.converged)
+                    XCTAssertEqual(e.position.x, 275, accuracy: 1e-6)
+                }
+            } else {
+                XCTAssertEqual(confirmed.position.x, 825, accuracy: 1e-6)
+                XCTAssertEqual(confirmed.positionChange, .clusterSwitch)
+            }
+        }
+    }
+}

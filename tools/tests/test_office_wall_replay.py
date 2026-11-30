@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -17,6 +18,41 @@ import office_wall_replay as replay  # noqa: E402
 
 
 class OfficeWallReplayTests(unittest.TestCase):
+    def test_recorded_ui_is_optional_and_counts_frozen_dots_separately(self):
+        with tempfile.TemporaryDirectory() as td:
+            old, new = Path(td) / "old", Path(td) / "new"
+            new.mkdir()
+            self.assertIsNone(replay.published_ui_summary([old, new]))
+            (new / "ui.csv").write_text(
+                "t_ms,x_cm,y_cm,converged,loc_state,unc_cm,jump_reason\n"
+                "1000,,,0,searching,,\n"
+                "1100,100,200,1,tracking,50,\n"
+                "1200,100,200,0,lost,50,\n"
+                "1300,425,200,1,tracking,50,recovery_after_lost\n"
+                "1400,435,200,1,coasting,60,\n"
+                "1500,765,200,1,tracking,70,unknown\n", encoding="utf-8")
+            stats = replay.published_ui_summary([old, new])
+        self.assertEqual(stats["sessions"], 1)
+        self.assertEqual(stats["shown_share"], 0.833)
+        self.assertEqual(stats["converged_share"], 0.667)
+        self.assertEqual(stats["states"]["lost"], 1)
+        self.assertEqual(stats["jumps_gt_3m"], 2)
+        self.assertEqual(stats["jump_reasons"], {"recovery_after_lost": 1, "unknown": 1})
+
+    def test_first_fix_reports_elapsed_time_and_walked_distance(self):
+        with tempfile.TemporaryDirectory() as td:
+            track = Path(td) / "odo.csv"
+            track.write_text("session,run,t_ms,ref_x,ref_y,odo_x,odo_y,est_x,est_y,converged\n"
+                             "a,1,1000,,,0,0,,,0\n"
+                             "a,1,1250,,,30,0,,,0\n"
+                             "a,1,2000,,,30,40,200,200,1\n"
+                             "a,2,900,,,0,0,,,0\n", encoding="utf-8")
+            stats = replay.aggregate(track, {("a", 1), ("a", 2)})
+        self.assertEqual(stats["tracks_with_fix"], 1)
+        self.assertEqual(stats["median_first_fix_s"], 1)
+        self.assertEqual(stats["median_first_fix_m"], 0.7)
+        self.assertEqual(stats["report_share"], 0.25)
+
     def test_missing_secrets_are_a_successful_ci_skip(self):
         output = io.StringIO()
         with patch.dict(os.environ, {"HPASS_URL": "", "HPASS_KEY": ""}), redirect_stdout(output):

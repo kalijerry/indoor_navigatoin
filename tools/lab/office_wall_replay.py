@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Paired, camera-off office-v1 dev replay; only aggregate metrics leave the temp directory."""
 import argparse
+from collections import Counter
 import csv
 import io
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import statistics
 import subprocess
 import tempfile
 import urllib.error
@@ -83,6 +85,8 @@ def download_dev(root, extra_live=()):
         if kind == "survey":
             allow |= {"arkit_pose.csv", "anchors.csv", "quality.json", "heading.csv", "ble.csv",
                       "signs.csv", "marks.csv", "device.csv", "depth_lateral.csv", "baro.csv", "pedometer.csv"}
+        else:
+            allow.add("ui.csv")  # Optional, observed UI diagnostics only; never used as a replay input.
         with zipfile.ZipFile(io.BytesIO(get("/api/sessions/" + urllib.parse.quote(file, safe="")))) as archive:
             for member in archive.infolist():
                 leaf = Path(member.filename).name
@@ -107,7 +111,7 @@ def download_dev(root, extra_live=()):
         with zipfile.ZipFile(io.BytesIO(get("/api/sessions/" + urllib.parse.quote(name + ".zip", safe="")))) as archive:
             for member in archive.infolist():
                 leaf = Path(member.filename).name
-                if not member.is_dir() and leaf in {"imu.csv", "mag_raw.csv", "meta.json"}:
+                if not member.is_dir() and leaf in {"imu.csv", "mag_raw.csv", "meta.json", "ui.csv"}:
                     with (dst / leaf).open("xb") as out, archive.open(member) as src:
                         shutil.copyfileobj(src, out)
         (dst / "arkit_pose.csv").write_text("t_ms\n", encoding="utf-8")
@@ -115,6 +119,36 @@ def download_dev(root, extra_live=()):
             raise ReplayError("An extra live archive is missing replay inputs.")
         extra.append(dst)
     return map_path, survey, live, extra
+
+
+def published_ui_summary(sessions):
+    """Summarize actual published positions, not track.csv candidates or visual review."""
+    known_reasons = {"cluster_switch", "challenger_relocation", "recovery_after_lost",
+                     "reacquisition", "manual_fix", "visual_fix", "coast_reanchor"}
+    known_states = {"searching", "tracking", "lost", "coasting"}
+    states, jumps = Counter(), Counter()
+    files = ticks = shown = converged = 0
+    for session in sessions:
+        path = session / "ui.csv"
+        if not path.is_file():
+            continue
+        before = ticks
+        with path.open(newline="", encoding="utf-8") as stream:
+            for row in csv.DictReader(stream):
+                ticks += 1
+                shown += bool(row["x_cm"] and row["y_cm"])
+                converged += row["converged"] == "1"
+                state = row["loc_state"]
+                states[state if state in known_states else "unknown"] += 1
+                reason = row["jump_reason"]
+                if reason:
+                    jumps[reason if reason in known_reasons else "unknown"] += 1
+        files += ticks > before
+    if not ticks:
+        return None  # Old or header-only logs are missing observations, not zero jumps.
+    return {"sessions": files, "ticks": ticks, "shown_share": round(shown / ticks, 3),
+            "converged_share": round(converged / ticks, 3), "states": dict(states),
+            "jumps_gt_3m": sum(jumps.values()), "jump_reasons": dict(jumps)}
 
 
 def aggregate(path, expected):
@@ -126,18 +160,25 @@ def aggregate(path, expected):
             key = (row["session"], int(row["run"]))
             pdr = (float(row["odo_x"]), float(row["odo_y"]))
             shown = (float(row["est_x"]), float(row["est_y"])) if row["converged"] == "1" else None
-            tracks.setdefault(key, []).append((pdr, shown))
+            t = row.get("t_ms")
+            tracks.setdefault(key, []).append((pdr, shown, int(t) if t else None))
     if tracks.keys() != expected:
         raise ReplayError(f"Incomplete replay: got {len(tracks)} tracks, expected {len(expected)}.")
     jumps, reported, ticks, tracks_with_fix = 0, 0, 0, 0
     fused_cm, paired_pdr_cm, all_pdr_cm = 0., 0., 0.
+    first_fix_s, first_fix_m = [], []
     for rows in tracks.values():
-        odometry = [p for p, _ in rows]
-        points = [(i, p) for i, (_, p) in enumerate(rows) if p is not None]
+        odometry = [p for p, _, _ in rows]
+        points = [(i, p) for i, (_, p, _) in enumerate(rows) if p is not None]
         ticks += len(rows)
         reported += len(points)
         tracks_with_fix += bool(points)
         all_pdr_cm += sum(math.dist(a, b) for a, b in zip(odometry, odometry[1:]))
+        if points:
+            i = points[0][0]
+            first_fix_m.append(sum(math.dist(a, b) for a, b in zip(odometry[:i], odometry[1:i + 1])) / 100)
+            if rows[0][2] is not None and rows[i][2] is not None:
+                first_fix_s.append((rows[i][2] - rows[0][2]) / 1000)
         # Reappearing at a different location also counts as a jump from the last displayed point.
         for (i, a), (j, b) in zip(points, points[1:]):
             distance = math.dist(a, b)
@@ -147,7 +188,9 @@ def aggregate(path, expected):
     return {"jumps_gt_3m": jumps, "fused_m": round(fused_cm / 100, 2),
             "pdr_matched_m": round(paired_pdr_cm / 100, 2), "pdr_all_m": round(all_pdr_cm / 100, 2),
             "fused_pdr_ratio": round(fused_cm / paired_pdr_cm, 3) if paired_pdr_cm else None,
-            "report_share": round(reported / ticks, 3), "tracks_with_fix": tracks_with_fix}
+            "report_share": round(reported / ticks, 3), "tracks_with_fix": tracks_with_fix,
+            "median_first_fix_s": round(statistics.median(first_fix_s), 2) if first_fix_s else None,
+            "median_first_fix_m": round(statistics.median(first_fix_m), 2) if first_fix_m else None}
 
 
 def source_tree(commit, repo, dst, env):
@@ -171,14 +214,21 @@ def markdown(result):
         groups.append(("extra_", f'Extra live sessions outside office-v1 ({result["extra_live"]}), same map:'))
     for prefix, title in groups:
         lines.extend([""] + ([title, ""] if title else []) + [
-            "| Revision | Jumps > 3 m | Estimated path / matched PDR path | Reporting share |",
-            "|---|---:|---:|---:|"])
+            "| Revision | Jumps > 3 m | Estimated path / matched PDR path | Reporting share | Median first fix (s / m) |",
+            "|---|---:|---:|---:|---:|"])
         for name in ("baseline", "candidate"):
             m = result[prefix + name]
             ratio = m["fused_pdr_ratio"]
             path_ratio = "n/a" if ratio is None else f"{ratio:.3f}×"
+            ttff = " / ".join("n/a" if m[k] is None else f"{m[k]:.2f}"
+                              for k in ("median_first_fix_s", "median_first_fix_m"))
             lines.append(f'| {name.title()} (`{result[name + "_commit"][:12]}`) | {m["jumps_gt_3m"]} | '
-                         f'{path_ratio} | {m["report_share"]:.1%} |')
+                         f'{path_ratio} | {m["report_share"]:.1%} | {ttff} |')
+    for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
+        if (m := result.get(key)) is not None:
+            lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '
+                         f'{m["shown_share"]:.1%} visible, {m["converged_share"]:.1%} converged, '
+                         f'{m["jumps_gt_3m"]} jumps > 3 m.')
     return "\n".join(lines)
 
 
@@ -219,6 +269,9 @@ def main(argv=None):
             return
         result = {"dataset": "office-v1", "dev_survey": len(survey), "dev_live": len(live), "extra_live": len(extra)}
         if not args.prepare_only:
+            result["recorded_ui"] = published_ui_summary(live)
+            if extra:
+                result["extra_recorded_ui"] = published_ui_summary(extra)
             env = {k: v for k, v in os.environ.items() if k not in PRIVATE_ENV}
             env["SWIFT_DETERMINISTIC_HASHING"] = "1"
             result["runs_per_session"] = args.runs

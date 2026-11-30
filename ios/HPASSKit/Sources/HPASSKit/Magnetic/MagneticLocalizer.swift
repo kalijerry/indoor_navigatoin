@@ -163,6 +163,8 @@ public struct MagneticConfig {
     /// 期间继续跟着原来的簇走。防止一两次读数异常（比如系统重新校准磁力计）就把位置甩到别处。
     public var jumpGateCm: Double = 300
     public var jumpConfirmUpdates: Int = 6
+    /// 小场地冷启动：连续新鲜磁证据才能首锁；已锁后普通大跳还必须有直达的可走路段。
+    public var sustainedClusterEvidence = false
     /// 原来的簇权重占比低于这个值，就不再坚持，立刻切换。
     public var keepClusterMinMass: Double = 0.12
     /// 已收敛时注入随机粒子的比例（没收敛时用 `randomInjection`）。
@@ -336,6 +338,14 @@ public enum ColdStartGate {
     public static let searchTemperature: Double = 0
 }
 
+public enum MagneticPositionChange: String, Sendable {
+    case clusterSwitch = "cluster_switch"
+    case challengerRelocation = "challenger_relocation"
+    case recoveryAfterLost = "recovery_after_lost"
+    case reacquisition
+    case coastReanchor = "coast_reanchor"
+}
+
 public struct MagneticEstimate {
     /// 位置，cm，地图系。
     public var position: Point2
@@ -352,6 +362,8 @@ public struct MagneticEstimate {
     public var converged: Bool
     /// 位置仍在跟踪，但地磁尚未重新锚定；置信度和不确定度会随续航距离改变。
     public var inertialCoasting = false
+    /// 本节拍实际通过的定位分支；是否跳过 3 m 由显示端以实际绘点为准。
+    public var positionChange: MagneticPositionChange? = nil
     /// 估计点所在的房间（map.json 单元 id）。没有房间图或没打开 `MagneticConfig.reportRoom` 时为 nil
     public var roomId: String? = nil
     /// 房间置信度：全部粒子里落在 `roomId` 这个房间的权重占比（0...1）
@@ -436,8 +448,26 @@ struct MagRNG {
 
 /// 非线程安全，与其他 HPASSKit 对象一样要在同一串行队列上使用。
 public final class MagneticLocalizer {
+    private struct ClusterEvidence {
+        var center: Point2?
+        var startCm = 0.0
+        var count = 0
+
+        mutating func confirm(_ point: Point2, motion: Point2, pathCm: Double, updates: Int) -> Bool {
+            if let center, (center + motion).distance(to: point) <= 100 {
+                count += 1
+            } else {
+                startCm = pathCm
+                count = 1
+            }
+            center = point
+            return count >= updates && pathCm - startCm >= 150
+        }
+    }
+
     public var config: MagneticConfig {
         didSet {
+            if oldValue.sustainedClusterEvidence != config.sustainedClusterEvidence { clearClusterEvidence() }
             if oldValue.correlatedLikelihood != config.correlatedLikelihood {
                 resetMagneticHistory()
                 normalize()
@@ -502,6 +532,11 @@ public final class MagneticLocalizer {
     private var featureSum = MagneticFeature(total: 0, vertical: 0, horizontal: 0)
     private var featureCount = 0
     private var trustSum = 0.0
+    private var magneticWindowHasFreshEvidence = false
+    private var coldEvidence = ClusterEvidence()
+    private var switchEvidence = ClusterEvidence()
+    private var positionChange: MagneticPositionChange?
+    private var hasLockedSinceReset = false
     private var latLeftSum = 0.0, latLeftN = 0
     private var latRightSum = 0.0, latRightN = 0
     private var latHeadingSin = 0.0, latHeadingCos = 0.0, latN = 0
@@ -648,6 +683,7 @@ public final class MagneticLocalizer {
             lostSuppressRemainingCm = max(lostSuppressRemainingCm, max(suppressLostCm, 0))
         }
         lowStreak = 0
+        clearClusterEvidence()
         respreadCount += 1
     }
 
@@ -746,6 +782,7 @@ public final class MagneticLocalizer {
     /// 冷启动撒粒子的范围按新可走区域重算；落进新障碍物里的粒子挪到 2 m 内最近的可走处，挪不了的大幅降权。
     /// 后台挑战者一起换。
     public func replaceGeometry(walkable w: WalkableMap?, raycaster rc: ShelfRaycaster?) {
+        clearClusterEvidence()
         walkable = w
         unsurveyedCoastRooms = nil
         raycaster = rc
@@ -833,6 +870,10 @@ public final class MagneticLocalizer {
                       walkableTries: Int = 0) {
         leaveTrackingProfile()
         clearInertialCoast()
+        clearClusterEvidence()
+        magneticWindowHasFreshEvidence = false
+        positionChange = nil
+        hasLockedSinceReset = start != nil
         lastTrackedPosition = nil
         coldSequence.reset()
         sequenceHandoffAvailable = true
@@ -946,6 +987,7 @@ public final class MagneticLocalizer {
     public func declareLost() {
         clearWallStall()
         clearInertialCoast()
+        clearClusterEvidence()
         lastTrackedPosition = nil
         leaveTrackingProfile()
         if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence.reset() }
@@ -1157,6 +1199,7 @@ public final class MagneticLocalizer {
     @discardableResult
     public func step(delta: Point2, feature: MagneticFeature?, trust: Double = 1,
                      lateral: LateralObservation? = nil, magneticReadingFresh: Bool = true) -> MagneticEstimate {
+        positionChange = nil
         if stationaryFrozen {
             frozenBuffer.append((stationaryClockMs, delta))
             if frozenBuffer.count > 600 { frozenBuffer.removeFirst(frozenBuffer.count - 600) }
@@ -1175,7 +1218,12 @@ public final class MagneticLocalizer {
         if dist > 0 && coastDistanceCm != nil { normalize() }
         if dist > 0 {
             // 认定的位置跟着粒子的平均位移走
-            if coastDistanceCm == nil, let c = committed { committed = c + meanMotion }
+            if coastDistanceCm == nil, let c = committed {
+                let p = c + meanMotion
+                if !config.sustainedClusterEvidence || !hasConverged || isOrdinaryCorrectionClear(from: c, to: p) {
+                    committed = p
+                }
+            }
             motionSinceUpdate = motionSinceUpdate + meanMotion
             if config.localRecovery && trackingAnchored && coastDistanceCm == nil {
                 // 有把握（且没在走向丢失）时记下可靠位置；否则让它跟着推算走，并累计走过的路
@@ -1225,10 +1273,15 @@ public final class MagneticLocalizer {
             featureSum = featureSum + f * t
             trustSum += t
             featureCount += 1
+            if magneticReadingFresh, trust.isFinite, trust >= 0.5,
+               f.total.isFinite, f.vertical.isFinite, f.horizontal.isFinite {
+                magneticWindowHasFreshEvidence = true
+            }
         }
         // 冷启动时站着不动也要先做一次观测更新：把「全图任何地方」缩小到「磁场长这样的地方」，走起来才有的放矢
         let firstDue = coldStart && !firstUpdateDone && featureCount >= 3
         let due = travelledCm >= config.updateDistanceCm || firstDue
+        if due && !magneticWindowHasFreshEvidence { clearClusterEvidence() }
         if due, config.lateralWeight > 0, raycaster != nil, latN > 0 {
             updateLateral()
         }
@@ -1249,7 +1302,9 @@ public final class MagneticLocalizer {
             runChallenger(delta: stationaryFrozen ? .zero : delta, feature: duelFeature, trust: trust, mainUpdated: updateCount != updatesBefore)
         }
         let e = estimate()
-        if config.inertialCoast { lastTrackedPosition = e.converged ? e.position : nil }
+        if config.inertialCoast || config.sustainedClusterEvidence {
+            lastTrackedPosition = e.converged ? e.position : nil
+        }
         return e
     }
 
@@ -1258,6 +1313,12 @@ public final class MagneticLocalizer {
         featureSum = MagneticFeature(total: 0, vertical: 0, horizontal: 0)
         featureCount = 0
         trustSum = 0
+        magneticWindowHasFreshEvidence = false
+    }
+
+    private func clearClusterEvidence() {
+        coldEvidence = ClusterEvidence()
+        switchEvidence = ClusterEvidence()
     }
 
     private func clearInertialCoast() {
@@ -1307,6 +1368,7 @@ public final class MagneticLocalizer {
             coastDistanceCm = (p - start).length
             lowStreak = 0
             switchStreak = 0
+            switchEvidence = ClusterEvidence()
             holdingAgainstFar = false
             clearWallStall()
             lastMappedWeight = 0
@@ -1356,6 +1418,8 @@ public final class MagneticLocalizer {
         sinceFixCm = 0
         lastCenter = candidate.center
         motionSinceUpdate = .zero
+        if config.sustainedClusterEvidence { committed = candidate.center }
+        positionChange = .coastReanchor
         clearInertialCoast()
     }
 
@@ -1866,6 +1930,10 @@ public final class MagneticLocalizer {
         holdingAgainstFar = false
         let best = cluster(from: nil)
         guard hasConverged, let c = committed else { committed = best.center; switchStreak = 0; return }
+        if config.sustainedClusterEvidence {
+            decideSustainedCluster(best: best, from: c, previous: lastTrackedPosition ?? c)
+            return
+        }
         if config.wallStallRecovery && best.center.distance(to: c) > config.jumpGateCm
             && (tryingWallLocally || !hasRelocationCoverage(at: best.center)) {
             committed = cluster(from: c).center
@@ -1876,13 +1944,17 @@ public final class MagneticLocalizer {
         // 但也不每次都跳到最重的簇（两团粒子势均力敌时估计会来回闪）：另一团明显更重才换过去
         if lostSuppressRemainingCm > 0 {
             switchStreak = 0
-            if best.center.distance(to: c) <= config.jumpGateCm { committed = best.center; return }
+            if best.center.distance(to: c) <= config.jumpGateCm { commitCluster(best.center, from: c); return }
             let mine = cluster(from: c)
-            committed = (best.mass > max(1.5 * mine.mass, 0.4) || mine.mass < config.keepClusterMinMass) ? best.center : mine.center
+            if best.mass > max(1.5 * mine.mass, 0.4) || mine.mass < config.keepClusterMinMass {
+                commitCluster(best.center, from: c)
+            } else {
+                committed = mine.center
+            }
             return
         }
         if best.center.distance(to: c) <= config.jumpGateCm {
-            committed = best.center
+            commitCluster(best.center, from: c)
             switchStreak = 0
             return
         }
@@ -1890,13 +1962,13 @@ public final class MagneticLocalizer {
         // 跟踪策略：只有新簇离得近才「立刻切」，远处的簇照样要连续确认
         let near = !config.keepClusterRequiresNear || best.center.distance(to: c) <= 2 * config.jumpGateCm
         if mine.mass < config.keepClusterMinMass && near {
-            committed = best.center                 // 原来的簇已经快没了，不再坚持
+            commitCluster(best.center, from: c)      // 原来的簇已经快没了，不再坚持
             switchStreak = 0
             return
         }
         switchStreak += 1
         if switchStreak >= config.jumpConfirmUpdates {
-            committed = best.center
+            commitCluster(best.center, from: c)
             switchStreak = 0
         } else {
             committed = mine.center
@@ -1905,29 +1977,93 @@ public final class MagneticLocalizer {
         }
     }
 
+    private func commitCluster(_ point: Point2, from previous: Point2) {
+        committed = point
+        if previous.distance(to: point) > 300 { positionChange = .clusterSwitch }
+    }
+
+    private func isOrdinaryCorrectionClear(from a: Point2, to b: Point2) -> Bool {
+        guard field.contains(b) else { return false }
+        let large = a.distance(to: b) > 300
+        guard let w = walkable else { return !large }
+        let clear = large ? w.isRouteSegmentClear(from: a, to: b) : w.isSegmentClear(from: a, to: b)
+        return clear && !(w.rooms?.crossesWithoutDoor(from: a, to: b) ?? false)
+    }
+
+    private func decideSustainedCluster(best: (center: Point2, mass: Double, unc: Double),
+                                       from c: Point2, previous: Point2) {
+        let threshold = min(config.jumpGateCm, 300)
+        let far = max(c.distance(to: best.center), previous.distance(to: best.center)) > threshold
+        if !far {
+            switchEvidence = ClusterEvidence()
+            if isOrdinaryCorrectionClear(from: previous, to: best.center) { committed = best.center }
+            return
+        }
+        let mine = cluster(from: c, refine: false)
+        let clear = isOrdinaryCorrectionClear(from: c, to: best.center)
+            && isOrdinaryCorrectionClear(from: previous, to: best.center)
+        if clear, magneticWindowHasFreshEvidence, lastMappedWeight > 0,
+           best.mass > max(1.5 * mine.mass, 0.4),
+           !config.wallStallRecovery || (!tryingWallLocally && hasRelocationCoverage(at: best.center)) {
+            if switchEvidence.confirm(best.center, motion: motionSinceUpdate, pathCm: pathSinceResetCm,
+                                      updates: max(4, config.jumpConfirmUpdates)) {
+                commitCluster(best.center, from: previous)
+                switchEvidence = ClusterEvidence()
+                return
+            }
+        } else {
+            switchEvidence = ClusterEvidence()
+        }
+        // 保留推算锚点，不让均值漂移或「旧簇太轻 → 判丢 → 同一远簇回捕」绕过这道门。
+        // #100 的独立挑战者仍在比较同段读数，可以纠正真的错锁。
+        holdingAgainstFar = mine.mass < config.keepClusterMinMass && best.mass > 0.4
+    }
+
     /// 收敛与丢失：
     /// - 没收敛：连续几次更新都落在一个小簇里就算收敛，冷启动时同时把粒子数缩到 `particleCount`；
     /// - 已收敛：置信度持续很低（走进没采过的地方、磁场对不上）就算丢失，`converged` 变回 false。
     private func checkConvergence() {
         let e = estimate(reportingUncertainty: false)
         // 簇中心应当按实际走的方向和距离移动；凑巧在别处匹配上的「簇」会忽东忽西，不算
-        let consistent = lastCenter.map { ($0 + motionSinceUpdate).distance(to: e.position) <= 100 } ?? false
+        let evidenceMotion = motionSinceUpdate
+        let consistent = lastCenter.map { ($0 + evidenceMotion).distance(to: e.position) <= 100 } ?? false
         lastCenter = e.position
         motionSinceUpdate = .zero
         let unc = e.clusterUncertaintyCm ?? e.uncertaintyCm
         let good = unc <= config.convergedUncertaintyCm && e.confidence >= config.convergedConfidence
             && !convergenceBlocked
         if !hasConverged {
-            if magOnlyColdStartSuppressed { convergedStreak = 0; return }
+            if magOnlyColdStartSuppressed { convergedStreak = 0; coldEvidence = ClusterEvidence(); return }
             if usesSequenceHandoff, let distance = sequenceHandoffAtCm,
-               !coldSequence.hasFreshConfirmation(since: distance) { convergedStreak = 0; return }
+               !coldSequence.hasFreshConfirmation(since: distance) {
+                convergedStreak = 0
+                coldEvidence = ClusterEvidence()
+                return
+            }
             let gated = coldStartGateActive
-            let pass = good && consistent && (!gated || coldGatePasses(e)) && (!usesColdSequence
+            let gatePasses = good && (!gated || coldGatePasses(e))
+            let pass = gatePasses && consistent && (!usesColdSequence
                 || coldSequence.agrees(with: e.position, field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph,
                                        allowUnavailable: config.coldSequenceVeto))
             convergedStreak = pass ? convergedStreak + 1 : 0
-            if convergedStreak >= (gated ? max(config.coldMinStreak, 1) : 3) {
+            var sustained = true
+            if config.sustainedClusterEvidence && coldStart && !trackingAnchored && !externalPriorApplied {
+                // 从首个合格更新开始，再走 1.5 m，至少四个独立的磁观测窗口。
+                // 第一拍还没有上一簇时可启动计数；随后必须跟上同一个移动假设。
+                if gatePasses, magneticWindowHasFreshEvidence, lastMappedWeight > 0,
+                   (!usesColdSequence || pass), coldWinnerBeatsDistantAlternative(at: e.position) {
+                    sustained = coldEvidence.confirm(e.position, motion: evidenceMotion, pathCm: pathSinceResetCm, updates: 4)
+                } else {
+                    coldEvidence = ClusterEvidence()
+                    sustained = false
+                }
+            }
+            if sustained && convergedStreak >= (gated ? max(config.coldMinStreak, 1) : 3) {
+                if hasLockedSinceReset { positionChange = recoveringLocally ? .recoveryAfterLost : .reacquisition }
+                hasLockedSinceReset = true
                 hasConverged = true
+                if config.sustainedClusterEvidence { committed = e.position }
+                clearClusterEvidence()
                 sequenceHandoffAvailable = false
                 sequenceHandoffAtCm = nil
                 lowStreak = 0
@@ -1945,6 +2081,23 @@ public final class MagneticLocalizer {
         let bad = e.confidence < effectiveLostConfidence || unc > config.lostUncertaintyCm
         lowStreak = bad ? lowStreak + 1 : 0
         if lowStreak >= config.lostUpdates { loseTrack() }
+    }
+
+    /// 远簇中心默认相隔至少 5 m（且不小于两个簇半径）。整个远簇的权重不可能超过
+    /// 分界线外的总权重；用此上界可覆盖多个远簇及跨格簇，不会漏掉分散的第二峰。
+    private func coldWinnerBeatsDistantAlternative(at center: Point2) -> Bool {
+        guard let mx = logw.max(), mx.isFinite else { return false }
+        let radius = config.clusterRadiusCm
+        let outside = max(config.coldModeSeparationCm, 2 * radius) - radius
+        var winner = 0.0, alternatives = 0.0
+        for i in xs.indices {
+            let dx = xs[i] - center.x, dy = ys[i] - center.y
+            let d2 = dx * dx + dy * dy
+            let w = exp(logw[i] - mx)
+            if d2 <= radius * radius { winner += w }
+            if d2 > outside * outside { alternatives += w }
+        }
+        return winner > 0 && winner >= 2 * alternatives
     }
 
     /// 冷启动收敛门（只在 `coldStartGateActive` 时调用）：走够了路、粒子不是少数几个撑着、
@@ -1986,6 +2139,7 @@ public final class MagneticLocalizer {
     func loseTrack() {
         clearWallStall()
         clearInertialCoast()
+        clearClusterEvidence()
         lastTrackedPosition = nil
         if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence.reset() }
         if config.correlatedLikelihood != nil { resetResidualHistory() }
@@ -2008,6 +2162,26 @@ public final class MagneticLocalizer {
         for k in order.prefix(m) {
             xs[k] = min(max(center.x + rng.normal() * spreadCm, 0), field.widthCm)
             ys[k] = min(max(center.y + rng.normal() * spreadCm, 0), field.heightCm)
+        }
+    }
+
+    /// 模拟之前已经锁错，而不是让普通换簇门把正确锚点搬到错簇。
+    func simulateWrongLockForTesting(at center: Point2, spreadCm: Double) {
+        moveParticlesForTesting(fraction: 1, to: center, spreadCm: spreadCm)
+        committed = center
+        lastTrackedPosition = center
+        lastCenter = center
+        lastGoodFix = center
+    }
+
+    /// 以确定性的粒子后验测试证据门（不改锚点、收敛标志或累计证据）。
+    func setParticleCloudForTesting(_ point: (Int) -> Point2) {
+        let uniformWeight = -log(Double(xs.count))
+        for i in xs.indices {
+            let p = point(i)
+            xs[i] = p.x
+            ys[i] = p.y
+            logw[i] = uniformWeight
         }
     }
 
@@ -2073,6 +2247,7 @@ public final class MagneticLocalizer {
         c.coldSequenceLargeMapRetrieval = false
         c.coldChallenger = false
         c.wallStallRecovery = false
+        c.sustainedClusterEvidence = false     // 保持 #100 后台挑战者自己的搜索、竞争和纠错门不变
         if let n = config.coldChallengerParticleCount { c.coldStartParticleCount = n }
         challengerSeed &+= 0x9E37_79B9_7F4A_7C15
         let ch = challenger ?? MagneticLocalizer(field: field, walkable: walkable, config: c, seed: challengerSeed)
@@ -2127,7 +2302,7 @@ public final class MagneticLocalizer {
         duelUpdates += 1
         if duelLogRatio >= config.coldChallengerLogBayesFactor && !stationaryFrozen {
             guard hasRelocationCoverage(at: candidate) else { spawnChallenger(); return }
-            adopt(ch)
+            adopt(ch, candidate: candidate)
             challengerSwaps += 1
             spawnChallenger()
         } else if duelLogRatio <= -config.coldChallengerLogBayesFactor || duelUpdates >= config.coldChallengerWindowUpdates {
@@ -2136,9 +2311,11 @@ public final class MagneticLocalizer {
     }
 
     /// 换成挑战者的粒子和匹配状态（仍是「冷启动后已定到」；携带模式、静止冻结、找回这些主滤波器自己的状态不动）
-    private func adopt(_ o: MagneticLocalizer) {
+    private func adopt(_ o: MagneticLocalizer, candidate: Point2) {
         clearWallStall()
         clearInertialCoast()
+        clearClusterEvidence()
+        positionChange = .challengerRelocation
         xs = o.xs; ys = o.ys; bias = o.bias; scale = o.scale; logw = o.logw
         ema0 = o.ema0; ema1 = o.ema1; ema2 = o.ema2
         off0 = o.off0; off1 = o.off1; off2 = o.off2
@@ -2149,7 +2326,8 @@ public final class MagneticLocalizer {
         obsEma = o.obsEma
         offsetEst = o.offsetEst
         offsetResiduals = o.offsetResiduals
-        committed = o.committed
+        // 需要固定发布锚点时，用的正是通过 #100 覆盖检验的候选点。
+        committed = config.sustainedClusterEvidence ? candidate : o.committed
         lastCenter = o.lastCenter
         motionSinceUpdate = o.motionSinceUpdate
         meanMotion = o.meanMotion
@@ -2329,7 +2507,7 @@ public final class MagneticLocalizer {
     // MARK: 估计
 
     /// 从 `seed` 开始（nil = 从权重总和最大的 2 m 方块开始）做均值漂移，返回簇中心、权重占比、1σ 不确定度。
-    private func cluster(from seed: Point2?) -> (center: Point2, mass: Double, unc: Double) {
+    private func cluster(from seed: Point2?, refine: Bool = true) -> (center: Point2, mass: Double, unc: Double) {
         let n = xs.count
         let mx = logw.max() ?? 0
         var w = [Double](repeating: 0, count: n)
@@ -2358,7 +2536,7 @@ public final class MagneticLocalizer {
         }
         let r2 = config.clusterRadiusCm * config.clusterRadiusCm
         var m = 0.0
-        for _ in 0..<3 {
+        for _ in 0..<(refine ? 3 : 0) {
             var sw = 0.0, sx = 0.0, sy = 0.0
             for i in 0..<n {
                 let dx = xs[i] - cx, dy = ys[i] - cy
@@ -2373,14 +2551,16 @@ public final class MagneticLocalizer {
             if dx * dx + dy * dy <= r2 { sw += w[i]; vx += w[i] * dx * dx; vy += w[i] * dy * dy }
         }
         let unc = sw > 0 ? ((vx + vy) / sw).squareRoot() : config.clusterRadiusCm
-        return (Point2(cx, cy), m, unc)
+        return (Point2(cx, cy), refine ? m : sw / total, unc)
     }
 
     public func estimate() -> MagneticEstimate { estimate(reportingUncertainty: true) }
 
     /// reportingUncertainty = false：内部只要位置 / 簇内散布（收敛判定、挑战者比较、房间兜底），不多扫一遍粒子算报的不确定度
     func estimate(reportingUncertainty: Bool) -> MagneticEstimate {
-        let c = cluster(from: hasConverged ? committed : nil)
+        let seed = hasConverged ? committed : nil
+        // 不再在发布时悄悄移动锚点：大修正只能走 decideSustainedCluster 或独立的重定位分支。
+        let c = cluster(from: seed, refine: !config.sustainedClusterEvidence || seed == nil)
         let coast = coastDistanceCm
         let p = coast == nil ? c.center : (committed ?? c.center)
         var conf = max(0, min(1, c.mass * (1 - c.unc / config.confidenceScaleCm)))
@@ -2388,11 +2568,16 @@ public final class MagneticLocalizer {
         // （跟踪配置档关掉：没采过的地方本来就该纯推算，不算丢）
         if let coast { conf *= exp(-coast / 2000) }
         else if config.zeroConfidenceOffMap && field.sample(at: p) == nil { conf = 0 }
-        let unc = config.honestUncertainty && reportingUncertainty ? reportedUncertainty(at: p, clusterUnc: c.unc) : c.unc
+        var unc = config.honestUncertainty && reportingUncertainty ? reportedUncertainty(at: p, clusterUnc: c.unc) : c.unc
+        if config.sustainedClusterEvidence && reportingUncertainty && holdingAgainstFar {
+            // 锚点还在推算，但本地簇已失去支持，不应让导航把它当成可靠定位。
+            unc = max(unc, config.lostUncertaintyCm)
+        }
         var e = MagneticEstimate(position: p,
                                  uncertaintyCm: max(unc, coastSigmaCm),
                                  confidence: conf, effectiveRatio: lastEffectiveRatio, updates: updateCount, converged: hasConverged)
         e.inertialCoasting = coast != nil
+        e.positionChange = positionChange
         e.clusterUncertaintyCm = c.unc
         // 后验航向只在对外报的时候算（内部的收敛 / 挑战者判定不需要，省一遍粒子）
         if reportingUncertainty, let hb = clusterHeadingBias(center: p) {
