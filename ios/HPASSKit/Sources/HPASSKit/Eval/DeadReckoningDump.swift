@@ -47,6 +47,20 @@ public enum DeadReckoningDump {
         return rows
     }
 
+    /// Pure IMU replay with the blind-start motion profile and an arbitrary origin and yaw.
+    /// The caller may align this path to a relative reference separately after replay.
+    public static func runUnseeded(imuCSV: URL) throws -> [Row] {
+        let text = try String(contentsOf: imuCSV, encoding: .utf8)
+        let fusion = SessionEvaluator.replayFusion(start: .zero, headingRad: 0, carryMotion: true)
+        return text.split(separator: "\n").dropFirst().compactMap { line in
+            guard let sample = IMUSample.fromCSV(line.split(separator: ",", omittingEmptySubsequences: false)),
+                  let out = fusion.process(sample) else { return nil }
+            return Row(tMs: out.tMs, position: out.position, headingRad: out.headingRad, stepCount: out.stepCount,
+                       stepLengthM: out.stepLengthM, isMoving: out.isMoving, carryMode: out.carryMode,
+                       stepK: fusion.effectiveStepLengthK, reference: nil)
+        }
+    }
+
     public static let csvHeader = "session,t_ms,x,y,heading_rad,steps,step_len_m,moving,carry_mode,step_k,ref_x,ref_y"
 
     public static func csvLines(session: String, rows: [Row]) -> [String] {

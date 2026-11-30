@@ -233,6 +233,13 @@ public enum SessionEvaluator {
         public var published = false
         public var forcedReset = false
         public var sequenceCandidates: [Point2] = []
+        public var sequenceHandoff = false
+        public var sequenceEndpointCount = 0
+        public var sequenceRetrievalStatus = "inactive"
+        public var sequenceRetrievalMethod = "none"
+        public var sequenceSearchIndex: Int?
+        public var sequenceSearchPoses = 0
+        public var sequenceSearchElapsedMs: Double?
         /// 估计的房间（打开 reportRoom 时）和房间置信度
         public var roomId: String? = nil
         public var roomMass: Double = 0
@@ -359,6 +366,9 @@ public enum SessionEvaluator {
                                 stepLengthScale: Double = 1, learnedStepScales: [CarryMode: Double] = [:],
                                 scaleDiagnostics: Bool = false, posteriorStepScale: Bool = false,
                                 blindTrack: Bool = false, resetAtMs: Int64? = nil, recoveryWarmStart: Bool = false,
+                                sequenceRetrievalDiagnostics: Bool = false,
+                                sequenceAuditMinimumDistanceCm: Double = 0,
+                                onSequenceAudit: ((Int64, Int64?, SequenceRetrievalAudit) -> Void)? = nil,
                                 onTrack: ((TrackPoint) -> Void)? = nil) throws -> EvalReport {
         // 公开数据集基准 / 盲测会话：会话里有 truth.csv（t_ms,x_cm,y_cm）就直接当参考轨迹（位姿是合成的或根本没有，不能再对齐）；
         // 这时不需要 anchors.csv（盲测机不建图、没有锚点）
@@ -402,7 +412,9 @@ public enum SessionEvaluator {
         } else {
             sh.fixedBias = Self.usableAppBias(s)
         }
-        sh.localizer.coldSequenceDiagnostics = blindTrack && resetAtMs == nil && onTrack != nil
+        sh.localizer.coldSequenceDiagnostics = blindTrack && (resetAtMs == nil || sequenceRetrievalDiagnostics)
+            && (onTrack != nil || onSequenceAudit != nil)
+        sh.captureSequenceObservationTimes = onSequenceAudit != nil
         sh.bleMap = ble
         sh.crossCheckEnabled = crossCheck
         // 真实计步：惯导引擎和 App 实时定位页同一份配置（FusionEngine.live，罗盘关）。
@@ -498,7 +510,13 @@ public enum SessionEvaluator {
             if covered && est.converged { inMapErr.append(est.position.distance(to: r)) }
         }
         // 每个运动节拍（位姿 / 惯导输出）都写一行轨迹，滤波器这一拍没更新时用它最新的估计
+        var auditedSequence = false
         func track(_ t: Int64, odometry: Point2? = nil, forcedReset: Bool = false) {
+            if !auditedSequence, let onSequenceAudit,
+               let audit = sh.localizer.sequenceAudit(minimumDistanceCm: sequenceAuditMinimumDistanceCm) {
+                auditedSequence = true
+                onSequenceAudit(t, sh.lastSequenceSampleMs, audit)
+            }
             guard let cb = onTrack else { return }
             let r = refAt(t)
             guard blindTrack || r != nil else { return }
@@ -510,6 +528,15 @@ public enum SessionEvaluator {
                                 carryMode: fusion?.carryMode ?? .unknown, frozen: sh.localizer.stationaryFrozen, odometry: odometry)
             tp.confidence = e?.confidence
             tp.sequenceCandidates = sh.localizer.sequenceDiagnostics()
+            tp.sequenceHandoff = sh.localizer.sequenceHandoffOccurred
+            if sequenceRetrievalDiagnostics {
+                tp.sequenceEndpointCount = sh.localizer.sequenceEndpointCount
+                tp.sequenceRetrievalStatus = sh.localizer.sequenceRetrievalStatus
+                tp.sequenceRetrievalMethod = sh.localizer.sequenceRetrievalMethod
+                tp.sequenceSearchIndex = sh.localizer.sequenceSearchIndex
+                tp.sequenceSearchPoses = sh.localizer.sequenceSearchPoses
+                tp.sequenceSearchElapsedMs = sh.localizer.sequenceSearchElapsedMs
+            }
             if Self.trackDiagnostics {
                 let ws = sh.localizer.weightedSpread(), ss = sh.localizer.scaleStatistics()
                 tp.spreadCm = ws.spreadCm

@@ -2,6 +2,7 @@ import csv
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import sys
 import unittest
 from unittest.mock import patch
@@ -25,6 +26,48 @@ def trial(ref=None, mode="cold", start=0):
 
 
 class ColdStartScoringTests(unittest.TestCase):
+    def test_public_ilc_uses_union_walkability_and_preserves_private_rooms(self):
+        ilc = SimpleNamespace(label="public/ilc-imu")
+        office = SimpleNamespace(label="private/site-123456/sealed-companion")
+        self.assertEqual(replay.geometry_flags(ilc), ())
+        self.assertEqual(replay.geometry_flags(ilc, legacy_ilc_rooms=True), ("--rooms",))
+        self.assertEqual(replay.geometry_flags(office), ("--rooms",))
+        self.assertEqual(replay.geometry_flags(office, legacy_ilc_rooms=True), ("--rooms",))
+        self.assertNotIn("--rooms", replay.BASIC_FLAGS)
+        self.assertNotIn("--no-walkable", replay.BASIC_FLAGS)
+
+    def test_retrieval_diagnostics_count_only_current_eligible_updates(self):
+        mode = trial()
+        update = replay.Update(10000, None, sequence_handoff=False, sequence_endpoint_count=28123,
+                               sequence_retrieval_status="budget_blocked", sequence_retrieval_method="none")
+        scored = replay.score_trial(mode, [update], lambda _: True)
+        summary = replay.summarize_acquisition([scored])
+        self.assertEqual(summary["sequence_retrieval_at10"], {
+            "n": 1, "sessions": 1, "status": {"budget_blocked": 1}, "method": {"none": 1},
+            "endpoints": {"n": 1, "median": 28123, "p90": 28123},
+        })
+        self.assertNotIn("sequence_retrieval_at20", summary)
+        self.assertFalse(scored["within1m_at10"])
+
+    def test_search_cost_deduplicates_repeated_track_rows(self):
+        score = replay.score_trial(trial(), [
+            replay.Update(8000, None, sequence_search=(1, 180000, 12.5)),
+            replay.Update(9000, None, sequence_search=(1, 180000, 12.5)),
+            replay.Update(10000, None, sequence_search=(2, 200000, 20.0)),
+        ], lambda _: True)
+        costs = replay.summarize_acquisition([score])["sequence_search_cost"]
+        self.assertEqual(costs["queries"], 2)
+        self.assertEqual(costs["max_poses"], 200000)
+        self.assertEqual(costs["elapsed_ms"]["p95"], 20.0)
+
+    def test_handoff_filter_estimate_does_not_count_as_a_public_fix(self):
+        scored = replay.score_trial(trial(), [replay.Update(10000, None, sequence_handoff=True,
+                                                            filter_estimate=(1000, 0))], lambda _: True)
+        self.assertTrue(scored["sequence_handoff_at10"])
+        self.assertTrue(scored["handoff_estimate_within1m_at10"])
+        self.assertFalse(scored["within1m_at10"])
+        self.assertTrue(scored["nofix10"])
+
     def test_exact_arc_length_uses_past_state_and_includes_endpoint_wrong(self):
         ref = replay.Reference([(0, 0.0, 0.0), (10000, 995.0, 0.0), (10100, 1015.0, 0.0),
                                 (20000, 1999.0, 0.0), (20100, 2019.0, 0.0)])
@@ -111,6 +154,45 @@ class ColdStartScoringTests(unittest.TestCase):
 
 
 class GeometryAndWorkflowTests(unittest.TestCase):
+    def test_sealed_office_uses_only_frozen_members_and_full_map(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            site = root / "private" / "site-abc123"
+            site.mkdir(parents=True)
+            map_path = site / "map.json"
+            map_path.write_text("{}")
+            (site.parent / "manifest.json").write_text(json.dumps([{
+                "label": site.name, "build": ["training", "later"], "office": ["sealed", "exploration"]
+            }]))
+            args = SimpleNamespace(work=root, office_site=site.name, sealed_office_builds=["training"],
+                                   sealed_office_sessions=["sealed"])
+            mask = object()
+            with patch.object(replay, "private_mask", return_value=(mask, "approved")):
+                [cohort] = list(replay.discover(args))
+            self.assertEqual(cohort.map_path, map_path)
+            self.assertIs(cohort.mask, mask)
+            self.assertEqual(cohort.build, (site / "build" / "training",))
+            self.assertEqual(cohort.tests, (site / "office" / "sealed",))
+
+    def test_sealed_office_does_not_fall_back_to_exploration(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "eval"
+            binary.touch()
+            split = root / "sealed.json"
+            split.write_text(json.dumps({"build": ["training"], "test": ["sealed"]}))
+            report = root / "report.json"
+            args = ["--work", str(root), "--eval", str(binary), "--out", str(report),
+                    "--sealed-office-manifest", str(split), "--office-corridor", str(root / "mask.json")]
+            with patch.object(replay, "evaluator") as evaluator:
+                self.assertEqual(replay.main(args), 1)
+                evaluator.assert_not_called()
+            result = json.loads(report.read_text())
+            self.assertEqual(result["stage"], "sealed_office")
+            self.assertEqual(len(result["sealed_office_manifest_sha256"]), 64)
+            self.assertEqual([item["reason"] for item in result["cohorts"]], ["prepared_sealed_office_missing"])
+            self.assertEqual(len(result["sealed_missing_metrics"]), 4)
+
     def test_corridor_clips_segment_that_crosses_gap_despite_inside_endpoints(self):
         mask = replay.CorridorMask([[rectangle("a", 0, -50, 1000, 50)], [rectangle("b", 2000, -50, 3000, 50)]])
         ref = replay.Reference([(0, 500.0, 0.0), (100, 2500.0, 0.0)])
@@ -187,6 +269,7 @@ class GeometryAndWorkflowTests(unittest.TestCase):
             def fake_eval(args, command):
                 options = dict(zip(command, command[1:]))
                 self.assertEqual(options["--build"], str(build))
+                self.assertIn("--sequence-retrieval-diagnostics", command)
                 warmed = "--recovery-warm-start" in command
                 invocations.append((options["--cold-sequence"], "--blind-track" in command, warmed))
                 field = {"cellCm": 100, "cols": 40, "rows": 1, "cells": [[1, 1, 1]] * 40, "sigma": [[1, 1, 1]] * 40}
@@ -217,14 +300,15 @@ class GeometryAndWorkflowTests(unittest.TestCase):
                             writer.writerow((window.name, 1, t, x, y0, int(not reset), int(reset)))
 
             args = ["--work", str(root), "--eval", str(binary), "--out", str(output), "--seeds", "1",
-                    "--max-starts-per-session", "1", "--fail-on-regression"]
+                    "--max-starts-per-session", "1", "--fail-on-regression",
+                    "--baseline-sequence", "4", "--candidate-sequence", "5", "--sequence-retrieval-diagnostics"]
             with patch.object(replay, "evaluator", side_effect=fake_eval):
                 self.assertEqual(replay.main(args), 0)
             payload = output.read_text()
             self.assertNotIn("heldout-name", payload)
             self.assertNotIn("build-name", payload)
-            self.assertEqual(invocations, [("0", True, False), ("1", True, False)] * 2 +
-                             [("0", True, True), ("1", True, True), ("0", False, False), ("1", False, False)])
+            self.assertEqual(invocations, [("4", True, False), ("5", True, False)] * 2 +
+                             [("4", True, True), ("5", True, True), ("4", False, False), ("5", False, False)])
             report = json.loads(payload)["cohorts"][0]
             self.assertEqual(report["cold"]["existing"]["eligible10"], 1)
             self.assertEqual(report["reacquisition"]["matched_pre_loss_active_attempts"], 1)
