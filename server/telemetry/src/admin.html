@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>定位后台</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7280; --line: #e3e6eb;
+    --accent: #2563eb; --ok: #16a34a; --warn: #d97706; --err: #dc2626; --hl: rgba(37, 99, 235, .06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1218; --panel: #171b23; --text: #e6e9ef; --muted: #9aa3b2; --line: #2a303b;
+      --accent: #60a5fa; --hl: rgba(96, 165, 250, .08);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; gap: 12px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; }
+  header nav { margin-left: auto; display: flex; gap: 14px; flex-wrap: wrap; }
+  main { padding: 12px 16px; max-width: 1200px; margin: 12px auto; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; overflow: auto; }
+  .panel h2 { font-size: 13px; margin: 10px 0 8px; color: var(--muted); font-weight: 600; }
+  .kv { color: var(--muted); font-size: 12px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: var(--muted); }
+  .dot.on { background: var(--ok); }
+  .log.warn { color: var(--warn); }
+  input, select, button { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+  button { cursor: pointer; }
+  button.danger { color: var(--err); }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .tabs button.on { border-color: var(--accent); color: var(--accent); }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  td, th { border-bottom: 1px solid var(--line); padding: 4px; text-align: left; vertical-align: top; }
+  tr.archived td { color: var(--muted); }
+  tr.group td { background: var(--hl); font-weight: 600; }
+  .pill { font-size: 11px; padding: 0 6px; border-radius: 4px; border: 1px solid var(--line); white-space: nowrap; }
+  .pill.dev { border-color: var(--ok); color: var(--ok); }
+  .pill.holdout { border-color: var(--warn); color: var(--warn); }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>定位后台</h1>
+  <input id="token" type="password" placeholder="口令" style="width:160px">
+  <button id="connect">进入</button>
+  <span class="kv" id="authMsg"></span>
+  <nav><a href="/">← 前台看板</a><a href="/routes">建图路线（分段拖动 / 着色）→</a></nav>
+</header>
+<main class="panel">
+  <div class="tabs">
+    <button data-tab="sessions" class="on">会话</button>
+    <button data-tab="devices">设备</button>
+    <button data-tab="reports">评估</button>
+  </div>
+  <div id="tab-sessions">
+    <div class="bar">
+      <button id="reloadSessions">刷新</button>
+      <input id="sFilter" placeholder="过滤会话名" style="width:180px">
+      <label class="kv"><input type="checkbox" id="showArchived"> 显示已隐藏的</label>
+      <span style="flex:1"></span>
+      <button id="archiveSel">隐藏所选</button>
+      <button id="unarchiveSel">恢复所选</button>
+      <button id="archiveOld">隐藏 14 天前的</button>
+      <button id="rebuildAll">强制重建全部地图</button>
+    </div>
+    <div class="kv" style="margin-bottom:6px">「隐藏」只是看板不显示，会话文件不删；云端建图、定位实验室、数据集清单照常使用。<span id="sMsg"></span></div>
+    <table id="sessions"></table>
+  </div>
+  <div id="tab-devices" hidden>
+    <div class="bar"><button id="reloadDevices">刷新</button></div>
+    <div class="kv" style="margin-bottom:6px">前台只显示在线或 7 天内上过线的设备。「删除记录」只删看板记住的设备信息和最后位置；R2 里的日志、上传的会话都不动，设备再连上会重新出现。</div>
+    <table id="devices"></table>
+  </div>
+  <div id="tab-reports" hidden><button id="reloadReports">刷新</button><div id="reports"></div></div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+try { $("token").value = localStorage.getItem("hpassToken") || ""; } catch (_) {}
+const token = () => $("token").value.trim();
+const api = (p, opt = {}) => fetch(p, { ...opt, headers: { ...(opt.headers || {}), authorization: "Bearer " + token() } });
+const fmtDT = (v) => new Date(v).toLocaleString("zh-CN", { hour12: false });
+
+const TABS = ["sessions", "devices", "reports"];
+function show(tab) {
+  if (!TABS.includes(tab)) tab = "sessions";
+  document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("on", x.dataset.tab === tab));
+  for (const t of TABS) $("tab-" + t).hidden = t !== tab;
+  if (history.replaceState) history.replaceState(null, "", "#" + tab);
+  if (!token()) return;
+  ({ sessions: loadSessions, devices: loadDevices, reports: loadReports })[tab]();
+}
+for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => show(b.dataset.tab);
+$("connect").onclick = () => { try { localStorage.setItem("hpassToken", token()); } catch (_) {} show(location.hash.slice(1)); };
+async function guard(r) {
+  if (r.status === 401) $("authMsg").textContent = "口令不对";
+  else if (r.status === 403) $("authMsg").textContent = "这个口令没有权限";
+  else $("authMsg").textContent = r.ok ? "" : "出错了（HTTP " + r.status + "）";
+  return r.ok;
+}
+
+// ---- 会话 ----
+const S = { list: [], archived: new Set(), sets: {} };
+const baseName = (key) => key.replace(/^sessions\//, "").replace(/\.zip$/, "");
+function kindOf(n) {
+  if (n.startsWith("ios_survey_")) return "建图采集";
+  if (n.startsWith("mag_")) return "实时记录";
+  return "其他";
+}
+async function loadSessions() {
+  const r = await api("/api/sessions"); if (!(await guard(r))) return;
+  S.list = await r.json();
+  S.archived = new Set(S.list.filter((o) => o.archived).map((o) => baseName(o.key)));
+  // 数据集清单：标出哪些会话被开发集 / 封存集用着（隐藏不影响，只是提示）
+  S.sets = {};
+  const d = await api("/api/datasets");
+  if (d.ok) {
+    const m = await d.json();
+    for (const [set, arr] of Object.entries(m.sets || {})) for (const e of Array.isArray(arr) ? arr : []) {
+      const n = typeof e === "string" ? e : e && e.name; if (typeof n === "string") S.sets[n.replace(/\.zip$/, "")] = set + (m.id ? " · " + m.id : "");
+    }
+  }
+  renderSessions();
+}
+function renderSessions() {
+  const f = $("sFilter").value.trim(), showA = $("showArchived").checked;
+  const rows = S.list.filter((o) => { const n = baseName(o.key); return (showA || !S.archived.has(n)) && (!f || n.includes(f)); });
+  const hiddenCount = S.list.filter((o) => S.archived.has(baseName(o.key))).length;
+  $("sMsg").textContent = ` 共 ${S.list.length} 个，已隐藏 ${hiddenCount} 个。`;
+  // 按上传日期分组
+  let day = "", html = '<tr><th><input type="checkbox" id="selAll"></th><th>会话</th><th>类型</th><th>数据集</th><th>大小</th><th>上传</th></tr>';
+  for (const o of rows) {
+    const n = baseName(o.key), d = new Date(o.uploaded).toLocaleDateString("zh-CN");
+    if (d !== day) { day = d; html += `<tr class="group"><td colspan="6">${esc(d)}</td></tr>`; }
+    const set = S.sets[n] || "", cls = set.startsWith("dev") ? "dev" : set.startsWith("holdout") ? "holdout" : "";
+    html += `<tr class="${S.archived.has(n) ? "archived" : ""}"><td><input type="checkbox" data-n="${esc(n)}"></td>` +
+      `<td><a href="#" data-dl="${esc(o.key.replace("sessions/", ""))}">${esc(n)}</a>${S.archived.has(n) ? ' <span class="pill">已隐藏</span>' : ""}</td>` +
+      `<td>${kindOf(n)}</td><td>${set ? `<span class="pill ${cls}">${esc(set)}</span>` : ""}</td>` +
+      `<td>${(o.size / 1e6).toFixed(1)} MB</td><td>${fmtDT(o.uploaded)}</td></tr>`;
+  }
+  if (!rows.length) html += '<tr><td colspan="6" class="kv">没有会话</td></tr>';
+  $("sessions").innerHTML = html;
+  $("selAll").onchange = (e) => document.querySelectorAll("[data-n]").forEach((x) => (x.checked = e.target.checked));
+  for (const a of document.querySelectorAll("[data-dl]")) a.onclick = async (e) => {
+    e.preventDefault();
+    const r = await api("/api/sessions/" + encodeURIComponent(a.dataset.dl)); if (!(await guard(r))) return;
+    const u = URL.createObjectURL(await r.blob()); const x = document.createElement("a"); x.href = u; x.download = a.dataset.dl; x.click(); URL.revokeObjectURL(u);
+  };
+}
+const selected = () => [...document.querySelectorAll("[data-n]:checked")].map((x) => x.dataset.n);
+async function saveArchive(next, what) {
+  const r = await api("/api/config/archive", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify([...next]) });
+  if (!(await guard(r))) return;
+  $("sMsg").textContent = " " + what;
+  await loadSessions();
+}
+$("archiveSel").onclick = () => { const s = selected(); if (!s.length) return; saveArchive(new Set([...S.archived, ...s]), `已隐藏 ${s.length} 个。`); };
+$("unarchiveSel").onclick = () => { const s = new Set(selected()); if (!s.size) return; saveArchive(new Set([...S.archived].filter((n) => !s.has(n))), `已恢复 ${s.size} 个。`); };
+$("archiveOld").onclick = () => {
+  const cut = Date.now() - 14 * 24 * 3600 * 1000;
+  const old = S.list.filter((o) => new Date(o.uploaded).getTime() < cut).map((o) => baseName(o.key)).filter((n) => !S.archived.has(n));
+  if (!old.length) { $("sMsg").textContent = " 没有 14 天前、还没隐藏的会话。"; return; }
+  if (!confirm(`隐藏 ${old.length} 个 14 天前上传的会话？（不删文件，随时可以恢复）`)) return;
+  saveArchive(new Set([...S.archived, ...old]), `已隐藏 ${old.length} 个 14 天前的会话。`);
+};
+$("reloadSessions").onclick = loadSessions;
+$("sFilter").oninput = renderSessions; $("showArchived").onchange = renderSessions;
+$("rebuildAll").onclick = async () => {
+  $("sMsg").textContent = " 提交中…";
+  const r = await api("/api/rebuild", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ force: true }) });
+  const d = await r.json().catch(() => ({}));
+  $("sMsg").textContent = " " + (r.ok ? d.message || "已开始重建" : d.error || "失败（HTTP " + r.status + "）");
+};
+
+// ---- 设备 ----
+async function loadDevices() {
+  const r = await api("/api/devices"); if (!(await guard(r))) return;
+  const d = await r.json(), online = new Set(d.online || []);
+  const names = [...new Set([...Object.keys(d.hellos || {}), ...Object.keys(d.states || {})])];
+  const seen = (n) => Math.max((d.hellos[n] || {}).recv || 0, (d.states[n] || {}).recv || 0);
+  names.sort((a, b) => seen(b) - seen(a));
+  const week = Date.now() - 7 * 24 * 3600 * 1000;
+  $("devices").innerHTML = '<tr><th>设备</th><th>型号 / 地图</th><th>最后上线</th><th>前台</th><th></th></tr>' + (names.map((n) => {
+    const h = d.hellos[n] || {}, s = d.states[n] || {}, t = seen(n);
+    const shown = online.has(n) || t > week;
+    return `<tr><td><span class="dot ${online.has(n) ? "on" : ""}"></span> ${esc(n)}</td><td>${esc(h.model || "")} · ${esc(h.mapName || s.mapName || "—")}</td>` +
+      `<td>${t ? fmtDT(t) : "—"}</td><td>${shown ? "显示" : '<span class="kv">已隐藏（7 天没上线）</span>'}</td>` +
+      `<td><button class="danger" data-forget="${esc(n)}">删除记录</button></td></tr>`;
+  }).join("") || '<tr><td colspan="5" class="kv">没有设备</td></tr>');
+  for (const b of document.querySelectorAll("[data-forget]")) b.onclick = async () => {
+    if (!confirm(`删除设备「${b.dataset.forget}」的记录？日志和会话不受影响，设备再连上会重新出现。`)) return;
+    const r = await api("/api/devices/" + encodeURIComponent(b.dataset.forget), { method: "DELETE" });
+    if (await guard(r)) loadDevices();
+  };
+}
+$("reloadDevices").onclick = loadDevices;
+
+// ---- 评估（从前台搬过来，原样） ----
+async function loadReports() {
+  const r = await api("/api/reports"); if (!r.ok) return;
+  const list = await r.json();
+  const box = $("reports"); box.innerHTML = list.length ? "" : '<div class="kv">还没有报告。电脑上跑 hpass-eval --json 后上传（见 server/telemetry/README.md）。</div>';
+  const labs = [];
+  for (const o of list.slice(0, 20)) {
+    const rr = await api("/api/" + o.key); if (!rr.ok) continue;
+    const data = await rr.json();
+    const div = document.createElement("div");
+    if (data && data.kind === "lab") {
+      // 定位实验室（Lab CI）报告：一次运行一张表，另外在最上面画各场景的趋势
+      labs.push({ key: o.key, data });
+      const pc = (v) => (v != null ? Math.round(v * 100) + "%" : "—");
+      const mm = (v) => (v != null ? (v / 100).toFixed(1) + " m" : "—");
+      div.innerHTML = `<h2>${esc(o.key.replace("reports/", ""))}</h2><div class="kv">实验室 · ${esc(data.tier)} · 每场景 ${data.runs} 个种子 · 提交 ${esc((data.commit || "").slice(0, 7))} · ${esc(data.created || "")}</div>` +
+        `<table><tr><th>场景</th><th>中位</th><th>P75</th><th>P90</th><th>错定</th><th>覆盖</th><th>首次定位</th></tr>` +
+        (data.results || []).map((x) => { const m = x.metrics;
+          return m ? `<tr><td>${esc(x.title)}<br><span class="kv">${esc(x.id)}</span></td><td>${mm(m.median_cm)}</td><td>${mm(m.p75_cm)}</td><td>${mm(m.p90_cm)}</td><td>${pc(m.wrong_fix)}</td><td>${pc(m.coverage)}</td><td>${m.first_fix_m != null ? m.first_fix_m.toFixed(1) + " m" : "—"}</td></tr>`
+                   : `<tr><td>${esc(x.title)}</td><td colspan="6">❌ 运行失败</td></tr>`; }).join("") + "</table>";
+      box.appendChild(div);
+      continue;
+    }
+    if (data && data.kind === "collection_eval") {
+      // 采集 / 定位效果评估（tools/collection_eval.py）：每张地图一行
+      const v = (x, u) => (x != null ? x + (u || "") : "—");
+      const rows = Object.entries(data.maps || {}).map(([mid, g]) => { const s = g.summary || {};
+        return `<tr><td>${esc(mid)}</td><td>${s.surveys}（${v(s.survey_path_m, " m")}）</td><td>${v(s.sessions_in_field)}</td>` +
+          `<td>${s.coverage != null ? Math.round(s.coverage * 100) + "%" : "—"}</td><td>${v(s.revisit_raw_ut, " µT")} / ${v(s.revisit_ios_ut, " µT")}</td>` +
+          `<td>${s.live_scored}/${s.live_sessions}</td><td>${v(s.live_err_rms_m, " m")}</td><td>${v(s.live_jumps_per_min)}</td>` +
+          `<td>${s.review_sessions ? `${v(s.review_err_median_m, " m")} / ${v(s.review_err_p90_m, " m")}（${s.review_sessions} 次）` : "—"}</td></tr>`; }).join("");
+      div.innerHTML = `<h2>${esc(o.key.replace("reports/", ""))}</h2><div class="kv">采集 / 定位效果评估 · ${esc(data.created || "")}</div>` +
+        `<table><tr><th>地图</th><th>建图采集</th><th>进磁场图</th><th>覆盖</th><th>回访一致性 原始 / iOS</th><th>可评定位</th><th>定位误差</th><th>跳 &gt;3 m /分钟</th><th>视觉复核 中位 / P90</th></tr>${rows}</table>`;
+      box.appendChild(div);
+      continue;
+    }
+    if (!Array.isArray(data)) {
+      // 云端融合报告
+      const sess = (data.sessions || []).map((s) => `<tr><td>${esc(s.name)}</td><td>${s.cells}</td><td>${s.offset.map((x) => x.toFixed(1)).join(" / ")}</td><td>${s.component}</td><td>${esc((s.warnings || []).join("；"))}</td></tr>`).join("");
+      const corr = data.corrections || {};
+      const qual = (data.quality || []).map((q) => { const c = corr[q.name];
+        return `<tr><td>${q.kept ? "✅" : "❌"} ${esc(q.name)}</td><td>${c ? c.beforeMedianM + " → " + c.afterMedianM + " m（挪 " + c.maxShiftM + " m）" : "—"}</td>` +
+          `<td>${q.bleMedianM != null ? q.bleMedianM + " m（最差 " + q.bleWorstM + "）" : "—"}</td><td>${q.magResidualUT != null ? q.magResidualUT + " µT（最差 " + q.magWorstUT + "）" : "—"}</td>` +
+          `<td>${esc(q.reason || (q.droppedSpans.length ? "丢掉 " + q.droppedSpans.map((x) => x[0] + "–" + x[1] + " 秒").join("、") : "全部合格"))}</td></tr>`; }).join("");
+      const tests = (data.tests || []).map((x) => `<tr><td>${esc(x.session)}</td><td>${x.inMapMedianCm != null ? Math.round(x.inMapMedianCm) + " cm" : "—"}</td><td>${x.inMapP90Cm != null ? Math.round(x.inMapP90Cm) + " cm" : "—"}</td><td>${x.jumps}</td></tr>`).join("");
+      div.innerHTML = `<h2>${esc(o.key.replace("reports/", ""))}</h2>
+        <div class="kv">${esc(data.name || "")} · 磁场 ${data.fieldCells} 格 · 蓝牙 ${data.bleTags} 个标签 · 覆盖 ${data.coverage != null ? (data.coverage * 100).toFixed(1) + "%" : "—"} · 包 ${Math.round((data.packageBytes || 0) / 1024)} KB · ${data.components} 个连通分量</div>
+        ${(data.warnings || []).map((w) => `<div class="log warn">${esc(w)}</div>`).join("")}
+        ${(data.zones || []).length ? `<div class="kv">采集区域：${data.zones.map((z) => `${z.id === data.nextZone ? "👉 " : ""}${esc(z.name)} ${Math.round(z.fraction * 100)}%${z.done ? " ✅" : ""}`).join(" · ")}${data.nextZone ? `（下次采区域 ${data.nextZone}）` : "（全部采完）"}</div>` : ""}
+        ${qual ? `<table><tr><th>质量筛选</th><th>标签修正（人−标签中位）</th><th>标签距离</th><th>磁场残差</th><th>结果</th></tr>${qual}</table>` : ""}
+        <table><tr><th>会话</th><th>格</th><th>偏移 |B|/Bz/Bh µT</th><th>分量</th><th>提示</th></tr>${sess}</table>
+        ${tests ? `<table><tr><th>测试会话</th><th>覆盖区中位</th><th>P90</th><th>跳</th></tr>${tests}</table>` : ""}
+        ${(data.unfinishedCorridors || []).length ? `<div class="kv">没涂完一半的通道：${esc(data.unfinishedCorridors.slice(0, 30).join("、"))}</div>` : ""}`;
+      box.appendChild(div);
+      continue;
+    }
+    const rows = data;
+    div.innerHTML = `<h2>${esc(o.key.replace("reports/", ""))}</h2><table><tr><th>测试会话</th><th>中位</th><th>P90</th><th>≤1m</th><th>跳</th><th>首次定位</th></tr>` +
+      rows.map((x) => `<tr><td>${esc(x.session)}</td><td>${x.medianCm != null ? Math.round(x.medianCm) + " cm" : "—"}</td><td>${x.p90Cm != null ? Math.round(x.p90Cm) + " cm" : "—"}</td><td>${x.within1m != null ? Math.round(x.within1m * 100) + "%" : "—"}</td><td>${x.jumps}</td><td>${x.firstFixM != null ? x.firstFixM.toFixed(1) + " m" : "没定到"}</td></tr>`).join("") + "</table>";
+    box.appendChild(div);
+  }
+  if (labs.length) {
+    // 趋势：各场景最近几次的中位 / 错定（左旧右新）
+    const runs = labs.slice().reverse();
+    const ids = [...new Set(runs.flatMap((l) => (l.data.results || []).map((x) => x.id)))];
+    const cell = (l, id) => { const x = (l.data.results || []).find((y) => y.id === id); const m = x && x.metrics;
+      return m && m.median_cm != null ? `${(m.median_cm / 100).toFixed(1)} m / ${Math.round((m.wrong_fix || 0) * 100)}%` : "—"; };
+    const t = document.createElement("div");
+    t.innerHTML = `<h2>定位实验室趋势（中位 / 错定，左旧右新）</h2><table><tr><th>场景</th>${runs.map((l) => `<th>${esc((l.data.commit || "").slice(0, 7) || l.key.slice(-12))}</th>`).join("")}</tr>` +
+      ids.map((id) => `<tr><td>${esc(id)}</td>${runs.map((l) => `<td>${cell(l, id)}</td>`).join("")}</tr>`).join("") + "</table>";
+    box.prepend(t);
+  }
+}
+$("reloadReports").onclick = loadReports;
+
+show(location.hash.slice(1));
+</script>
+</body>
+</html>

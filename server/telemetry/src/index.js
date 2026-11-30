@@ -1,9 +1,12 @@
 // 地磁定位云端后台（Cloudflare Worker）。
 //
-// - GET  /                       网页看板（打开后输入口令）
+// - GET  /                       前台：日常看板（设备实时位置、日志、App 下载），打开后输入口令
+// - GET  /admin                  后台：管理会话（隐藏 / 恢复）、设备（删除记录）、评估报告、数据集；同一个口令
 // - GET  /ws?role=device|viewer  WebSocket：App 发日志 / 状态，看板实时接收（转给 Durable Object「Hub」）
 // - PUT  /api/sessions/<名字>.zip  上传采集会话（R2：sessions/）
-// - GET  /api/sessions           会话列表；GET /api/sessions/<名字>.zip 下载
+// - GET  /api/sessions           会话列表（后台隐藏的带 archived: true，列表本身不变）；GET /api/sessions/<名字>.zip 下载
+// - GET|PUT /api/config/archive  后台隐藏的会话名单（只影响看板显示；云端建图、实验室、数据集照常用）
+// - GET  /api/devices            Hub 记得的全部设备；DELETE /api/devices/<名字> 删掉一台设备的记录（日志、会话不动）
 // - PUT  /api/maps/<id>          上传地图 JSON（看板画地图用）；GET /api/maps/<id>
 // - PUT  /api/reports/<名字>.json 上传评估报告（hpass-eval 的 --json）；GET /api/reports 列表
 // - GET  /routes                 建图路线分段编辑页（拖动 / 旋转 / 删除每段，按磁场一致性着色）
@@ -23,6 +26,7 @@
 import { Hub } from "./hub.js";
 import DASHBOARD from "./dashboard.html";
 import ROUTES from "./routes.html";
+import ADMIN from "./admin.html";
 
 export { Hub };
 
@@ -140,6 +144,9 @@ export default {
     if (path === "/" || path === "/index.html") {
       return new Response(DASHBOARD, { headers: { "content-type": "text/html; charset=utf-8" } });
     }
+    if (path === "/admin" || path === "/admin.html") {
+      return new Response(ADMIN, { headers: { "content-type": "text/html; charset=utf-8" } });
+    }
     if (path === "/routes" || path === "/routes.html") {
       return new Response(ROUTES, { headers: { "content-type": "text/html; charset=utf-8" } });
     }
@@ -193,6 +200,8 @@ export default {
       }
     }
 
+    let m;
+
     // WebSocket → Hub（全局一个实例）
     if (path === "/ws") {
       if (request.headers.get("upgrade") !== "websocket") return json({ error: "需要 WebSocket" }, 426);
@@ -200,14 +209,48 @@ export default {
       return env.HUB.get(id).fetch(request);
     }
 
+    // 后台隐藏的会话（名字不带 .zip）：只是看板不显示，数据不删
+    const loadArchive = async () => {
+      const o = await env.DATA.get("config/archive.json");
+      if (!o) return [];
+      try { const v = JSON.parse(await o.text()); return Array.isArray(v) ? v : []; } catch (_) { return []; }
+    };
+    if (path === "/api/config/archive") {
+      if (request.method === "PUT") {
+        let list;
+        try { list = await request.json(); } catch (_) { return json({ error: "要 JSON 数组" }, 400); }
+        if (!Array.isArray(list) || list.length > 10000 || !list.every((x) => typeof x === "string" && safeName(x))) return json({ error: "要会话名数组" }, 400);
+        const uniq = [...new Set(list.map((x) => x.replace(/\.zip$/, "")))].sort();
+        await env.DATA.put("config/archive.json", JSON.stringify(uniq), { httpMetadata: { contentType: "application/json" } });
+        return json({ ok: true, count: uniq.length });
+      }
+      if (request.method === "GET" || request.method === "HEAD") return json(await loadArchive());
+    }
+
+    // 设备（Hub 里记住的 hello / 最新状态）
+    if (path === "/api/devices" && request.method === "GET") {
+      return env.HUB.get(env.HUB.idFromName("main")).fetch(new Request("https://hub/devices"));
+    }
+    m = path.match(/^\/api\/devices\/([^/]+)$/);
+    if (m && request.method === "DELETE") {
+      const device = decodeURIComponent(m[1]);
+      if (!device || device.length > 60) return json({ error: "名字不合法" }, 400);
+      return env.HUB.get(env.HUB.idFromName("main")).fetch(new Request("https://hub/forget", {
+        method: "POST", body: JSON.stringify({ device }) }));
+    }
+
     // 会话
     if (path === "/api/sessions" && request.method === "GET") {
       const all = await listPrefix(env, "sessions/");
-      if (role !== "dev") return json(all);
+      if (role !== "dev") {
+        const hidden = new Set(await loadArchive());
+        for (const o of all) if (hidden.has(o.key.slice("sessions/".length).replace(/\.zip$/, ""))) o.archived = true;
+        return json(all);
+      }
       const dev = devSessionNames(await loadDatasets());
       return json(all.filter((o) => dev.has(o.key.slice("sessions/".length).replace(/\.zip$/, ""))));
     }
-    let m = path.match(/^\/api\/sessions\/([^/]+)$/);
+    m = path.match(/^\/api\/sessions\/([^/]+)$/);
     if (m) {
       const name = decodeURIComponent(m[1]);
       if (!safeName(name)) return json({ error: "名字不合法" }, 400);

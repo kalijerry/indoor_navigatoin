@@ -250,71 +250,80 @@ class GeometryAndWorkflowTests(unittest.TestCase):
         self.assertEqual(replay.tracking_gate(before, before, 0)["status"], "unresolved")
 
     def test_end_to_end_prepared_split_exports_safe_paired_scores(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            base = root / "public" / "ilc-imu"
-            build, heldout = base / "build" / "build-name", base / "test" / "heldout-name"
-            build.mkdir(parents=True)
-            heldout.mkdir(parents=True)
-            (base / "manifest.json").write_text(json.dumps({"build": [build.name], "test": [heldout.name], "drift": "imu"}))
-            (base / "map.json").write_text("{}")
-            (heldout / "imu.csv").write_text("t_ms,value\n" + "".join(f"{t},1\n" for t in range(0, 40100, 100)))
-            (heldout / "truth.csv").write_text("t_ms,x_cm,y_cm\n" + "".join(f"{t},{t / 10},0\n" for t in range(0, 40100, 100)))
-            for sensitive in ("anchors.csv", "pedometer.csv", "ble.csv", "log.txt", "meta.json"):
-                (heldout / sensitive).write_text('{"personal":"heldout-name","format_version":4}')
-            binary, output = root / "eval", root / "report.json"
-            binary.touch()
-            invocations = []
+        # --jobs 3 replays modes, arms and cohorts concurrently; the report must not change.
+        self.addCleanup(setattr, replay, "JOBS", replay.JOBS)
+        self.addCleanup(setattr, replay, "EVAL_SLOTS", replay.EVAL_SLOTS)
+        payloads = {}
+        for jobs in (1, 3):
+            with TemporaryDirectory() as directory:
+                root = Path(directory)
+                base = root / "public" / "ilc-imu"
+                build, heldout = base / "build" / "build-name", base / "test" / "heldout-name"
+                build.mkdir(parents=True)
+                heldout.mkdir(parents=True)
+                (base / "manifest.json").write_text(json.dumps({"build": [build.name], "test": [heldout.name], "drift": "imu"}))
+                (base / "map.json").write_text("{}")
+                (heldout / "imu.csv").write_text("t_ms,value\n" + "".join(f"{t},1\n" for t in range(0, 40100, 100)))
+                (heldout / "truth.csv").write_text("t_ms,x_cm,y_cm\n" + "".join(f"{t},{t / 10},0\n" for t in range(0, 40100, 100)))
+                for sensitive in ("anchors.csv", "pedometer.csv", "ble.csv", "log.txt", "meta.json"):
+                    (heldout / sensitive).write_text('{"personal":"heldout-name","format_version":4}')
+                binary, output = root / "eval", root / "report.json"
+                binary.touch()
+                invocations = []
 
-            def fake_eval(args, command):
-                options = dict(zip(command, command[1:]))
-                self.assertEqual(options["--build"], str(build))
-                self.assertIn("--sequence-retrieval-diagnostics", command)
-                warmed = "--recovery-warm-start" in command
-                invocations.append((options["--cold-sequence"], "--blind-track" in command, warmed))
-                field = {"cellCm": 100, "cols": 40, "rows": 1, "cells": [[1, 1, 1]] * 40, "sigma": [[1, 1, 1]] * 40}
-                Path(options["--field-out"]).write_text(json.dumps(field))
-                with Path(options["--track-out"]).open("w", newline="") as stream:
-                    writer = csv.writer(stream)
-                    writer.writerow(("session", "run", "t_ms", "est_x", "est_y", "published", "forced_reset"))
-                    for window in sorted(Path(options["--test"]).iterdir()):
-                        self.assertNotIn("heldout-name", window.name)
-                        self.assertFalse((window / "anchors.csv").exists())
-                        self.assertFalse((window / "pedometer.csv").exists())
-                        self.assertNotIn("heldout-name", (window / "meta.json").read_text())
-                        self.assertEqual((window / "truth.csv").exists(), "--oracle-start" in command)
-                        self.assertEqual(len((window / "arkit_pose.csv").read_text().splitlines()), 1)
-                        warm_start = window / "warm_start.csv"
-                        self.assertEqual(warm_start.is_file(), warmed)
-                        x0, y0 = (0, 0)
-                        if warmed:
-                            with warm_start.open(newline="") as src:
-                                rows = list(csv.reader(src))
-                            self.assertEqual(rows[0], ["x_cm", "y_cm"])
-                            self.assertEqual(len(rows), 2)
-                            x0, y0 = map(float, rows[1])
-                        first = 56500 if warmed else (48000 if "--reset-at-ms" in command else 60000)
-                        for t in range(first, 91000, 100):
-                            reset = t == 60000 and "--reset-at-ms" in command
-                            x = x0 + (t - first) / 10 if warmed else 0
-                            writer.writerow((window.name, 1, t, x, y0, int(not reset), int(reset)))
+                def fake_eval(args, command):
+                    options = dict(zip(command, command[1:]))
+                    self.assertEqual(options["--build"], str(build))
+                    self.assertIn("--sequence-retrieval-diagnostics", command)
+                    warmed = "--recovery-warm-start" in command
+                    invocations.append((options["--cold-sequence"], "--blind-track" in command, warmed))
+                    field = {"cellCm": 100, "cols": 40, "rows": 1, "cells": [[1, 1, 1]] * 40, "sigma": [[1, 1, 1]] * 40}
+                    Path(options["--field-out"]).write_text(json.dumps(field))
+                    with Path(options["--track-out"]).open("w", newline="") as stream:
+                        writer = csv.writer(stream)
+                        writer.writerow(("session", "run", "t_ms", "est_x", "est_y", "published", "forced_reset"))
+                        for window in sorted(Path(options["--test"]).iterdir()):
+                            self.assertNotIn("heldout-name", window.name)
+                            self.assertFalse((window / "anchors.csv").exists())
+                            self.assertFalse((window / "pedometer.csv").exists())
+                            self.assertNotIn("heldout-name", (window / "meta.json").read_text())
+                            self.assertEqual((window / "truth.csv").exists(), "--oracle-start" in command)
+                            self.assertEqual(len((window / "arkit_pose.csv").read_text().splitlines()), 1)
+                            warm_start = window / "warm_start.csv"
+                            self.assertEqual(warm_start.is_file(), warmed)
+                            x0, y0 = (0, 0)
+                            if warmed:
+                                with warm_start.open(newline="") as src:
+                                    rows = list(csv.reader(src))
+                                self.assertEqual(rows[0], ["x_cm", "y_cm"])
+                                self.assertEqual(len(rows), 2)
+                                x0, y0 = map(float, rows[1])
+                            first = 56500 if warmed else (48000 if "--reset-at-ms" in command else 60000)
+                            for t in range(first, 91000, 100):
+                                reset = t == 60000 and "--reset-at-ms" in command
+                                x = x0 + (t - first) / 10 if warmed else 0
+                                writer.writerow((window.name, 1, t, x, y0, int(not reset), int(reset)))
 
-            args = ["--work", str(root), "--eval", str(binary), "--out", str(output), "--seeds", "1",
-                    "--max-starts-per-session", "1", "--fail-on-regression",
-                    "--baseline-sequence", "4", "--candidate-sequence", "5", "--sequence-retrieval-diagnostics"]
-            with patch.object(replay, "evaluator", side_effect=fake_eval):
-                self.assertEqual(replay.main(args), 0)
-            payload = output.read_text()
-            self.assertNotIn("heldout-name", payload)
-            self.assertNotIn("build-name", payload)
-            self.assertEqual(invocations, [("4", True, False), ("5", True, False)] * 2 +
-                             [("4", True, True), ("5", True, True), ("4", False, False), ("5", False, False)])
-            report = json.loads(payload)["cohorts"][0]
-            self.assertEqual(report["cold"]["existing"]["eligible10"], 1)
-            self.assertEqual(report["reacquisition"]["matched_pre_loss_active_attempts"], 1)
-            self.assertEqual(report["recovery_controlled"]["matched_pre_loss_correct_attempts"], 1)
-            self.assertEqual(report["recovery_controlled"]["candidate"]["first_reacquired_within3m"], 1)
-            self.assertEqual(report["tracking"]["all"]["status"], "within_tolerance")
+                args = ["--work", str(root), "--eval", str(binary), "--out", str(output), "--seeds", "1",
+                        "--max-starts-per-session", "1", "--fail-on-regression",
+                        "--baseline-sequence", "4", "--candidate-sequence", "5", "--sequence-retrieval-diagnostics", "--jobs", str(jobs)]
+                with patch.object(replay, "evaluator", side_effect=fake_eval):
+                    self.assertEqual(replay.main(args), 0)
+                payload = output.read_text()
+                self.assertNotIn("heldout-name", payload)
+                self.assertNotIn("build-name", payload)
+                expected = [("4", True, False), ("5", True, False)] * 2 + \
+                    [("4", True, True), ("5", True, True), ("4", False, False), ("5", False, False)]
+                self.assertEqual(invocations if jobs == 1 else sorted(invocations),
+                                 expected if jobs == 1 else sorted(expected))
+                payloads[jobs] = json.loads(payload)
+                report = json.loads(payload)["cohorts"][0]
+                self.assertEqual(report["cold"]["existing"]["eligible10"], 1)
+                self.assertEqual(report["reacquisition"]["matched_pre_loss_active_attempts"], 1)
+                self.assertEqual(report["recovery_controlled"]["matched_pre_loss_correct_attempts"], 1)
+                self.assertEqual(report["recovery_controlled"]["candidate"]["first_reacquired_within3m"], 1)
+                self.assertEqual(report["tracking"]["all"]["status"], "within_tolerance")
+        self.assertEqual(payloads[1], payloads[3])
 
 
 if __name__ == "__main__":
