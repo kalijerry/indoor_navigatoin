@@ -211,7 +211,9 @@ public extension MagneticConfig {
         c.magOnlyColdStartReports = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
         // 定到之后换成跟踪档（顾客都是冷启动：没有这一步，走到没采过的地方置信度清零→判丢→全图跳，
         // 远跳确认、附近找回这些跟踪策略也永远用不上）。2026-11-30 办公室实测：走进没采过的厨房后跳回走廊 9.9 m
-        c.trackingAfterColdConvergence = true
+        // 只在小场地开：大场地只靠地磁冷启动本来不报位置，定到多半是锁错，跟踪策略（不全图注入、远簇要确认）
+        // 只会把错的锁得更久（Lab public/pdr/cold-mag-search 中位 69.4 → 81.8 m）
+        c.trackingAfterColdConvergence = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
         if magOnlyColdStartAllowed(mapAreaM2: mapAreaM2) {
             c.coldStartParticleCount = SmallMapColdStart.particleCount
             c.coldChallenger = true
