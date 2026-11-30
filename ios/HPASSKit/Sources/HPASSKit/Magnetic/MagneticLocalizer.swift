@@ -567,6 +567,9 @@ public final class MagneticLocalizer {
     /// 当前认定的位置（簇中心）。跳到远处另一个簇需要连续确认。
     private var committed: Point2?
     private var lastTrackedPosition: Point2?
+    private static let coastEntryCm = 200.0
+    private static let coastMaxMappedShare = 0.02
+    private var unsupportedTravelCm = 0.0
     private var coastDistanceCm: Double?
     private var coastHasCoverage = false
     private var coastConfirmUpdates = 0
@@ -1206,8 +1209,17 @@ public final class MagneticLocalizer {
         travelledCm += dist
         if config.correlatedLikelihood != nil { residualDistanceCm += dist }
         sinceFixCm += dist
-        let usableDuringCoast = coastHasCoverage && magneticReadingFresh && trust.isFinite && trust >= 0.5
-        if let f = feature, coastDistanceCm == nil || (usableDuringCoast && f.total.isFinite && f.vertical.isFinite && f.horizontal.isFinite),
+        // 两个滤波器在续航期间也用同样的新鲜读数和距离窗口。没图时主滤波器只跳过打分。
+        let duelFeature: MagneticFeature?
+        if coastDistanceCm == nil {
+            duelFeature = feature
+        } else if let f = feature, magneticReadingFresh, trust.isFinite, trust >= 0.5,
+                  f.total.isFinite, f.vertical.isFinite, f.horizontal.isFinite {
+            duelFeature = f
+        } else {
+            duelFeature = nil
+        }
+        if let f = duelFeature,
            config.correlatedLikelihood == nil || (f.vertical.isFinite && f.horizontal.isFinite && trust.isFinite) {
             let t = min(max(trust, 0), 1)
             featureSum = featureSum + f * t
@@ -1220,19 +1232,21 @@ public final class MagneticLocalizer {
         if due, config.lateralWeight > 0, raycaster != nil, latN > 0 {
             updateLateral()
         }
-        if due, featureCount > 0 || coastDistanceCm != nil {
+        if due, featureCount > 0 {
             if firstDue { firstUpdateDone = true }
             // 特征按可信度加权平均；整体似然再乘以平均可信度
-            if trustSum > 1e-6 && (coastDistanceCm == nil || coastCoverageSupportsUpdate()) {
+            if trustSum > 1e-6 && (coastDistanceCm == nil || coastHasCoverage) {
                 update(feature: featureSum * (1 / trustSum), trust: trustSum / Double(featureCount))
             } else if coastDistanceCm != nil {
                 coastConfirmUpdates = 0
             }
             clearMagneticWindow()
+        } else if due, coastDistanceCm != nil {
+            coastConfirmUpdates = 0
         }
         if due { clearLateral() }
         if config.coldChallenger || challenger != nil {
-            runChallenger(delta: stationaryFrozen ? .zero : delta, feature: feature, trust: trust, mainUpdated: updateCount != updatesBefore)
+            runChallenger(delta: stationaryFrozen ? .zero : delta, feature: duelFeature, trust: trust, mainUpdated: updateCount != updatesBefore)
         }
         let e = estimate()
         if config.inertialCoast { lastTrackedPosition = e.converged ? e.position : nil }
@@ -1248,9 +1262,18 @@ public final class MagneticLocalizer {
 
     private func clearInertialCoast() {
         if coastDistanceCm != nil { clearMagneticWindow() }
+        unsupportedTravelCm = 0
         coastDistanceCm = nil
         coastHasCoverage = false
         coastConfirmUpdates = 0
+    }
+
+    private func restartCoastObservationWindow() {
+        clearMagneticWindow()
+        challenger?.clearMagneticWindow()
+        coastConfirmUpdates = 0
+        duelLogRatio = 0
+        duelUpdates = 0
     }
 
     private func coastSegmentIsClear(from a: Point2, to b: Point2) -> Bool {
@@ -1262,9 +1285,12 @@ public final class MagneticLocalizer {
     private func advanceInertialCoast(dist: Double) {
         guard config.inertialCoast, trackingAnchored, hasConverged,
               let start = lastTrackedPosition ?? committed else { clearInertialCoast(); return }
+        guard dist > 0 || coastDistanceCm != nil else { return }
         let proposed = dist > 0 ? start + meanMotion : start
-        // 正常跟踪不改簇的预测规则；只在报告轨迹将进入磁场空洞时接管。
-        if coastDistanceCm == nil && field.sample(at: proposed) != nil { return }
+        if coastDistanceCm == nil && field.sample(at: proposed) != nil {
+            unsupportedTravelCm = 0
+            return
+        }
         let p: Point2
         if coastSegmentIsClear(from: start, to: proposed) {
             p = proposed
@@ -1274,59 +1300,58 @@ public final class MagneticLocalizer {
         } else {
             p = start
         }
-        let covered = field.sample(at: p) != nil
         if coastDistanceCm == nil {
-            guard !covered else { return }
-            coastDistanceCm = 0
+            // 短缝、均值落在空格或短暂越界都不接管 #100 的跟踪。只累计实际走进空洞后的位移。
+            guard field.contains(start), field.contains(p), field.sample(at: p) == nil,
+                  !hasMeaningfulMappedWeight() else { unsupportedTravelCm = 0; return }
+            unsupportedTravelCm = field.sample(at: start) == nil ? unsupportedTravelCm + (p - start).length : 0
+            guard unsupportedTravelCm >= Self.coastEntryCm else { return }
+            coastDistanceCm = unsupportedTravelCm
             lowStreak = 0
             switchStreak = 0
             holdingAgainstFar = false
             clearWallStall()
             lastMappedWeight = 0
             lastLogEvidence = -.infinity
-            clearMagneticWindow()
+            restartCoastObservationWindow()
+        } else {
+            coastDistanceCm = (coastDistanceCm ?? 0) + dist
+            let covered = hasMeaningfulMappedWeight()
+            if covered != coastHasCoverage {
+                // 不把覆盖恢复前后的读数混成一次更新；比较双方仍使用同一窗口。
+                restartCoastObservationWindow()
+                coastHasCoverage = covered
+            }
         }
-        coastDistanceCm = (coastDistanceCm ?? 0) + dist
         committed = p
-        if covered != coastHasCoverage {
-            // 不把空洞两侧的读数攒成一次更新，也不沿用上次离开覆盖时的确认次数。
-            clearMagneticWindow()
-            coastConfirmUpdates = 0
-            coastHasCoverage = covered
-        }
     }
 
     private var coastSigmaCm: Double { (coastDistanceCm ?? 0) * max(0.15, config.reportScaleSigma) }
-    private var coastRadiusCm: Double { min(150, 50 + 2 * coastSigmaCm) }
+    private var coastRadiusCm: Double { min(config.clusterRadiusCm, 250, 50 + 2 * coastSigmaCm) }
 
-    /// 回覆盖区也只比较惯导预测附近、几何上能直达的粒子。
-    private func observationCell(at p: Point2) -> (mean: MagneticFeature, sigma: MagneticFeature)? {
-        if coastDistanceCm != nil, let c = committed {
-            guard c.distance(to: p) <= coastRadiusCm, coastSegmentIsClear(from: c, to: p) else { return nil }
-        }
-        return field.sample(at: p)
-    }
-
-    private func coastCoverageSupportsUpdate() -> Bool {
-        let maxLogWeight = logw.max() ?? 0
-        var total = 0.0, mapped = 0.0
+    /// 预测先验中有地图的权重占比（不是粒子数量，也不要求报告点本身有图）。
+    private func hasMeaningfulMappedWeight() -> Bool {
+        guard let maxLogWeight = logw.max(), maxLogWeight.isFinite else { return false }
+        let threshold = Self.coastMaxMappedShare * logw.reduce(0.0) { $0 + exp($1 - maxLogWeight) }
+        var mapped = 0.0
         for i in xs.indices {
-            let weight = exp(logw[i] - maxLogWeight)
-            total += weight
-            if observationCell(at: Point2(xs[i], ys[i])) != nil { mapped += weight }
+            if logw[i].isFinite, field.sample(at: Point2(xs[i], ys[i])) != nil {
+                mapped += exp(logw[i] - maxLogWeight)
+                if mapped > threshold { return true }
+            }
         }
-        return total > 0 && mapped >= 0.6 * total
+        return false
     }
 
     private func confirmCoastReanchor() {
         guard let c = committed else { return }
         let candidate = cluster(from: c)
-        let supported = lastMappedWeight > 0.5 && candidate.mass >= 0.6
+        let supported = lastMappedWeight > Self.coastMaxMappedShare && candidate.mass >= 0.6
             && candidate.center.distance(to: c) <= coastRadiusCm
             && coastSegmentIsClear(from: c, to: candidate.center)
-            && hasRelocationCoverage(at: candidate.center)
+            && field.sample(at: candidate.center) != nil
         coastConfirmUpdates = supported ? coastConfirmUpdates + 1 : 0
-        guard coastConfirmUpdates >= 3 else { return }
+        guard coastConfirmUpdates >= 2, !stationaryFrozen else { return }
         // 保留 c 当种子：本拍 estimate() 会得到上面已经检查过的同一个簇中心。
         lastGoodFix = candidate.center
         sinceGoodCm = 0
@@ -1571,7 +1596,7 @@ public final class MagneticLocalizer {
             particleOffsetLikelihoods(f, weight: pw * trust / poTemp, lls: &lls, sumLL: &sumLL, sumW: &sumW)
         } else {
             for i in 0..<xs.count {
-                guard let m = observationCell(at: Point2(xs[i], ys[i])) else { continue }
+                guard let m = field.sample(at: Point2(xs[i], ys[i])) else { continue }
                 let v0 = m.sigma.total * m.sigma.total + floor2
                 let v1 = m.sigma.vertical * m.sigma.vertical + floor2
                 let v2 = m.sigma.horizontal * m.sigma.horizontal + floor2
@@ -1640,7 +1665,7 @@ public final class MagneticLocalizer {
         var scores = [Double?](repeating: nil, count: xs.count)
         var maxPrior = -Double.infinity, maxPosterior = -Double.infinity
         for i in xs.indices {
-            guard let cell = observationCell(at: Point2(xs[i], ys[i])) else { continue }
+            guard let cell = field.sample(at: Point2(xs[i], ys[i])) else { continue }
             var pair = residuals[i]
             guard let v = pair.vertical.observe(residual: f.vertical - cell.mean.vertical,
                         cellSigmaUT: cell.sigma.vertical, parameters: parameters, trust: trust),
@@ -1801,7 +1826,7 @@ public final class MagneticLocalizer {
         }
         var fresh: [Int] = []
         for i in 0..<xs.count {
-            guard let m = observationCell(at: Point2(xs[i], ys[i])) else { continue }
+            guard let m = field.sample(at: Point2(xs[i], ys[i])) else { continue }
             let r0 = f.total - m.mean.total, r1 = f.vertical - m.mean.vertical, r2 = f.horizontal - m.mean.horizontal
             guard let pm = prior, !off0[i].isNaN else {
                 off0[i] = r0; off1[i] = r1; off2[i] = r2
@@ -2034,7 +2059,7 @@ public final class MagneticLocalizer {
 
     /// 挑战者该不该跑：冷启动、已定到、没用过外部位置先验
     private var challengerEligible: Bool {
-        config.coldChallenger && coldStart && !startedFromPrior && hasConverged && !externalPriorApplied && coastDistanceCm == nil
+        config.coldChallenger && coldStart && !startedFromPrior && hasConverged && !externalPriorApplied
     }
 
     /// 从零开始一轮后台搜索。观测更新的节拍对齐主滤波器（走过的路、攒的特征照抄），两边在同一时刻、同一段读数上更新
@@ -2085,7 +2110,14 @@ public final class MagneticLocalizer {
             spawnChallenger()           // 印证了主滤波器：重新从零搜
             return
         }
-        guard mainUpdated, ch.updateCount != cu else { return }
+        guard mainUpdated, ch.updateCount != cu else {
+            if coastDistanceCm != nil && ch.updateCount != cu {
+                // 主滤波器没图就没有可比证据，不能自动判负；保留挑战者已经搜到的位置。
+                duelLogRatio = 0
+                duelUpdates = 0
+            }
+            return
+        }
         guard lastMappedWeight > 0, lastLogEvidence.isFinite,
               ch.lastMappedWeight >= 0.5, ch.lastLogEvidence.isFinite else {
             duelLogRatio = 0
@@ -2108,6 +2140,7 @@ public final class MagneticLocalizer {
     /// 换成挑战者的粒子和匹配状态（仍是「冷启动后已定到」；携带模式、静止冻结、找回这些主滤波器自己的状态不动）
     private func adopt(_ o: MagneticLocalizer) {
         clearWallStall()
+        clearInertialCoast()
         xs = o.xs; ys = o.ys; bias = o.bias; scale = o.scale; logw = o.logw
         ema0 = o.ema0; ema1 = o.ema1; ema2 = o.ema2
         off0 = o.off0; off1 = o.off1; off2 = o.off2

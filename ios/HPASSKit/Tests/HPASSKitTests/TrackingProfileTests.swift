@@ -422,6 +422,7 @@ final class TrackingProfileTests: XCTestCase {
             let step = Point2(25 * dir, 0)
             truth = truth + step
             let e = loc.step(delta: pdr(step), feature: g(truth.x))
+            XCTAssertFalse(e.inertialCoasting, "全覆盖地图的粒子在边界仍有图，不应因报告点越界进入续航")
             if e.converged && !moved {
                 XCTAssertTrue(loc.challengerActive, "只靠地磁冷启动定到之后挑战者就该在后台搜")
                 // 锁错：整团粒子挪到 20 m 外（航向偏差、步长比例不变）
@@ -435,6 +436,7 @@ final class TrackingProfileTests: XCTestCase {
         }
         XCTAssertTrue(moved, "冷启动该定到")
         XCTAssertTrue(lockedWrong, "挪走之后主滤波器先锁在错的地方")
+        XCTAssertGreaterThanOrEqual(loc.challengerDuels, 1)
         XCTAssertGreaterThanOrEqual(loc.challengerSwaps, 1)
         XCTAssertLessThan(lastErr, 200, "换成挑战者之后应回到真值附近，误差 \(Int(lastErr)) cm")
     }
