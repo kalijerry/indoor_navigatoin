@@ -15,6 +15,7 @@ on:
       - "ios/HPASSKit/Sources/**"
       - "ios/HPASSKit/Package.swift"
       - "tools/lab/**"
+      - "docs/datasets/office-v1.json"
       - "tools/bench/**"
       - ".github/workflows/lab.yml"
       # 导航路线规划和 hpass-replay 不进任何回放（hpass-eval / hpass-build 都不引用），只改它们不跑 Lab
@@ -26,6 +27,7 @@ on:
       - "ios/HPASSKit/Sources/**"
       - "ios/HPASSKit/Package.swift"
       - "tools/lab/**"
+      - "docs/datasets/office-v1.json"
       - "tools/bench/**"
       - ".github/workflows/lab.yml"
       - "!ios/HPASSKit/Sources/HPASSKit/Routing/**"
@@ -40,7 +42,7 @@ on:
         options: [nightly, pr]
         default: nightly
       only:
-        description: "只跑 id 含这个字符串的场景（留空 = 全部）"
+        description: "只跑 id 含这个字符串的场景（留空 = 全部；office-wall = 办公室双版本回放）"
         required: false
       cold_candidate:
         description: "冷启动对照候选（仅用于 cold-start）"
@@ -83,6 +85,55 @@ jobs:
         run: echo "LAB_JOBS=$(sysctl -n hw.ncpu 2>/dev/null || nproc)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
+        with:
+          # The PR merge checkout must also have both event commits for git archive.
+          fetch-depth: 0
+
+      - name: Validate baseline refresh inputs
+        if: github.event_name == 'workflow_dispatch' && inputs.update_baseline
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          if [ "$TIER" != nightly ] || [ -n "$ONLY" ]; then
+            echo '::error::Baseline refresh replaces the entire file and requires tier=nightly with only left blank.'
+            exit 1
+          fi
+
+      - uses: dorny/paths-filter@v3
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        id: office_wall_changes
+        with:
+          filters: |
+            replay:
+              - '.github/workflows/lab.yml'
+              - 'ios/HPASSKit/Package.swift'
+              - 'ios/HPASSKit/Sources/**'
+              - 'tools/lab/office_wall_replay.py'
+              - 'tools/lab/office-live-extra.txt'
+
+      - name: Replay office-v1 wall tracking (report only)
+        id: office_wall
+        if: >-
+          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+           steps.office_wall_changes.outputs.replay == 'true') ||
+          (github.event_name == 'workflow_dispatch' && inputs.only == 'office-wall')
+        continue-on-error: true
+        timeout-minutes: 40
+        env:
+          HPASS_URL: ${{ secrets.HPASS_URL }}
+          HPASS_KEY: ${{ secrets.HPASS_TOKEN }}
+          BASE_REF: ${{ github.event.pull_request.base.sha || format('origin/{0}', github.event.repository.default_branch) }}
+          CANDIDATE_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          report="$RUNNER_TEMP/office-wall-report.md"
+          status=0
+          python3 tools/lab/office_wall_replay.py --baseline "$BASE_REF" --candidate "$CANDIDATE_REF" \
+            --runs 3 --extra-live tools/lab/office-live-extra.txt --format markdown > "$report" || status=$?
+          if [ "$status" -ne 0 ]; then
+            printf '\n### Office-v1 paired replay\n\nReplay unavailable (exit %s); see the replay step log.\n' "$status" > "$report"
+          fi
+          tee -a "$GITHUB_STEP_SUMMARY" < "$report"
+          exit "$status"
 
       - uses: dorny/paths-filter@v3
         if: github.event_name == 'pull_request'
@@ -159,24 +210,27 @@ jobs:
           python3 -m unittest discover -s tools/tests -p test_magnetic_sparse_retrieval.py -v
 
       - uses: actions/cache@v4
+        if: inputs.only != 'office-wall'
         with:
           path: ios/HPASSKit/.build
           key: hpass-lab-${{ runner.os }}-${{ hashFiles('ios/HPASSKit/Package.swift', 'ios/HPASSKit/Sources/**') }}
           restore-keys: hpass-lab-${{ runner.os }}-
 
       - name: Build hpass-eval (release)
+        if: inputs.only != 'office-wall'
         working-directory: ios/HPASSKit
         run: swift build -c release --product hpass-eval 2>&1 | tail -5; exit ${PIPESTATUS[0]}
 
       # 公开数据：Microsoft Indoor Location Competition 2.0（MIT），只取 site1/F1，缓存起来
       - uses: actions/cache@v4
+        if: inputs.only != 'office-wall'
         id: ilc-cache
         with:
           path: ${{ env.ILC }}
           key: ilc-site1-F1-v1
 
       - name: Fetch public dataset
-        if: steps.ilc-cache.outputs.cache-hit != 'true'
+        if: inputs.only != 'office-wall' && steps.ilc-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --filter=blob:none --no-checkout \
             https://github.com/location-competition/indoor-location-competition-20.git "$ILC"
@@ -185,6 +239,7 @@ jobs:
           ls data/site1/F1 | head
 
       - name: Prepare datasets
+        if: inputs.only != 'office-wall'
         env:
           HPASS_URL: ${{ secrets.HPASS_URL }}
           HPASS_TOKEN: ${{ secrets.HPASS_TOKEN }}
@@ -241,6 +296,7 @@ jobs:
           exit "$status"
 
       - name: Run lab
+        if: inputs.only != 'office-wall'
         env:
           ONLY: ${{ github.event.inputs.only }}
         run: |
@@ -269,12 +325,16 @@ jobs:
 
       - name: Report
         id: report
+        if: inputs.only != 'office-wall'
         run: |
           set +e
           python3 tools/lab/lab.py report --results lab-results.json --baseline tools/lab/baseline.json \
             --md lab-report.md --fail-on-regression > /dev/null
           echo "regressed=$([ $? -ne 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           cat lab-report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -s "$RUNNER_TEMP/office-wall-report.md" ]; then
+            cat "$RUNNER_TEMP/office-wall-report.md" >> lab-report.md
+          fi
 
       - name: Comment on PR
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -292,7 +352,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && inputs.only != 'office-wall'
         with:
           name: lab-${{ env.TIER }}-${{ github.run_id }}
           path: |
@@ -303,7 +363,7 @@ jobs:
           retention-days: 90
 
       - name: Upload to dashboard
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && inputs.only != 'office-wall' && !inputs.update_baseline
         env:
           HPASS_URL: ${{ secrets.HPASS_URL }}
           HPASS_TOKEN: ${{ secrets.HPASS_TOKEN }}
@@ -316,11 +376,11 @@ jobs:
             "${HPASS_URL%/}/api/reports/$NAME"
 
       - name: Propose new baseline
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.update_baseline == 'true'
+        if: github.event_name == 'workflow_dispatch' && inputs.update_baseline
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/lab/lab.py baseline --results lab-results.json --out tools/lab/baseline.json
+          python3 tools/lab/lab.py baseline --results lab-results.json --out tools/lab/baseline.json --require-private
           BR="lab/baseline-${{ github.run_id }}"
           git config user.name "hpass-lab"
           git config user.email "hpass-lab@users.noreply.github.com"

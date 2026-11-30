@@ -287,6 +287,14 @@ public struct MagneticConfig {
     /// 分模式参数表（占位值，待自采 iPhone 双机数据标定；见 `CarryMotionTable.placeholder`）。
     public var carryTable = CarryMotionTable.placeholder
 
+    // MARK: 冷启动定到之后换跟踪档
+
+    /// 冷启动（reset 没给起点）定到之后打开跟踪档的跟踪策略（`applyTrackingStrategy`）：走到没采过的地方不算丢、
+    /// 远处的簇要连续确认、不在全图注入、丢了先在最后可靠位置附近找回，和已知起点跟踪一样。
+    /// 似然标定（观测噪声、相关长度、地磁权重、偏移估计）不换：后台挑战者用冷启动档，换位比证据时两边要是同一套似然。
+    /// 全图重找（declareLost、局部找回走太远还没找回）时换回冷启动档。false = 原有行为（一直用冷启动档）。
+    public var trackingAfterColdConvergence = false
+
     public init() {}
 
     /// 打开冷启动收敛门（推荐值见 `ColdStartGate`）：只用地磁冷启动时宁可不报位置，也不报错的。
@@ -496,6 +504,11 @@ public final class MagneticLocalizer {
     private var updateCount = 0
     private var lastEffectiveRatio = 1.0
     private var coldStart = false
+    /// 冷启动定到后换成了跟踪档（`MagneticConfig.trackingAfterColdConvergence`）；换之前的冷启动档存在 `coldProfile`
+    public private(set) var trackingAfterCold = false
+    private var coldProfile: MagneticConfig?
+    /// 已知起点开始，或冷启动定到后已换成跟踪档：可以围着最后一次可靠位置局部找回
+    private var trackingAnchored: Bool { startedFromPrior || trackingAfterCold }
     var stableClusterTies = false
     var coldSequenceDiagnostics = false
     private var coldSequence = ColdMagneticSequence()
@@ -559,7 +572,7 @@ public final class MagneticLocalizer {
     private var lastGoodFix: Point2?
     private var sinceGoodCm = 0.0
     /// 正在局部找回（已知起点开始、现在没把握、打开了 localRecovery）
-    private var recoveringLocally: Bool { config.localRecovery && startedFromPrior && !hasConverged && lastGoodFix != nil }
+    private var recoveringLocally: Bool { config.localRecovery && trackingAnchored && !hasConverged && lastGoodFix != nil }
     /// 局部找回的半径（cm）
     public var localRecoveryRadiusCm: Double? {
         guard recoveringLocally else { return nil }
@@ -807,6 +820,7 @@ public final class MagneticLocalizer {
     ///   撒得很开（例如 Wi-Fi 粗定位，σ 8 m）时用：挪到最近可走点会把粒子堆在通道边上。
     public func reset(start: Point2?, spreadCm: Double = 150, headingUnknown: Bool = false, priorFraction: Double = 0,
                       walkableTries: Int = 0) {
+        leaveTrackingProfile()
         coldSequence.reset()
         sequenceHandoffAvailable = true
         sequenceHandoffAtCm = nil
@@ -909,7 +923,7 @@ public final class MagneticLocalizer {
     /// - Parameter local: true 且是已知起点开始、打开了 localRecovery 时，只在最后一次可靠位置附近找回（和自己丢了一样），
     ///   不全图找；用于外部证据（跟踪时的蓝牙）只说明「不太对」、但不足以否定整个跟踪的情况。
     public func declareLost(local: Bool) {
-        guard local, config.localRecovery, startedFromPrior, hasConverged else { declareLost(); return }
+        guard local, config.localRecovery, trackingAnchored, hasConverged else { declareLost(); return }
         let fix = lastGoodFix ?? committed
         loseTrack()
         lastGoodFix = fix
@@ -918,6 +932,7 @@ public final class MagneticLocalizer {
 
     public func declareLost() {
         clearWallStall()
+        leaveTrackingProfile()
         if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence.reset() }
         if usesExplicitGlobalSequenceReset {
             resetGlobalSequenceSearch()
@@ -1143,7 +1158,7 @@ public final class MagneticLocalizer {
             // 认定的位置跟着粒子的平均位移走
             if let c = committed { committed = c + meanMotion }
             motionSinceUpdate = motionSinceUpdate + meanMotion
-            if config.localRecovery && startedFromPrior {
+            if config.localRecovery && trackingAnchored {
                 // 有把握（且没在走向丢失）时记下可靠位置；否则让它跟着推算走，并累计走过的路
                 if hasConverged && lowStreak == 0, let c = committed {
                     lastGoodFix = c
@@ -1156,6 +1171,7 @@ public final class MagneticLocalizer {
                         lastGoodFix = nil
                         sinceGoodCm = 0
                         globalFallbackCount += 1
+                        leaveTrackingProfile()
                         if usesExplicitGlobalSequenceReset {
                             resetGlobalSequenceSearch()
                             return estimate()
@@ -1773,6 +1789,9 @@ public final class MagneticLocalizer {
                 lowStreak = 0
                 sinceFixCm = 0
                 if coldStart && xs.count > config.particleCount { resample(to: config.particleCount) }
+                if coldStart && !trackingAfterCold && config.trackingAfterColdConvergence {
+                    enterTrackingProfile()
+                }
             }
             return
         }
@@ -1897,7 +1916,9 @@ public final class MagneticLocalizer {
 
     /// 从零开始一轮后台搜索。观测更新的节拍对齐主滤波器（走过的路、攒的特征照抄），两边在同一时刻、同一段读数上更新
     private func spawnChallenger() {
-        var c = config
+        // 挑战者一直用冷启动档（跟踪策略不改似然，换位比证据时两边是同一套似然）
+        var c = coldProfile ?? config
+        c.trackingAfterColdConvergence = false
         c.coldSequenceValidation = false
         c.coldSequenceVeto = false
         c.coldSequenceHandoff = false
@@ -1983,6 +2004,24 @@ public final class MagneticLocalizer {
         switchStreak = 0
         holdingAgainstFar = false
         lowStreak = 0
+        if trackingAfterCold { lastGoodFix = committed; sinceGoodCm = 0 }
+    }
+
+    /// 冷启动定到：打开跟踪策略（见 `MagneticConfig.applyTrackingStrategy`），从这里开始记最后可靠位置
+    private func enterTrackingProfile() {
+        coldProfile = config
+        config.applyTrackingStrategy()
+        trackingAfterCold = true
+        lastGoodFix = committed
+        sinceGoodCm = 0
+    }
+
+    /// 回到全图找：换回冷启动档（没换过时什么都不做）
+    private func leaveTrackingProfile() {
+        guard trackingAfterCold, let cold = coldProfile else { return }
+        config = cold
+        coldProfile = nil
+        trackingAfterCold = false
     }
 
     /// 减去最大值再归一到 Σw = 1（对数域），防止下溢。
