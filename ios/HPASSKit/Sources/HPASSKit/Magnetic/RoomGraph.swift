@@ -38,6 +38,8 @@ public final class RoomGraph {
     public let rows: Int
     /// 有房间编号的单元（可走单元，按输入顺序），房间编号 = 下标
     public let rooms: [MapUnit]
+    /// 旧地图仅凭地面轮廓生成的 F1、F2 等标签不算房间几何证据。
+    private(set) var hasExplicitUnits = true
     /// 每扇门 / 开口连接的房间编号（升序；地图边上的门可能只连一个房间）
     public private(set) var doorRooms: [[Int]] = []
     public let doors: [MapRect]
@@ -193,6 +195,7 @@ public final class RoomGraph {
         guard units.contains(where: { $0.isWalkable && $0.polygon.count >= 3 }) else { return nil }
         self.init(units: units, doors: map.doors, walls: map.walls, obstacles: map.physicalShelves,
                   obstaclePolygons: map.obstacleFloor, widthCm: map.width, heightCm: map.height, config: config)
+        hasExplicitUnits = !map.units.isEmpty
     }
 
     // MARK: 查询
@@ -212,6 +215,27 @@ public final class RoomGraph {
         // 墙、家具挡住的格子（open = false）不算在房间里：墙 / 家具那几步没清 label（门的连通、最近房间还要用它）
         guard let k = index(p), label[k] >= 0, open[k] else { return nil }
         return Int(label[k])
+    }
+
+    private static let coastRoomCategories: Set<String> = ["room", "kitchen", "office", "conferenceroom"]
+    private static let maxCoastRoomCoverage = 0.05
+
+    /// 只数中心落在房间可走范围内的原生磁格；插值跨门延伸的覆盖不算房间采集。
+    func unsurveyedRoomIndices(in field: MagneticFieldMap) -> Set<Int> {
+        guard hasExplicitUnits else { return [] }
+        var total = [Int](repeating: 0, count: rooms.count)
+        var mapped = total
+        for j in 0..<field.rows {
+            for i in 0..<field.cols {
+                let p = Point2((Double(i) + 0.5) * field.cellCm, (Double(j) + 0.5) * field.cellCm)
+                guard field.contains(p), let r = roomIndex(at: p),
+                      Self.coastRoomCategories.contains(rooms[r].category), pointInPolygon(p, rooms[r].polygon) else { continue }
+                total[r] += 1
+                let k = j * field.cols + i
+                if field.cells[k] != nil && field.sigmas[k] != nil { mapped[r] += 1 }
+            }
+        }
+        return Set(total.indices.filter { total[$0] > 0 && Double(mapped[$0]) <= Self.maxCoastRoomCoverage * Double(total[$0]) })
     }
 
     /// p 所在格的房间 id（map.json 单元 id）

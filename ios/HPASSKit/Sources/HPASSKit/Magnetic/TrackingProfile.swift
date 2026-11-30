@@ -105,6 +105,7 @@ public extension MagneticConfig {
         c.randomInjectionConverged = 0
         c.keepClusterRequiresNear = true
         c.zeroConfidenceOffMap = false
+        c.inertialCoast = true
         c.localRecovery = true
         c.localRecoveryGlobalAfterCm = TrackingProfile.localRecoveryGlobalAfterCm
         c.coverageGatedMagWeight = true
@@ -214,6 +215,7 @@ public extension MagneticConfig {
         // 只在小场地开：大场地只靠地磁冷启动本来不报位置，定到多半是锁错，跟踪策略（不全图注入、远簇要确认）
         // 只会把错的锁得更久（Lab public/pdr/cold-mag-search 中位 69.4 → 81.8 m）
         c.trackingAfterColdConvergence = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
+        c.inertialCoast = c.trackingAfterColdConvergence
         if magOnlyColdStartAllowed(mapAreaM2: mapAreaM2) {
             c.coldStartParticleCount = SmallMapColdStart.particleCount
             c.coldChallenger = true
@@ -289,6 +291,8 @@ public extension MagneticConfig {
     /// - 地磁权重见 `WiFiColdStartProfile.magneticWeight`。
     static func wifiColdStart(odometry: OdometrySource) -> MagneticConfig {
         var c = MagneticConfig.tracking(odometry: odometry, headingKnown: false)
+        // 这个评估档持续用外部坐标观测，不按地磁覆盖切换。
+        c.inertialCoast = false
         c.lostUpdates = Int.max
         c.localRecovery = false
         c.uniformHeadingForInjection = true

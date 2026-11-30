@@ -42,6 +42,7 @@ private final class MagPipeline {
     var latest: MagneticFeature?
     /// raw 模式下磁力计特征的新鲜度门（NAV-005）：磁力计停了 / 回调被拖住 / 时间戳乱序时，旧特征不再当成新的磁场证据
     var magGate = MagObservationGate()
+    var lastUsedRawMagSequence: Int?
     var calSamples: [MagneticFieldBuilder.TimedFeature] = []
     var lastCalSampleMs: Int64 = 0
 
@@ -1658,6 +1659,8 @@ final class MagneticEngine: ObservableObject {
             }
             return "定位中：还没有把握，先不显示位置。请在采集过的通道（地图上绿色）里正常往前走 10～20 米。"
         case .lost: return "定位丢失：灰点是最后一个可信的位置，已冻结。走回采集过的通道会自动恢复，也可以长按地图手动定点。"
+        case .tracking where estimate?.inertialCoasting == true:
+            return "地磁未锚定，正在用计步和地图继续定位；误差可能随路程增大。"
         default: return nil
         }
     }
@@ -1678,6 +1681,7 @@ final class MagneticEngine: ObservableObject {
             pipe.extractor.reset()
             pipe.latest = nil
             pipe.magGate.reset()
+            pipe.lastUsedRawMagSequence = nil
             pipe.calSamples = []
             pipe.lastCalSampleMs = 0
             pipe.lastPublishMs = 0
@@ -1807,6 +1811,7 @@ final class MagneticEngine: ObservableObject {
         // v4：真四元数 + 陀螺辅助重力；mx..mz 写上面这个「校准后」磁场
         pipe.imuWriter?.append(s.csvLineV4(mag: m, magAcc: magAcc))
         let feat: MagneticFeature?
+        var magneticReadingFresh = true
         // 「原始 − 校准」一直攒（地图不是 raw 也攒）：结束时没有本机存档就存下来，下次定位用固定偏置（MagBiasStore.liveMinSeconds）
         if s.magValid, let r = pipe.lastRaw, let rt = pipe.lastRawT, abs(rt - s.tMs) <= 30 {
             pipe.biasTracker.add(tMs: s.tMs, raw: r, calibrated: s.mag)
@@ -1816,6 +1821,9 @@ final class MagneticEngine: ObservableObject {
             if pipe.biasTracker.isReady || pipe.magBias.bias != nil {
                 // 只用 100 ms 以内的原始磁力计特征；磁力计停了这一刻就只靠计步（原来直接拿 pipe.latest，旧的会一直被重复用）
                 feat = pipe.magGate.current(at: s.tMs)
+                let sequence = pipe.magGate.latest?.sequence
+                magneticReadingFresh = feat != nil && sequence != pipe.lastUsedRawMagSequence
+                if magneticReadingFresh { pipe.lastUsedRawMagSequence = sequence }
             } else if s.magValid {
                 // 偏置还没估出来（开始的前几秒）：先用校准后磁场
                 feat = pipe.extractor.process(magnetic: s.mag, tMs: s.tMs)
@@ -1878,7 +1886,8 @@ final class MagneticEngine: ObservableObject {
                 if loc.config.stationaryFreeze {
                     loc.feedStationary(&pipe.freezeDet, tMs: out.tMs, still: !out.isMoving, stepCount: out.stepCount)
                 }
-                let e = loc.step(delta: delta, feature: feat, trust: pipe.trustNow, lateral: lat)
+                let e = loc.step(delta: delta, feature: feat, trust: pipe.trustNow, lateral: lat,
+                                 magneticReadingFresh: magneticReadingFresh)
                 pipe.calibrator.step(deltaCm: delta.length, engine: fusion, localizer: loc)
                 est = e
                 shown = e.position
@@ -1902,7 +1911,8 @@ final class MagneticEngine: ObservableObject {
             pipe.lastOut = out
             bleTick(pipe: pipe, tMs: s.tMs, loc: loc)
             loc.setOdometry(.pdr)
-            let est = loc.step(delta: delta, feature: feat, trust: pipe.trustNow)
+            let est = loc.step(delta: delta, feature: feat, trust: pipe.trustNow,
+                               magneticReadingFresh: magneticReadingFresh)
             pipe.calibrator.step(deltaCm: delta.length, engine: fusion, localizer: loc)
             pipe.estimate = est
             pipe.lastShown = est.position
@@ -1917,7 +1927,8 @@ final class MagneticEngine: ObservableObject {
         let steps = pipe.stepBase + (pipe.lastOut?.stepCount ?? 0)
         pipe.lastUncCm = unc
         // 变化检测：只用有把握的定位（地磁收敛，或纯视觉 / 推算时没有地磁估计）
-        if let m = pipe.monitor, let f = pipe.monitorField, let ft = feat, est?.converged == true {
+        if let m = pipe.monitor, let f = pipe.monitorField, let ft = feat,
+           let e = est, e.converged, !e.inertialCoasting {
             m.add(position: shown, feature: ft, field: f)
         }
         if let w = pipe.trackWriter {

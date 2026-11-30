@@ -187,6 +187,8 @@ public struct MagneticConfig {
     public var coverageGatedMagWeight = false
     /// 估计点落在没有磁场数据的格子上时置信度归零（于是持续几次就判丢）。跟踪时关掉：没采过的地方本来就该纯推算。
     public var zeroConfidenceOffMap = true
+    /// 已有可信起点的跟踪：进入基本未采磁的显式房间时按惯导和几何续航，之后只在附近重新锚定。
+    public var inertialCoast = false
     /// 原来的簇权重占比低于 `keepClusterMinMass` 时立刻切换——只在新簇离得近（≤ 2 × `jumpGateCm`）时这样做；
     /// 远处的簇照样要连续 `jumpConfirmUpdates` 次确认，确认期间原来的簇权重低也不算「走向丢失」
     /// （否则判丢之后估计直接取最重的簇，等于绕过了确认）。false = 原有行为（不管远近都立刻切）。
@@ -348,6 +350,8 @@ public struct MagneticEstimate {
     public var updates: Int
     /// 是否已经收敛（冷启动时从 false 变 true）。
     public var converged: Bool
+    /// 位置仍在跟踪，但地磁尚未重新锚定；置信度和不确定度会随续航距离改变。
+    public var inertialCoasting = false
     /// 估计点所在的房间（map.json 单元 id）。没有房间图或没打开 `MagneticConfig.reportRoom` 时为 nil
     public var roomId: String? = nil
     /// 房间置信度：全部粒子里落在 `roomId` 这个房间的权重占比（0...1）
@@ -562,6 +566,12 @@ public final class MagneticLocalizer {
     private var mappedCells: [Point2] = []
     /// 当前认定的位置（簇中心）。跳到远处另一个簇需要连续确认。
     private var committed: Point2?
+    private var lastTrackedPosition: Point2?
+    private var unsurveyedCoastRooms: Set<Int>?
+    private static let coastMaxMappedShare = 0.02
+    private var coastDistanceCm: Double?
+    private var coastHasCoverage = false
+    private var coastConfirmUpdates = 0
     private var switchStreak = 0
     /// 收敛判定要求「簇的移动和实际走的一致」：上次更新时的簇中心，以及之后累计的平均位移。
     private var lastCenter: Point2?
@@ -737,6 +747,7 @@ public final class MagneticLocalizer {
     /// 后台挑战者一起换。
     public func replaceGeometry(walkable w: WalkableMap?, raycaster rc: ShelfRaycaster?) {
         walkable = w
+        unsurveyedCoastRooms = nil
         raycaster = rc
         clearWallStall()
         mappedCells = Self.mappedCells(field: field, walkable: w)
@@ -821,6 +832,8 @@ public final class MagneticLocalizer {
     public func reset(start: Point2?, spreadCm: Double = 150, headingUnknown: Bool = false, priorFraction: Double = 0,
                       walkableTries: Int = 0) {
         leaveTrackingProfile()
+        clearInertialCoast()
+        lastTrackedPosition = nil
         coldSequence.reset()
         sequenceHandoffAvailable = true
         sequenceHandoffAtCm = nil
@@ -924,7 +937,7 @@ public final class MagneticLocalizer {
     ///   不全图找；用于外部证据（跟踪时的蓝牙）只说明「不太对」、但不足以否定整个跟踪的情况。
     public func declareLost(local: Bool) {
         guard local, config.localRecovery, trackingAnchored, hasConverged else { declareLost(); return }
-        let fix = lastGoodFix ?? committed
+        let fix = coastDistanceCm != nil ? committed : (lastGoodFix ?? committed)
         loseTrack()
         lastGoodFix = fix
         sinceGoodCm = 0
@@ -932,6 +945,8 @@ public final class MagneticLocalizer {
 
     public func declareLost() {
         clearWallStall()
+        clearInertialCoast()
+        lastTrackedPosition = nil
         leaveTrackingProfile()
         if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence.reset() }
         if usesExplicitGlobalSequenceReset {
@@ -1155,10 +1170,14 @@ public final class MagneticLocalizer {
         }
         if dist > 0 {
             predict(delta: delta, dist: dist)
+        }
+        advanceInertialCoast(dist: dist)
+        if dist > 0 && coastDistanceCm != nil { normalize() }
+        if dist > 0 {
             // 认定的位置跟着粒子的平均位移走
-            if let c = committed { committed = c + meanMotion }
+            if coastDistanceCm == nil, let c = committed { committed = c + meanMotion }
             motionSinceUpdate = motionSinceUpdate + meanMotion
-            if config.localRecovery && trackingAnchored {
+            if config.localRecovery && trackingAnchored && coastDistanceCm == nil {
                 // 有把握（且没在走向丢失）时记下可靠位置；否则让它跟着推算走，并累计走过的路
                 if hasConverged && lowStreak == 0, let c = committed {
                     lastGoodFix = c
@@ -1190,7 +1209,18 @@ public final class MagneticLocalizer {
         travelledCm += dist
         if config.correlatedLikelihood != nil { residualDistanceCm += dist }
         sinceFixCm += dist
-        if let f = feature, config.correlatedLikelihood == nil || (f.vertical.isFinite && f.horizontal.isFinite && trust.isFinite) {
+        // 两个滤波器在续航期间也用同样的新鲜读数和距离窗口。没图时主滤波器只跳过打分。
+        let duelFeature: MagneticFeature?
+        if coastDistanceCm == nil {
+            duelFeature = feature
+        } else if let f = feature, magneticReadingFresh, trust.isFinite, trust >= 0.5,
+                  f.total.isFinite, f.vertical.isFinite, f.horizontal.isFinite {
+            duelFeature = f
+        } else {
+            duelFeature = nil
+        }
+        if let f = duelFeature,
+           config.correlatedLikelihood == nil || (f.vertical.isFinite && f.horizontal.isFinite && trust.isFinite) {
             let t = min(max(trust, 0), 1)
             featureSum = featureSum + f * t
             trustSum += t
@@ -1205,19 +1235,128 @@ public final class MagneticLocalizer {
         if due, featureCount > 0 {
             if firstDue { firstUpdateDone = true }
             // 特征按可信度加权平均；整体似然再乘以平均可信度
-            if trustSum > 1e-6 {
+            if trustSum > 1e-6 && (coastDistanceCm == nil || coastHasCoverage) {
                 update(feature: featureSum * (1 / trustSum), trust: trustSum / Double(featureCount))
+            } else if coastDistanceCm != nil {
+                coastConfirmUpdates = 0
             }
-            travelledCm = 0
-            featureSum = MagneticFeature(total: 0, vertical: 0, horizontal: 0)
-            featureCount = 0
-            trustSum = 0
+            clearMagneticWindow()
+        } else if due, coastDistanceCm != nil {
+            coastConfirmUpdates = 0
         }
         if due { clearLateral() }
         if config.coldChallenger || challenger != nil {
-            runChallenger(delta: stationaryFrozen ? .zero : delta, feature: feature, trust: trust, mainUpdated: updateCount != updatesBefore)
+            runChallenger(delta: stationaryFrozen ? .zero : delta, feature: duelFeature, trust: trust, mainUpdated: updateCount != updatesBefore)
         }
-        return estimate()
+        let e = estimate()
+        if config.inertialCoast { lastTrackedPosition = e.converged ? e.position : nil }
+        return e
+    }
+
+    private func clearMagneticWindow() {
+        travelledCm = 0
+        featureSum = MagneticFeature(total: 0, vertical: 0, horizontal: 0)
+        featureCount = 0
+        trustSum = 0
+    }
+
+    private func clearInertialCoast() {
+        if coastDistanceCm != nil { clearMagneticWindow() }
+        coastDistanceCm = nil
+        coastHasCoverage = false
+        coastConfirmUpdates = 0
+    }
+
+    private func restartCoastObservationWindow() {
+        clearMagneticWindow()
+        challenger?.clearMagneticWindow()
+        coastConfirmUpdates = 0
+        duelLogRatio = 0
+        duelUpdates = 0
+    }
+
+    private func coastSegmentIsClear(from a: Point2, to b: Point2) -> Bool {
+        guard field.contains(b) else { return false }
+        guard let w = walkable else { return true }
+        return w.isSegmentClear(from: a, to: b) && !(roomGraph?.crossesWithoutDoor(from: a, to: b) ?? false)
+    }
+
+    private func advanceInertialCoast(dist: Double) {
+        guard config.inertialCoast, trackingAnchored, hasConverged,
+              let rooms = roomGraph, rooms.hasExplicitUnits,
+              let start = lastTrackedPosition ?? committed else { clearInertialCoast(); return }
+        guard dist > 0 || coastDistanceCm != nil else { return }
+        let proposed = dist > 0 ? start + meanMotion : start
+        if coastDistanceCm == nil, unsurveyedCoastRooms?.isEmpty == true { return }
+        let p: Point2
+        if coastSegmentIsClear(from: start, to: proposed) {
+            p = proposed
+        } else if config.wallSlide {
+            p = [Point2(proposed.x, start.y), Point2(start.x, proposed.y)]
+                .first { $0 != start && coastSegmentIsClear(from: start, to: $0) } ?? start
+        } else {
+            p = start
+        }
+        if coastDistanceCm == nil {
+            // 单个缺格不能接管跟踪。报告轨迹实际走入基本未采磁的房间才开始续航；
+            // 门口仍在有图的尾部粒子不阻止进入，它们的权重只用于决定何时恢复观测。
+            guard p != start, field.contains(start), field.sample(at: p) == nil,
+                  let room = rooms.roomIndex(at: p), pointInPolygon(p, rooms.rooms[room].polygon) else { return }
+            if unsurveyedCoastRooms == nil { unsurveyedCoastRooms = rooms.unsurveyedRoomIndices(in: field) }
+            guard unsurveyedCoastRooms?.contains(room) == true else { return }
+            coastDistanceCm = (p - start).length
+            lowStreak = 0
+            switchStreak = 0
+            holdingAgainstFar = false
+            clearWallStall()
+            lastMappedWeight = 0
+            lastLogEvidence = -.infinity
+            restartCoastObservationWindow()
+        } else {
+            coastDistanceCm = (coastDistanceCm ?? 0) + dist
+            let covered = hasMeaningfulMappedWeight()
+            if covered != coastHasCoverage {
+                // 不把覆盖恢复前后的读数混成一次更新；比较双方仍使用同一窗口。
+                restartCoastObservationWindow()
+                coastHasCoverage = covered
+            }
+        }
+        committed = p
+    }
+
+    private var coastSigmaCm: Double { (coastDistanceCm ?? 0) * max(0.15, config.reportScaleSigma) }
+    private var coastRadiusCm: Double { min(config.clusterRadiusCm, 250, 50 + 2 * coastSigmaCm) }
+
+    /// 预测先验中有地图的权重占比（不是粒子数量，也不要求报告点本身有图）。
+    private func hasMeaningfulMappedWeight() -> Bool {
+        guard let maxLogWeight = logw.max(), maxLogWeight.isFinite else { return false }
+        let threshold = Self.coastMaxMappedShare * logw.reduce(0.0) { $0 + exp($1 - maxLogWeight) }
+        var mapped = 0.0
+        for i in xs.indices {
+            if logw[i].isFinite, field.sample(at: Point2(xs[i], ys[i])) != nil {
+                mapped += exp(logw[i] - maxLogWeight)
+                if mapped > threshold { return true }
+            }
+        }
+        return false
+    }
+
+    private func confirmCoastReanchor() {
+        guard let c = committed else { return }
+        let candidate = cluster(from: c)
+        let supported = lastMappedWeight > Self.coastMaxMappedShare && candidate.mass >= 0.6
+            && candidate.center.distance(to: c) <= coastRadiusCm
+            && coastSegmentIsClear(from: c, to: candidate.center)
+            && field.sample(at: candidate.center) != nil
+        coastConfirmUpdates = supported ? coastConfirmUpdates + 1 : 0
+        guard coastConfirmUpdates >= 2, !stationaryFrozen else { return }
+        // 保留 c 当种子：本拍 estimate() 会得到上面已经检查过的同一个簇中心。
+        lastGoodFix = candidate.center
+        sinceGoodCm = 0
+        sinceFixCm = 0
+        lastCenter = candidate.center
+        motionSinceUpdate = .zero
+        clearInertialCoast()
     }
 
     private func clearLateral() {
@@ -1324,6 +1463,7 @@ public final class MagneticLocalizer {
         let hs = config.corridorHeadingSigmaDeg * Double.pi / 180
         let useHeading = config.corridorHeadingWeight > 0 && dist >= 10
         let monitorWall = config.wallStallRecovery && hasConverged && !externalPriorApplied && walkable != nil
+            && coastDistanceCm == nil
         let priorMax = monitorWall ? (logw.max() ?? 0) : 0
         var priorMass = 0.0, blockedMass = 0.0
         for i in 0..<xs.count {
@@ -1504,9 +1644,9 @@ public final class MagneticLocalizer {
         // 混合模式：定到之后慢慢跟踪偏移（读数 − 地图在当前位置的值）
         if poTemp != nil {
             offsetEst = weightedParticleOffset()
-        } else if config.hybridOffset, config.offsetWarmupUpdates > 0 {
+        } else if coastDistanceCm == nil, config.hybridOffset, config.offsetWarmupUpdates > 0 {
             updateRobustOffset(f)
-        } else if config.hybridOffset, let off = offsetEst, let c = committed ?? lastCenter, let m = field.sample(at: c) {
+        } else if coastDistanceCm == nil, config.hybridOffset, let off = offsetEst, let c = committed ?? lastCenter, let m = field.sample(at: c) {
             let r = config.offsetTrackRate
             offsetEst = MagneticFeature(total: off.total + r * ((f.total - m.mean.total) - off.total),
                                         vertical: off.vertical + r * ((f.vertical - m.mean.vertical) - off.vertical),
@@ -1587,6 +1727,10 @@ public final class MagneticLocalizer {
         let neff = effectiveCount()
         lastEffectiveRatio = neff / Double(xs.count)
         if lastEffectiveRatio < config.resampleThreshold { resample(to: xs.count) }
+        if coastDistanceCm != nil {
+            confirmCoastReanchor()
+            return
+        }
         if usesSequenceHandoff && sequenceHandoffAvailable && !convergenceBlocked && !magOnlyColdStartSuppressed {
             offerSequenceParticles()
         }
@@ -1841,6 +1985,8 @@ public final class MagneticLocalizer {
     /// 自己判定丢了（置信度持续低）：退回没把握的状态；已知起点开始时保留最后一次可靠位置做局部找回。
     func loseTrack() {
         clearWallStall()
+        clearInertialCoast()
+        lastTrackedPosition = nil
         if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence.reset() }
         if config.correlatedLikelihood != nil { resetResidualHistory() }
         searchPathCm = 0
@@ -1919,6 +2065,7 @@ public final class MagneticLocalizer {
         // 挑战者一直用冷启动档（跟踪策略不改似然，换位比证据时两边是同一套似然）
         var c = coldProfile ?? config
         c.trackingAfterColdConvergence = false
+        c.inertialCoast = false
         c.coldSequenceValidation = false
         c.coldSequenceVeto = false
         c.coldSequenceHandoff = false
@@ -1961,7 +2108,14 @@ public final class MagneticLocalizer {
             spawnChallenger()           // 印证了主滤波器：重新从零搜
             return
         }
-        guard mainUpdated, ch.updateCount != cu else { return }
+        guard mainUpdated, ch.updateCount != cu else {
+            if coastDistanceCm != nil && ch.updateCount != cu {
+                // 主滤波器没图就没有可比证据，不能自动判负；保留挑战者已经搜到的位置。
+                duelLogRatio = 0
+                duelUpdates = 0
+            }
+            return
+        }
         guard lastMappedWeight > 0, lastLogEvidence.isFinite,
               ch.lastMappedWeight >= 0.5, ch.lastLogEvidence.isFinite else {
             duelLogRatio = 0
@@ -1984,6 +2138,7 @@ public final class MagneticLocalizer {
     /// 换成挑战者的粒子和匹配状态（仍是「冷启动后已定到」；携带模式、静止冻结、找回这些主滤波器自己的状态不动）
     private func adopt(_ o: MagneticLocalizer) {
         clearWallStall()
+        clearInertialCoast()
         xs = o.xs; ys = o.ys; bias = o.bias; scale = o.scale; logw = o.logw
         ema0 = o.ema0; ema1 = o.ema1; ema2 = o.ema2
         off0 = o.off0; off1 = o.off1; off2 = o.off2
@@ -2114,7 +2269,8 @@ public final class MagneticLocalizer {
             src[i] = j
             u += step
         }
-        let inject = Int(Double(m) * (hasConverged ? config.randomInjectionConverged : config.randomInjection))
+        let inject = coastDistanceCm == nil
+            ? Int(Double(m) * (hasConverged ? config.randomInjectionConverged : config.randomInjection)) : 0
         // 局部找回：注入粒子只撒在最后一次可靠位置附近的圆里，不在全图找
         let localCenter = localRecoveryCenter, localR = localRecoveryRadiusCm ?? 0
         for k in 0..<inject {
@@ -2225,16 +2381,21 @@ public final class MagneticLocalizer {
     /// reportingUncertainty = false：内部只要位置 / 簇内散布（收敛判定、挑战者比较、房间兜底），不多扫一遍粒子算报的不确定度
     func estimate(reportingUncertainty: Bool) -> MagneticEstimate {
         let c = cluster(from: hasConverged ? committed : nil)
+        let coast = coastDistanceCm
+        let p = coast == nil ? c.center : (committed ?? c.center)
         var conf = max(0, min(1, c.mass * (1 - c.unc / config.confidenceScaleCm)))
         // 估计点本身落在没有磁场数据的地方：地磁说了不算，置信度归零
         // （跟踪配置档关掉：没采过的地方本来就该纯推算，不算丢）
-        if config.zeroConfidenceOffMap && field.sample(at: c.center) == nil { conf = 0 }
-        var e = MagneticEstimate(position: c.center,
-                                 uncertaintyCm: config.honestUncertainty && reportingUncertainty ? reportedUncertainty(at: c.center, clusterUnc: c.unc) : c.unc,
+        if let coast { conf *= exp(-coast / 2000) }
+        else if config.zeroConfidenceOffMap && field.sample(at: p) == nil { conf = 0 }
+        let unc = config.honestUncertainty && reportingUncertainty ? reportedUncertainty(at: p, clusterUnc: c.unc) : c.unc
+        var e = MagneticEstimate(position: p,
+                                 uncertaintyCm: max(unc, coastSigmaCm),
                                  confidence: conf, effectiveRatio: lastEffectiveRatio, updates: updateCount, converged: hasConverged)
+        e.inertialCoasting = coast != nil
         e.clusterUncertaintyCm = c.unc
         // 后验航向只在对外报的时候算（内部的收敛 / 挑战者判定不需要，省一遍粒子）
-        if reportingUncertainty, let hb = clusterHeadingBias(center: c.center) {
+        if reportingUncertainty, let hb = clusterHeadingBias(center: p) {
             e.headingBiasRad = hb.mean
             e.headingBiasSigmaRad = hb.sigma
             e.headingMultimodal = hb.multimodal
