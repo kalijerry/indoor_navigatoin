@@ -186,7 +186,7 @@ public extension MagneticConfig {
     ///
     /// 例外：小场地（地图外框面积 ≤ `magOnlyColdStartMaxAreaM2`，办公室 / 房间）只靠地磁也报位置。
     /// 办公室没有蓝牙标签、也没有货架标识牌，按上面的规则就永远定不到；商场的错定来自几千平米里
-    /// 十几米的磁场序列能对上很多处，几百平米的房间里长得像的地方少得多。收敛门、远跳确认照旧。
+    /// 十几米的磁场序列能对上很多处，几百平米的房间里长得像的地方少得多。首锁和普通远跳也要有连续的新鲜磁证据。
     /// 小场地报只靠地磁的定位，所以搜索也加强（见 `SmallMapColdStart`）：粒子更多，定到之后后台挑战者接着搜（`coldChallenger`）。
     /// - Parameters:
     ///   - visualOdometry: 视觉里程计在推粒子（ARKit 可用且打开了）。
@@ -217,6 +217,7 @@ public extension MagneticConfig {
         c.trackingAfterColdConvergence = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
         c.inertialCoast = c.trackingAfterColdConvergence
         if magOnlyColdStartAllowed(mapAreaM2: mapAreaM2) {
+            c.sustainedClusterEvidence = true
             c.coldStartParticleCount = SmallMapColdStart.particleCount
             c.coldChallenger = true
             c.wallStallRecovery = !visualOdometry

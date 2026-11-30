@@ -43,6 +43,7 @@ private final class MagPipeline {
     /// raw 模式下磁力计特征的新鲜度门（NAV-005）：磁力计停了 / 回调被拖住 / 时间戳乱序时，旧特征不再当成新的磁场证据
     var magGate = MagObservationGate()
     var lastUsedRawMagSequence: Int?
+    var lastUsedFallbackRawMs: Int64?
     var calSamples: [MagneticFieldBuilder.TimedFeature] = []
     var lastCalSampleMs: Int64 = 0
 
@@ -52,6 +53,7 @@ private final class MagPipeline {
     var lastPublishMs: Int64 = 0
     var pendingCheck: String?
     var trackWriter: CSVWriter?
+    var positionEpoch: Int = 0
 
     // 实时定位（标点即走）
     var tracking = false
@@ -185,6 +187,10 @@ final class MagneticEngine: ObservableObject {
     /// 定位状态：没把握的时候不画位置（搜索中），或冻结在最后一个可信的位置（丢失）。
     enum LocState: Equatable { case idle, searching, tracking, lost }
     @Published private(set) var locState: LocState = .idle
+    // 蓝点的发布和日志都在主线程；引擎重置前已入队的旧位置不能覆盖新锚点。
+    private var positionEpoch: Int = 0
+    private var uiPositionWriter: CSVWriter?
+    private var lastLoggedPosition: Point2?
     /// 开始自动定位的时间（找太久给提示）
     @Published private(set) var searchStarted: Date?
     /// 这次视觉定位成功过几次（跟丢再认出来也算）
@@ -590,6 +596,9 @@ final class MagneticEngine: ObservableObject {
             pipe.carryMode = ""
         }
         stopReviewRecording()
+        uiPositionWriter?.close()
+        uiPositionWriter = nil
+        lastLoggedPosition = nil
         writeLiveMeta(final: true)
         // 盲测附加的东西只属于这一次实时定位：从「导航」页 / 地磁页 / 传感器被别的页面抢走结束时也要清掉（评审）
         forceCameraOff = false
@@ -663,6 +672,7 @@ final class MagneticEngine: ObservableObject {
             AppLog.i("地磁", "定点：\(label)")
         }
         position = target
+        recordUIPosition(tMs: Fmt.nowMs(), converged: isTracking, reason: "manual_fix")
         if isTracking { trail.append(target) } else { trail = [target] }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         refreshHint()
@@ -695,6 +705,7 @@ final class MagneticEngine: ObservableObject {
             restartTracking(at: p, heading: headingRad, checkLabel: nil, isCorrection: false)
             isTracking = true
             locState = .tracking
+            recordUIPosition(tMs: Fmt.nowMs(), converged: true)
             AppLog.i("地磁", "开始推算：起点 \(p)，朝向 \(deg)°")
         }
     }
@@ -724,6 +735,7 @@ final class MagneticEngine: ObservableObject {
             isTracking = true
             locState = .searching
             position = nil
+            recordUIPosition(tMs: Fmt.nowMs(), converged: false)
             trail = []
             fixClassifier.reset()
             AppLog.i("地磁", "自动定位：等视觉认房间给起点（这张地图还没有磁场图）")
@@ -731,7 +743,10 @@ final class MagneticEngine: ObservableObject {
         }
         lastError = nil
         let (fusion, localizer) = makeColdStart(field: field)
+        positionEpoch += 1
+        let epoch = positionEpoch
         queue.sync {
+            pipe.positionEpoch = epoch
             pipe.stepBase = 0
             pipe.fusion = fusion
             pipe.localizer = localizer
@@ -753,6 +768,7 @@ final class MagneticEngine: ObservableObject {
         isTracking = true
         locState = .searching
         position = nil
+        recordUIPosition(tMs: Fmt.nowMs(), converged: false)
         trail = []
         fixClassifier.reset()
         AppLog.i("地磁", "自动定位：冷启动，运动 计步，" + (MagneticConfig.magOnlyColdStartAllowed(mapAreaM2: Self.mapAreaM2) ? "小场地只靠地磁也报，" : "") + "地图朝向 " + (store.mapUpBearingDeg.map { "\(Int($0))°（一半粒子按罗盘，一半全方向）" } ?? "未设置（全方向猜）"))
@@ -1037,6 +1053,7 @@ final class MagneticEngine: ObservableObject {
             isTracking = true
             locState = .tracking
             position = p
+            recordUIPosition(tMs: Fmt.nowMs(), converged: true, reason: "visual_fix")
             headingRad = h
             trail = [p]
         }
@@ -1078,6 +1095,7 @@ final class MagneticEngine: ObservableObject {
         isTracking = true
         locState = .tracking
         position = p
+        recordUIPosition(tMs: Fmt.nowMs(), converged: true, reason: "visual_fix")
         headingRad = h
         trail = [p]
         Haptics.success()
@@ -1201,7 +1219,10 @@ final class MagneticEngine: ObservableObject {
         if useMagCorrection, let field = MagMapStore.shared.field {
             localizer = makeLocalizer(field: field, start: p)
         }
+        positionEpoch += 1
+        let epoch = positionEpoch
         queue.sync {
+            pipe.positionEpoch = epoch
             pipe.stepBase += pipe.lastOut?.stepCount ?? 0
             if !pipe.tracking { pipe.stepBase = 0 }
             pipe.fusion = fusion
@@ -1234,6 +1255,9 @@ final class MagneticEngine: ObservableObject {
         let imuW = try? CSVWriter(url: d.appendingPathComponent("imu.csv"), header: IMUSample.csvHeaderV4)
         let rawW = try? CSVWriter(url: d.appendingPathComponent("mag_raw.csv"), header: "t_ms,mx,my,mz")
         let bleW = try? CSVWriter(url: d.appendingPathComponent("ble.csv"), header: "t_ms,point_id,esl_id,rssi,src,mfg_hex")
+        uiPositionWriter = try? CSVWriter(url: d.appendingPathComponent("ui.csv"),
+                                         header: "t_ms,x_cm,y_cm,converged,loc_state,unc_cm,jump_reason")
+        lastLoggedPosition = nil
         liveSignsWriter = try? CSVWriter(url: d.appendingPathComponent("signs.csv"), header: "t_ms,text,shelf_code,confidence")
         liveFilesDir = d
         liveSessionDir = d
@@ -1669,10 +1693,13 @@ final class MagneticEngine: ObservableObject {
 
     private func startMotion(mode: Phase) {
         let pipe = self.pipe
+        positionEpoch += 1
+        let epoch = positionEpoch
         let rawMode = mode != .calibrating && MagMapStore.shared.magSource == "raw"
         magSourceText = mode == .calibrating ? "iOS 校准后" : (rawMode ? "原始磁力计（估偏置中）" : "原始磁力计 − 本机偏置")
         queue.sync {
             pipe.mode = mode
+            pipe.positionEpoch = epoch
             pipe.useRawMag = rawMode
             pipe.biasTracker.reset()
             pipe.magBias.reset()
@@ -1682,6 +1709,7 @@ final class MagneticEngine: ObservableObject {
             pipe.latest = nil
             pipe.magGate.reset()
             pipe.lastUsedRawMagSequence = nil
+            pipe.lastUsedFallbackRawMs = nil
             pipe.calSamples = []
             pipe.lastCalSampleMs = 0
             pipe.lastPublishMs = 0
@@ -1834,6 +1862,10 @@ final class MagneticEngine: ObservableObject {
         } else if magCal != nil {
             feat = pipe.extractor.process(sample)
             pipe.latest = feat
+            if !s.magValid {
+                magneticReadingFresh = pipe.lastRawT != pipe.lastUsedFallbackRawMs
+                pipe.lastUsedFallbackRawMs = pipe.lastRawT
+            }
         } else {
             // 还没有可用的磁场（没有偏置存档、在线拟合也还没成）：只用计步 + 地图
             pipe.extractor.updateGravity(sample)
@@ -1951,7 +1983,10 @@ final class MagneticEngine: ObservableObject {
             ].joined(separator: ","))
         }
         let acc = pipe.magAccuracy
+        let epoch = pipe.positionEpoch
         Task { @MainActor in
+            guard epoch == self.positionEpoch,
+                  self.phase == .localizing || (self.phase == .live && self.isTracking) else { return }
             self.magAccuracy = acc
             // 用了地磁粒子滤波、但它还没把握：不更新位置。之前从没定到过 = 搜索中（不显示）；定到过又丢了 = 冻结在最后的位置
             if let e = est, !e.converged {
@@ -1964,15 +1999,37 @@ final class MagneticEngine: ObservableObject {
                     AppLog.w("地磁", next == .lost ? "定位丢失：位置冻结在 \(self.position.map { "\($0)" } ?? "—")，等重新匹配上"
                                                    : "定位中：还没有把握，先不显示位置")
                 }
+                self.recordUIPosition(tMs: tMs, converged: false)
                 return
             }
+            let reason = est?.positionChange?.rawValue ?? (self.locState == .lost ? "recovery_after_lost" : nil)
             if self.locState != .tracking {
                 AppLog.i("地磁", (self.locState == .lost ? "定位恢复：" : "定位成功：") + "\(shown)，步数 \(steps)")
                 self.locState = .tracking
             }
             self.searching = false
             self.applyFix(position: shown, uncertainty: unc, heading: heading, steps: steps, feature: feat, estimate: est)
+            self.recordUIPosition(tMs: tMs, converged: true, coasting: est?.inertialCoasting == true, reason: reason)
         }
+    }
+
+    /// track.csv 是候选，ui.csv 才是蓝点；同一传感器节拍共用 t_ms。手动 / 视觉事件用事件时刻。
+    private func recordUIPosition(tMs: Int64, converged: Bool, coasting: Bool = false, reason: String? = nil) {
+        guard let writer = uiPositionWriter else { return }
+        let state: String
+        switch locState {
+        case .idle, .searching: state = "searching"
+        case .tracking: state = coasting ? "coasting" : "tracking"
+        case .lost: state = "lost"
+        }
+        var jump = ""
+        if let p = position {
+            if let last = lastLoggedPosition, last.distance(to: p) > 300 { jump = reason ?? "unknown" }
+            lastLoggedPosition = p
+        }
+        writer.append(["\(tMs)", position.map { Fmt.f($0.x, 1) } ?? "", position.map { Fmt.f($0.y, 1) } ?? "",
+                       converged ? "1" : "0", state, position == nil ? "" : Fmt.f(uncertaintyCm, 1), jump]
+            .joined(separator: ","))
     }
 
     // MARK: 视觉里程计与深度

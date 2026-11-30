@@ -232,6 +232,8 @@ public enum SessionEvaluator {
         public var hasReference = true
         public var published = false
         public var forcedReset = false
+        /// Motion tick's actual correction branch, not a reason carried over from a cached estimate.
+        public var positionChange: MagneticPositionChange? = nil
         public var sequenceCandidates: [Point2] = []
         public var sequenceHandoff = false
         public var sequenceEndpointCount = 0
@@ -513,7 +515,8 @@ public enum SessionEvaluator {
         }
         // 每个运动节拍（位姿 / 惯导输出）都写一行轨迹，滤波器这一拍没更新时用它最新的估计
         var auditedSequence = false
-        func track(_ t: Int64, odometry: Point2? = nil, forcedReset: Bool = false) {
+        func track(_ t: Int64, odometry: Point2? = nil, forcedReset: Bool = false,
+                   positionChange: MagneticPositionChange? = nil) {
             if !auditedSequence, let onSequenceAudit,
                let audit = sh.localizer.sequenceAudit(minimumDistanceCm: sequenceAuditMinimumDistanceCm) {
                 auditedSequence = true
@@ -529,6 +532,7 @@ public enum SessionEvaluator {
                                 published: e.map { $0.converged && !$0.roomOnly } ?? false, forcedReset: forcedReset,
                                 roomId: e?.roomId, roomMass: e?.roomMass ?? 0,
                                 carryMode: fusion?.carryMode ?? .unknown, frozen: sh.localizer.stationaryFrozen, odometry: odometry)
+            tp.positionChange = positionChange
             tp.confidence = e?.confidence
             tp.sequenceCandidates = sh.localizer.sequenceDiagnostics()
             tp.sequenceHandoff = sh.localizer.sequenceHandoffOccurred
@@ -601,9 +605,10 @@ public enum SessionEvaluator {
                 if stationaryFreeze {
                     sh.localizer.feedStationary(&freezeDet, tMs: out.tMs, still: !out.isMoving, stepCount: out.stepCount)
                 }
-                if let est = sh.odometryStep(delta: d, tMs: out.tMs), let r = refAt(out.tMs) { score(est, r) }
+                let est = sh.odometryStep(delta: d, tMs: out.tMs)
+                if let est, let r = refAt(out.tMs) { score(est, r) }
                 if carryMotion { calibrator.step(deltaCm: d.length, engine: f, localizer: sh.localizer) }
-                track(out.tMs, odometry: out.position)
+                track(out.tMs, odometry: out.position, positionChange: est?.positionChange)
             case .raw(let t, let v):
                 sh.rawMag(tMs: t, v)
                 lastRawV = (t, v)
@@ -611,9 +616,10 @@ public enum SessionEvaluator {
             case .wifi(let w): sh.wifiScan(w)
             case .pose(let p):
                 let pa = Point2(p.a.x * poseRot.c - p.a.y * poseRot.s, p.a.x * poseRot.s + p.a.y * poseRot.c)
-                if let est = sh.pose(a: pa, normal: p.normal, tMs: p.tMs), let r = refAt(p.tMs) { score(est, r) }
+                let est = sh.pose(a: pa, normal: p.normal, tMs: p.tMs)
+                if let est, let r = refAt(p.tMs) { score(est, r) }
                 // 位姿（只转了方向、没平移到地图）当「纯推算」给 --odo-out：诊断只用它的路程 / 位移比例
-                track(p.tMs, odometry: scaleDiagnostics ? pa : nil)
+                track(p.tMs, odometry: scaleDiagnostics ? pa : nil, positionChange: est?.positionChange)
             }
         }
         var rep = EvalReport(session: dir.lastPathComponent, medianCm: ev.percentile(0.5), p90Cm: ev.percentile(0.9),

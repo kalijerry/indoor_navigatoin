@@ -389,6 +389,7 @@ final class TrackingProfileTests: XCTestCase {
         let office = MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 300)
         XCTAssertEqual(office.coldStartParticleCount, SmallMapColdStart.particleCount)
         XCTAssertTrue(office.coldChallenger)
+        XCTAssertTrue(office.sustainedClusterEvidence)
         XCTAssertEqual(office.coldChallengerParticleCount, SmallMapColdStart.challengerParticleCount)
         XCTAssertEqual(SmallMapColdStart.challengerParticleCount, MagneticConfig().coldStartParticleCount)
         XCTAssertEqual(office.particleCount, MagneticConfig().particleCount)
@@ -396,6 +397,7 @@ final class TrackingProfileTests: XCTestCase {
                     MagneticConfig.liveColdStart(visualOdometry: true, mapAreaM2: nil), MagneticConfig()] {
             XCTAssertEqual(big.coldStartParticleCount, MagneticConfig().coldStartParticleCount)
             XCTAssertFalse(big.coldChallenger)
+            XCTAssertFalse(big.sustainedClusterEvidence)
         }
         XCTAssertTrue(ShadowLocalizer(field: world(), walkable: nil, useRawMag: false, mapAreaM2: 240).localizer.config.coldChallenger)
         XCTAssertFalse(ShadowLocalizer(field: world(), walkable: nil, useRawMag: false).localizer.config.coldChallenger)
@@ -406,9 +408,18 @@ final class TrackingProfileTests: XCTestCase {
     /// 粒子权重是相对的，主滤波器自己照样「有把握」；后台挑战者从零搜到对的地方，在同一段观测上证据压过主滤波器，
     /// 换过去，估计回到真值附近。
     func testColdChallengerReplacesWrongLock() {
+        assertChallengerCorrectsWrongLock(sustainedEvidence: false)
+    }
+
+    func testSustainedGateStillAllowsChallengerToCorrectWrongLock() {
+        assertChallengerCorrectsWrongLock(sustainedEvidence: true)
+    }
+
+    private func assertChallengerCorrectsWrongLock(sustainedEvidence: Bool) {
         let map = world(period: nil)
         var cfg = MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 240)
         XCTAssertTrue(cfg.inertialCoast, "产品档打开续航后，有地磁证据的错锁仍应能修正")
+        cfg.sustainedClusterEvidence = sustainedEvidence
         cfg.coldStartParticleCount = 4000
         cfg.coldChallengerParticleCount = 4000
         let loc = MagneticLocalizer(field: map, config: cfg, seed: 3)
@@ -416,6 +427,7 @@ final class TrackingProfileTests: XCTestCase {
         var truth = Point2(400, 200)
         var dir = 1.0
         var moved = false, lockedWrong = false
+        var reportedRelocation = false
         var lastErr = Double.infinity
         for _ in 0..<1600 {
             if truth.x > 5600 { dir = -1 } else if truth.x < 400 { dir = 1 }
@@ -426,11 +438,17 @@ final class TrackingProfileTests: XCTestCase {
             if e.converged && !moved {
                 XCTAssertTrue(loc.challengerActive, "只靠地磁冷启动定到之后挑战者就该在后台搜")
                 // 锁错：整团粒子挪到 20 m 外（航向偏差、步长比例不变）
-                loc.moveParticlesForTesting(fraction: 1, to: Point2(truth.x < 3000 ? truth.x + 2000 : truth.x - 2000, 200), spreadCm: 40)
+                let wrong = Point2(truth.x < 3000 ? truth.x + 2000 : truth.x - 2000, 200)
+                if sustainedEvidence {
+                    loc.simulateWrongLockForTesting(at: wrong, spreadCm: 40)
+                } else {
+                    loc.moveParticlesForTesting(fraction: 1, to: wrong, spreadCm: 40)
+                }
                 moved = true
                 continue
             }
             if moved && e.converged && e.position.distance(to: truth) > 1000 { lockedWrong = true }
+            if e.positionChange == .challengerRelocation { reportedRelocation = true }
             if e.converged { lastErr = e.position.distance(to: truth) }
             if loc.challengerSwaps > 0 && lastErr < 200 { break }
         }
@@ -438,6 +456,7 @@ final class TrackingProfileTests: XCTestCase {
         XCTAssertTrue(lockedWrong, "挪走之后主滤波器先锁在错的地方")
         XCTAssertGreaterThanOrEqual(loc.challengerDuels, 1)
         XCTAssertGreaterThanOrEqual(loc.challengerSwaps, 1)
+        XCTAssertTrue(reportedRelocation)
         XCTAssertLessThan(lastErr, 200, "换成挑战者之后应回到真值附近，误差 \(Int(lastErr)) cm")
     }
 
