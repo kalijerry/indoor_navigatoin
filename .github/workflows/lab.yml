@@ -17,6 +17,9 @@ on:
       - "tools/lab/**"
       - "tools/bench/**"
       - ".github/workflows/lab.yml"
+      # 导航路线规划和 hpass-replay 不进任何回放（hpass-eval / hpass-build 都不引用），只改它们不跑 Lab
+      - "!ios/HPASSKit/Sources/HPASSKit/Routing/**"
+      - "!ios/HPASSKit/Sources/hpass-replay/**"
   push:
     branches: [main]
     paths:
@@ -25,6 +28,8 @@ on:
       - "tools/lab/**"
       - "tools/bench/**"
       - ".github/workflows/lab.yml"
+      - "!ios/HPASSKit/Sources/HPASSKit/Routing/**"
+      - "!ios/HPASSKit/Sources/hpass-replay/**"
   schedule:
     - cron: "0 18 * * *"
   workflow_dispatch:
