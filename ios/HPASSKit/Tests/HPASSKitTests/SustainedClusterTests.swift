@@ -5,9 +5,11 @@ final class SustainedClusterTests: XCTestCase {
     private let sample = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
 
     private func localizer(wall: Bool = false, updateCm: Double = 50) -> MagneticLocalizer {
+        // MagneticFieldMap.sample requires both a mean and a sigma for each populated cell.
+        let sigma = MagneticFeature(total: 2, vertical: 2, horizontal: 2)
         let field = MagneticFieldMap(widthCm: 1200, heightCm: 2400, cellCm: 50,
                                      cells: Array(repeating: sample, count: 24 * 48),
-                                     sigmas: Array(repeating: nil, count: 24 * 48))
+                                     sigmas: Array(repeating: sigma, count: 24 * 48))
         let floor = [Point2(0, 0), Point2(1200, 0), Point2(1200, 2400), Point2(0, 2400)]
         let walls = wall ? [MapRect(center: Point2(550, 1200), width: 2400, thickness: 50, rotationDeg: 90)] : []
         let walk = WalkableMap(units: [MapUnit(id: "floor", polygon: floor)], doors: [], walls: walls,
@@ -17,6 +19,8 @@ final class SustainedClusterTests: XCTestCase {
         c.coldStartParticleCount = 100
         c.updateDistanceCm = updateCm
         c.sustainedClusterEvidence = true
+        // Let a 59:41 posterior pass the legacy confidence check, but not the 1.5× lead.
+        c.convergedConfidence = 0.55
         c.uniformHeadingWhenUnknown = false
         c.initialHeadingBiasSigmaDeg = 0
         c.headingBiasWalkDegPerM = 0
@@ -43,10 +47,30 @@ final class SustainedClusterTests: XCTestCase {
             XCTAssertEqual(e.position.x, i.isMultiple(of: 2) ? 275 : 825, accuracy: 1e-6)
             XCTAssertFalse(e.converged)
         }
-        for _ in 0..<8 { XCTAssertFalse(tick(left: 63).converged, "势均力敌不能首锁") }
+        for _ in 0..<8 {
+            let e = tick(left: 59)
+            XCTAssertGreaterThan(e.confidence, l.config.convergedConfidence)
+            XCTAssertFalse(e.converged, "势均力敌不能首锁")
+        }
         for _ in 0..<8 { XCTAssertFalse(tick(left: 80, fresh: false).converged, "旧读数不能累积证据") }
-        for _ in 0..<6 { XCTAssertFalse(tick(left: 80).converged, "更新够了、路程还不够") }
-        XCTAssertTrue(tick(left: 80).converged)
+        for _ in 0..<4 { XCTAssertFalse(tick(left: 63).converged, "更新够了、路程还不够") }
+        XCTAssertTrue(tick(left: 63).converged, "优势刚超过 1.5 倍，且距首次合格更新已走 1 m")
+    }
+
+    func testColdLockRequiresThreeFreshUpdatesEvenAfterWalkingFarEnough() {
+        let l = localizer(updateCm: 100)
+        l.reset(start: nil)
+        var y = 225.0
+        func tick(fresh: Bool) -> MagneticEstimate {
+            l.setParticleCloudForTesting { Point2($0 < 80 ? 275 : 825, y) }
+            y += 100
+            return l.step(delta: Point2(0, 100), feature: sample, magneticReadingFresh: fresh)
+        }
+        // Satisfy the legacy consistency streak without arming the fresh-evidence gate.
+        for _ in 0..<4 { XCTAssertFalse(tick(fresh: false).converged) }
+        XCTAssertFalse(tick(fresh: true).converged)
+        XCTAssertFalse(tick(fresh: true).converged, "已走 1 m，但只有两次合格更新")
+        XCTAssertTrue(tick(fresh: true).converged)
     }
 
     func testOrdinarySwitchCannotCrossWallEvenWithSustainedEvidence() {
@@ -54,15 +78,16 @@ final class SustainedClusterTests: XCTestCase {
             let l = localizer(wall: hasWall)
             l.reset(start: Point2(275, 225), spreadCm: 0)
             var y = 225.0
-            func tick() -> MagneticEstimate {
+            func tick(fresh: Bool = true) -> MagneticEstimate {
                 l.setParticleCloudForTesting { Point2($0 < 5 ? 275 : 825, y) }
                 y += 50
-                return l.step(delta: Point2(0, 50), feature: sample)
+                return l.step(delta: Point2(0, 50), feature: sample, magneticReadingFresh: fresh)
             }
-            for _ in 0..<3 {
-                let e = tick()
+            for fresh in [true, true, false, true, true] {
+                let e = tick(fresh: fresh)
                 XCTAssertTrue(e.converged)
-                XCTAssertEqual(e.position.x, 275, accuracy: 1e-6, "旧簇虽弱也不能立即换")
+                XCTAssertEqual(e.position.x, 275, accuracy: 1e-6, "旧簇虽弱也要等三次连续的新鲜观测")
+                XCTAssertNil(e.positionChange)
             }
             let confirmed = tick()
             if hasWall {
@@ -72,6 +97,7 @@ final class SustainedClusterTests: XCTestCase {
                     let e = tick()
                     XCTAssertTrue(e.converged)
                     XCTAssertEqual(e.position.x, 275, accuracy: 1e-6)
+                    XCTAssertNil(e.positionChange)
                 }
             } else {
                 XCTAssertEqual(confirmed.position.x, 825, accuracy: 1e-6)

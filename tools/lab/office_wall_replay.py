@@ -21,6 +21,8 @@ import zipfile
 
 HEADING = "### Office-v1 paired replay (camera off; report only)"
 PRIVATE_ENV = {"HPASS_URL", "HPASS_KEY"}
+REPLAY_JUMP_REASONS = {"cluster_switch", "challenger_relocation", "recovery_after_lost",
+                       "reacquisition", "coast_reanchor"}
 
 
 class ReplayError(Exception):
@@ -123,8 +125,7 @@ def download_dev(root, extra_live=()):
 
 def published_ui_summary(sessions):
     """Summarize actual published positions, not track.csv candidates or visual review."""
-    known_reasons = {"cluster_switch", "challenger_relocation", "recovery_after_lost",
-                     "reacquisition", "manual_fix", "visual_fix", "coast_reanchor"}
+    known_reasons = REPLAY_JUMP_REASONS | {"manual_fix", "visual_fix"}
     known_states = {"searching", "tracking", "lost", "coasting"}
     states, jumps = Counter(), Counter()
     files = ticks = shown = converged = 0
@@ -154,22 +155,28 @@ def published_ui_summary(sessions):
 def aggregate(path, expected):
     tracks = {}
     with path.open(newline="", encoding="utf-8") as stream:
-        for row in csv.DictReader(stream):
+        reader = csv.DictReader(stream)
+        has_jump_reasons = "jump_reason" in (reader.fieldnames or ())
+        for row in reader:
             if row["ref_x"] or row["ref_y"]:
                 raise ReplayError("Unexpected reference data in no-reference replay.")
             key = (row["session"], int(row["run"]))
             pdr = (float(row["odo_x"]), float(row["odo_y"]))
             shown = (float(row["est_x"]), float(row["est_y"])) if row["converged"] == "1" else None
             t = row.get("t_ms")
-            tracks.setdefault(key, []).append((pdr, shown, int(t) if t else None))
+            reason = row.get("jump_reason")
+            if reason not in REPLAY_JUMP_REASONS:
+                reason = "unattributed" if has_jump_reasons else "unavailable"
+            tracks.setdefault(key, []).append((pdr, shown, int(t) if t else None, reason))
     if tracks.keys() != expected:
         raise ReplayError(f"Incomplete replay: got {len(tracks)} tracks, expected {len(expected)}.")
-    jumps, reported, ticks, tracks_with_fix = 0, 0, 0, 0
+    jumps = Counter()
+    gap_jumps = reported = ticks = tracks_with_fix = 0
     fused_cm, paired_pdr_cm, all_pdr_cm = 0., 0., 0.
     first_fix_s, first_fix_m = [], []
     for rows in tracks.values():
-        odometry = [p for p, _, _ in rows]
-        points = [(i, p) for i, (_, p, _) in enumerate(rows) if p is not None]
+        odometry = [row[0] for row in rows]
+        points = [(i, p) for i, (_, p, _, _) in enumerate(rows) if p is not None]
         ticks += len(rows)
         reported += len(points)
         tracks_with_fix += bool(points)
@@ -179,13 +186,18 @@ def aggregate(path, expected):
             first_fix_m.append(sum(math.dist(a, b) for a, b in zip(odometry[:i], odometry[1:i + 1])) / 100)
             if rows[0][2] is not None and rows[i][2] is not None:
                 first_fix_s.append((rows[i][2] - rows[0][2]) / 1000)
-        # Reappearing at a different location also counts as a jump from the last displayed point.
+        # Reappearing counts as a jump from the last reported point. Attribute to the
+        # landing tick; a reporting gap alone does not establish loss/recovery.
         for (i, a), (j, b) in zip(points, points[1:]):
             distance = math.dist(a, b)
-            jumps += distance > 300
+            if distance > 300:
+                jumps[rows[j][3]] += 1
+                gap_jumps += j > i + 1
             fused_cm += distance
             paired_pdr_cm += sum(math.dist(odometry[k], odometry[k + 1]) for k in range(i, j))
-    return {"jumps_gt_3m": jumps, "fused_m": round(fused_cm / 100, 2),
+    return {"jumps_gt_3m": sum(jumps.values()), "jump_reasons": dict(jumps),
+            "jump_reasons_available": has_jump_reasons, "jumps_after_reporting_gap": gap_jumps,
+            "fused_m": round(fused_cm / 100, 2),
             "pdr_matched_m": round(paired_pdr_cm / 100, 2), "pdr_all_m": round(all_pdr_cm / 100, 2),
             "fused_pdr_ratio": round(fused_cm / paired_pdr_cm, 3) if paired_pdr_cm else None,
             "report_share": round(reported / ticks, 3), "tracks_with_fix": tracks_with_fix,
@@ -224,6 +236,15 @@ def markdown(result):
                               for k in ("median_first_fix_s", "median_first_fix_m"))
             lines.append(f'| {name.title()} (`{result[name + "_commit"][:12]}`) | {m["jumps_gt_3m"]} | '
                          f'{path_ratio} | {m["report_share"]:.1%} | {ttff} |')
+        lines.extend(["", "| Revision | Replay jump reasons (> 3 m) | Of those, after a reporting gap |",
+                      "|---|---|---:|"])
+        for name in ("baseline", "candidate"):
+            m = result[prefix + name]
+            if m["jump_reasons_available"]:
+                reasons = ", ".join(f"`{reason}`: {count}" for reason, count in sorted(m["jump_reasons"].items()))
+            else:
+                reasons = f'unavailable (older evaluator): {m["jumps_gt_3m"]}'
+            lines.append(f'| {name.title()} | {reasons or "none"} | {m["jumps_after_reporting_gap"]} |')
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '

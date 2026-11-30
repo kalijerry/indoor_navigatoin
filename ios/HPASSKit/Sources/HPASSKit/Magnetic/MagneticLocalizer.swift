@@ -453,7 +453,8 @@ public final class MagneticLocalizer {
         var startCm = 0.0
         var count = 0
 
-        mutating func confirm(_ point: Point2, motion: Point2, pathCm: Double, updates: Int) -> Bool {
+        mutating func confirm(_ point: Point2, motion: Point2, pathCm: Double,
+                              updates: Int, minPathCm: Double) -> Bool {
             if let center, (center + motion).distance(to: point) <= 100 {
                 count += 1
             } else {
@@ -461,7 +462,7 @@ public final class MagneticLocalizer {
                 count = 1
             }
             center = point
-            return count >= updates && pathCm - startCm >= 150
+            return count >= updates && pathCm - startCm >= minPathCm
         }
     }
 
@@ -1993,8 +1994,8 @@ public final class MagneticLocalizer {
     private func decideSustainedCluster(best: (center: Point2, mass: Double, unc: Double),
                                        from c: Point2, previous: Point2) {
         let threshold = min(config.jumpGateCm, 300)
-        let far = max(c.distance(to: best.center), previous.distance(to: best.center)) > threshold
-        if !far {
+        let distance = max(c.distance(to: best.center), previous.distance(to: best.center))
+        if distance <= threshold {
             switchEvidence = ClusterEvidence()
             if isOrdinaryCorrectionClear(from: previous, to: best.center) { committed = best.center }
             return
@@ -2005,8 +2006,12 @@ public final class MagneticLocalizer {
         if clear, magneticWindowHasFreshEvidence, lastMappedWeight > 0,
            best.mass > max(1.5 * mine.mass, 0.4),
            !config.wallStallRecovery || (!tryingWallLocally && hasRelocationCoverage(at: best.center)) {
+            // #104 在旧簇几乎消失且新簇不远时允许立即纠偏。保留三次同簇的新鲜证据，
+            // 但不必等稳定跟踪用的长窗口；稍远或旧簇仍有支持时继续用原来的长窗口。
+            let quickCorrection = mine.mass < config.keepClusterMinMass && distance <= 2 * threshold
             if switchEvidence.confirm(best.center, motion: motionSinceUpdate, pathCm: pathSinceResetCm,
-                                      updates: max(4, config.jumpConfirmUpdates)) {
+                                      updates: quickCorrection ? 3 : max(4, config.jumpConfirmUpdates),
+                                      minPathCm: quickCorrection ? 0 : 150) {
                 commitCluster(best.center, from: previous)
                 switchEvidence = ClusterEvidence()
                 return
@@ -2048,11 +2053,12 @@ public final class MagneticLocalizer {
             convergedStreak = pass ? convergedStreak + 1 : 0
             var sustained = true
             if config.sustainedClusterEvidence && coldStart && !trackingAnchored && !externalPriorApplied {
-                // 从首个合格更新开始，再走 1.5 m，至少四个独立的磁观测窗口。
+                // 从首个合格更新开始，再走 1 m，至少三个新鲜磁观测窗口。
                 // 第一拍还没有上一簇时可启动计数；随后必须跟上同一个移动假设。
                 if gatePasses, magneticWindowHasFreshEvidence, lastMappedWeight > 0,
                    (!usesColdSequence || pass), coldWinnerBeatsDistantAlternative(at: e.position) {
-                    sustained = coldEvidence.confirm(e.position, motion: evidenceMotion, pathCm: pathSinceResetCm, updates: 4)
+                    sustained = coldEvidence.confirm(e.position, motion: evidenceMotion, pathCm: pathSinceResetCm,
+                                                     updates: 3, minPathCm: 100)
                 } else {
                     coldEvidence = ClusterEvidence()
                     sustained = false
@@ -2097,7 +2103,7 @@ public final class MagneticLocalizer {
             if d2 <= radius * radius { winner += w }
             if d2 > outside * outside { alternatives += w }
         }
-        return winner > 0 && winner >= 2 * alternatives
+        return winner > 0 && winner >= 1.5 * alternatives
     }
 
     /// 冷启动收敛门（只在 `coldStartGateActive` 时调用）：走够了路、粒子不是少数几个撑着、

@@ -387,7 +387,7 @@ do {
     let diagOut = arg("--diag-out")
     if diagOut != nil { SessionEvaluator.trackDiagnostics = true }
     var diagLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,confidence,spread_cm,heading_spread_deg,scale_median,scale_sigma,odo_x,odo_y,heading_hist,spread_est_cm,mean_x,mean_y"]
-    var odoLines = ["session,run,t_ms,odo_x,odo_y,ref_x,ref_y,est_x,est_y,converged,unc_cm,scale_med,scale_sigma,step_k"]
+    var odoLines = ["session,run,t_ms,odo_x,odo_y,ref_x,ref_y,est_x,est_y,converged,unc_cm,scale_med,scale_sigma,step_k,jump_reason"]
     let retrievalColumns = sequenceRetrievalDiagnostics
         ? ",sequence_endpoint_count,sequence_retrieval_status,sequence_retrieval_method,sequence_search_index,sequence_search_poses,sequence_search_elapsed_ms" : ""
     var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset,sequence_candidates,sequence_handoff"
@@ -525,9 +525,12 @@ do {
                                      + ",\(f1(p.spreadAroundEstimateCm)),\(f1(p.particleMean?.x)),\(f1(p.particleMean?.y))")
                 }
                 if odoOut != nil, let o = p.odometry {
+                    let scaleFields = [p.scaleMedian, p.scaleSigma, p.stepK]
+                        .map { $0.map { String(format: "%.4f", $0) } ?? "" }.joined(separator: ",")
+                    let jumpReason = p.positionChange?.rawValue ?? ""
                     odoLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(o.x)),\(f1(o.y)),\(f1(reference?.x)),\(f1(reference?.y)),"
                                     + "\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),"
-                                    + [p.scaleMedian, p.scaleSigma, p.stepK].map { $0.map { String(format: "%.4f", $0) } ?? "" }.joined(separator: ","))
+                                     + "\(scaleFields),\(jumpReason)")
                 }
                 func coordinate(_ v: Double?) -> String {
                     if blindTrack { return v.flatMap { $0.isFinite ? String($0) : nil } ?? "" }
