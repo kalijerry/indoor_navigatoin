@@ -43,6 +43,7 @@ public final class RoomGraph {
     /// 每扇门 / 开口连接的房间编号（升序；地图边上的门可能只连一个房间）
     public private(set) var doorRooms: [[Int]] = []
     public let doors: [MapRect]
+    let walls: [MapRect]
 
     private var label: [Int32]       // 房间编号，-1 = 不在任何房间里（墙缝、地图外、不可走单元）
     private var door: [Int32]        // 门编号，-1 = 不是门洞
@@ -64,6 +65,7 @@ public final class RoomGraph {
         let walkUnits = units.filter { $0.polygon.count >= 3 && $0.isWalkable }
         rooms = walkUnits
         self.doors = doors
+        self.walls = walls
 
         // 1. 房间：格心在多边形里（重叠时先到先得）
         for (r, u) in walkUnits.enumerated() {

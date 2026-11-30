@@ -21,10 +21,21 @@ func fail(_ msg: String) -> Never {
 }
 // --truth 可以不给：回放 App「定位」时录下的数据（mag-tracks/<名字>_files），只能冷启动，输出轨迹和跳变次数
 let truthPath = arg("--truth")
-guard let sessionDir = arg("--session"), let mapPath = arg("--map"), truthPath != nil || CommandLine.arguments.contains("--cold") else {
-    fail("用法：hpass-replay --session <目录> --map map.json --truth truth.csv [--magmap magmap.json] [--cold] [--out replay.csv]")
+let packagePath = arg("--package")
+let mapPath = arg("--map")
+guard let sessionDir = arg("--session"), mapPath != nil || packagePath != nil,
+      truthPath != nil || CommandLine.arguments.contains("--cold") else {
+    fail("用法：hpass-replay --session <目录> (--map map.json [--magmap magmap.json] | --package map.bin) (--truth truth.csv | --cold) [--live-profile [--heading-correction]] [--out replay.csv]")
 }
 let cold = CommandLine.arguments.contains("--cold")
+let liveProfile = CommandLine.arguments.contains("--live-profile")
+let headingCorrection = CommandLine.arguments.contains("--heading-correction")
+let useVIO = CommandLine.arguments.contains("--vio")
+if headingCorrection && !liveProfile { fail("--heading-correction 需要 --live-profile") }
+if liveProfile && useVIO { fail("--live-profile 只回放相机关的计步") }
+if packagePath != nil && (mapPath != nil || arg("--magmap") != nil) {
+    fail("--package 已含几何和磁图，不能同时传 --map 或 --magmap")
+}
 
 func rows(_ path: String) -> [[String]] {
     guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { fail("读不到 \(path)") }
@@ -32,8 +43,19 @@ func rows(_ path: String) -> [[String]] {
 }
 
 let storeMap: StoreMap
-do { storeMap = try StoreDataLoader.loadMap(Data(contentsOf: URL(fileURLWithPath: mapPath))) } catch { fail("地图解析失败：\(error)") }
+let package: MapPackage.Contents?
+do {
+    package = try packagePath.map { try MapPackage.decode(Data(contentsOf: URL(fileURLWithPath: $0))) }
+    if let mapPath {
+        storeMap = try StoreDataLoader.loadMap(Data(contentsOf: URL(fileURLWithPath: mapPath)))
+    } else if let package {
+        storeMap = try StoreDataLoader.loadMap(package.mapJSON)
+    } else {
+        fail("缺少地图")
+    }
+} catch { fail("地图解析失败：\(error)") }
 var field: MagneticFieldMap?
+field = package?.field
 if let mp = arg("--magmap") {
     do { field = try StoreDataLoader.loadMagneticField(Data(contentsOf: URL(fileURLWithPath: mp))) } catch { fail("磁场图解析失败：\(error)") }
 }
@@ -64,12 +86,16 @@ if let far = truth.first(where: { $0.p.distance(to: start) >= 150 }) {
     heading = atan2(far.p.x - start.x, far.p.y - start.y)
 }
 
-let useVIO = CommandLine.arguments.contains("--vio")
+let sessionMeta = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: sessionDir + "/meta.json")))) as? [String: Any]
+let carryMotion = liveProfile && (sessionMeta?["carry_motion"] as? Bool ?? true)
+let declination = package?.meta.mapUpBearingDeg.map { ($0 + 180).truncatingRemainder(dividingBy: 360) }
+let legacyColdCompass = liveProfile && cold && !headingCorrection && declination != nil
 
 // 和 App 实时定位页、hpass-eval --motion pdr-imu 同一份惯导配置（FusionEngine.live），罗盘关。
 // 有磁场图时惯导只当增量送粒子滤波：通道约束关（冷启动的绝对位置 / 航向是随便给的，投影到通道会剪掉增量）
 let fusion = FusionEngine.live(corridors: field == nil ? storeMap.crosses : [], start: cold ? Point2(storeMap.width / 2, storeMap.height / 2) : start,
-                               headingRad: cold ? 0 : heading, compass: false)
+                               headingRad: cold ? (legacyColdCompass ? nil : 0) : (headingCorrection ? (heading ?? 0) : heading),
+                               compass: legacyColdCompass, declinationDeg: declination, carryMotion: carryMotion)
 
 let extractor = MagneticFeatureExtractor()
 // 磁场可信度：与 App 一样用原始磁力计发现系统重新校准（没有 mag_raw.csv 时只看精度）
@@ -85,7 +111,8 @@ let accuracyByT: [Int64: Int] = Dictionary(rows(sessionDir + "/imu.csv").compact
 var rawIdx = 0
 var trustNow = 1.0
 // 磁场来源与地图一致：地图是 raw（原始磁力计减偏置）时，这边也一样，偏置用开始以来的中位数（与 App 相同）
-let mapSource: String = arg("--magmap").flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.map(StoreDataLoader.loadMagSource) ?? "calibrated"
+let mapSource: String = arg("--magmap").flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.map(StoreDataLoader.loadMagSource)
+    ?? package?.meta.magSource ?? "calibrated"
 let useRaw = mapSource == "raw" && !rawMag.isEmpty && !CommandLine.arguments.contains("--calibrated")
 let biasTracker = RawBiasTracker()
 var featIdx = 0
@@ -119,9 +146,26 @@ func updateTrust(_ s: IMUSample) {
     trustNow = trustMon.update(tMs: s.tMs, calibrated: (s.mx, s.my, s.mz), raw: useRaw ? nil : raw, accuracy: accuracyByT[s.tMs] ?? 2)
 }
 var localizer: MagneticLocalizer?
+if liveProfile && field == nil { fail("--live-profile 需要磁场图") }
 if let f = field {
     var cfg = MagneticConfig()
-    if cold { cfg.initialHeadingBiasSigmaDeg = 30 }
+    let corridors = storeMap.crosses.isEmpty ? nil : WalkableMap(crosses: storeMap.crosses, widthCm: storeMap.width, heightCm: storeMap.height)
+    let walk: WalkableMap?
+    if liveProfile {
+        cfg = cold ? .liveColdStart(visualOdometry: false, mapAreaM2: storeMap.width * storeMap.height / 10_000)
+            : .tracking(odometry: .pdr, headingKnown: heading != nil)
+        cfg.compassFreeHeading = headingCorrection
+        cfg.carryModeAdaptive = carryMotion
+        walk = WalkableMap(roomsOf: storeMap) ?? corridors
+        if walk?.rooms != nil {
+            cfg.roomConstraints = true
+            cfg.reportRoom = true
+            cfg.stationaryFreeze = true
+        }
+    } else {
+        walk = corridors
+        if cold { cfg.initialHeadingBiasSigmaDeg = 30 }
+    }
     // 实验参数：特征权重、跳变确认次数、收敛后位置噪声
     if let w = arg("--weights")?.split(separator: ",").compactMap({ Double($0) }), w.count == 3 { cfg.featureWeights = (w[0], w[1], w[2]) }
     if let n = arg("--confirm").flatMap(Int.init) { cfg.jumpConfirmUpdates = n }
@@ -129,12 +173,14 @@ if let f = field {
     if useVIO && !cold && CommandLine.arguments.contains("--tight") {
         cfg.initialHeadingBiasSigmaDeg = 5; cfg.headingBiasWalkDegPerM = 1; cfg.positionNoiseFraction = 0.04
         cfg.initialScaleSigma = 0.03; cfg.scaleWalkPerM = 0.003
-    } else if !useVIO {
+    } else if !useVIO && !liveProfile {
         cfg.initialScaleSigma = 0.15            // 计步的步长误差可能有三成
     }
-    let walk = storeMap.crosses.isEmpty ? nil : WalkableMap(crosses: storeMap.crosses, widthCm: storeMap.width, heightCm: storeMap.height)
-    localizer = MagneticLocalizer(field: f, walkable: walk, config: cfg)
-    localizer?.reset(start: cold ? nil : start, spreadCm: 50, headingUnknown: cold)
+    let loc = MagneticLocalizer(field: f, walkable: walk, config: cfg)
+    localizer = loc
+    loc.reset(start: cold ? nil : start, spreadCm: liveProfile ? TrackingProfile.startSpreadCm : 50,
+              headingUnknown: cold || (liveProfile && heading == nil), priorFraction: legacyColdCompass ? 0.5 : 0)
+    if carryMotion { fusion.onCarryEvent = { [weak loc] event in _ = loc?.apply(event) } }
     if cold, let l = localizer { print(String(format: "冷启动范围：有磁场数据的区域 %.0f m²", l.mappedAreaM2)) }
 }
 
@@ -147,8 +193,16 @@ var pdrPos: Point2 = start
 
 var lastShownPF: Point2?
 var jumps = 0
-func record(_ t: Int64, _ shownPDR: Point2, _ pf: MagneticEstimate?) {
+var headingSigma: [Double] = []
+var acceptedHeading = 0
+var trackedPDR = 0
+func record(_ t: Int64, _ shownPDR: Point2, _ pf: MagneticEstimate?, pdrHeading: Double? = nil) {
     if let e = pf, e.converged {
+        if let h = pdrHeading {
+            trackedPDR += 1
+            if let s = e.headingBiasSigmaRad { headingSigma.append(s * 180 / .pi) }
+            if e.correctedHeading(pdrHeadingRad: h) != nil { acceptedHeading += 1 }
+        }
         if let l = lastShownPF, l.distance(to: e.position) > 200 { jumps += 1 }
         lastShownPF = e.position
     }
@@ -204,15 +258,21 @@ if useVIO {
         record(p.t, pdrPos, est)
     }
 } else {
+    var freeze = StationaryFreezeDetector()
     for s in imu {
         updateTrust(s)
-        if let f = featureStep(s) { latestFeature = f }
+        let fresh = featureStep(s)
+        if let f = fresh { latestFeature = f }
         let feat = latestFeature
         guard let o = fusion.process(s) else { continue }
         let delta = lastPDR.map { o.position - $0 } ?? .zero
         lastPDR = o.position
-        let est = localizer?.step(delta: delta, feature: feat, trust: trustNow)
-        record(o.tMs, o.position, est)
+        if let loc = localizer, loc.config.stationaryFreeze {
+            loc.feedStationary(&freeze, tMs: o.tMs, still: !o.isMoving, stepCount: o.stepCount)
+        }
+        let est = localizer?.step(delta: delta, feature: feat, trust: trustNow,
+                                  magneticReadingFresh: !liveProfile || !useRaw || fresh != nil)
+        record(o.tMs, o.position, est, pdrHeading: o.headingRad)
     }
 }
 
@@ -228,6 +288,14 @@ print("会话 \(sessionDir)，IMU \(imu.count) 个样本，真值 \(truth.count)
 stats(useVIO ? "视觉里程计（无地磁）" : "惯导（通道约束）", pdrErr)
 if localizer != nil {
     stats("地磁粒子滤波  ", pfErr)
+    if trackedPDR > 0 {
+        print("跟踪拍中可报后验航向：\(acceptedHeading)/\(trackedPDR)")
+        if !headingSigma.isEmpty {
+            let s = headingSigma.sorted()
+            print(String(format: "跟踪拍主簇航向散布：中位 %.1f°，P90 %.1f°（并非航向误差）",
+                         s[s.count / 2], s[min(s.count - 1, Int(Double(s.count) * 0.9))]))
+        }
+    }
     let tStart = truth.first?.t ?? imu.first?.tMs ?? 0
     if cold { print(convergedAtMs.map { "冷启动在第 \(Double($0 - tStart) / 1000) 秒收敛" } ?? "冷启动没有收敛") }
 }
@@ -252,6 +320,6 @@ if let depthPath = arg("--depth"), !storeMap.physicalShelves.isEmpty {
     print("  判读：中位误差在 30 cm 以内，且样本数足够，才适合把「激光雷达」切到「参与定位」；")
     print("        误差很大说明深度换算、货架摆放与地图不一致，先不要打开。")
 }
-print("显示位置跳变（相邻两次 > 2 m）：\(jumps) 次")
+print("\(liveProfile ? "跟踪候选" : "显示位置")跳变（相邻两次 > 2 m）：\(jumps) 次")
 print("磁场可信度：发现系统重新校准 \(trustMon.jumpCount) 次；磁场来源 \(useRaw ? "原始磁力计减偏置" : "iOS 校准后")")
 if let path = arg("--out") { try? out.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8) }

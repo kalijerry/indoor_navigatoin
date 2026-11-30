@@ -151,6 +151,10 @@ public struct MagneticConfig {
     public var corridorHeadingSigmaDeg: Double = 22
     /// 走向先验的整体强度，0 关闭。
     public var corridorHeadingWeight: Double = 1.0
+    /// Use an all-direction prior when PDR has no absolute heading, and softly steer each
+    /// particle's bias on straight segments between paired walls. The caller must also
+    /// seed its relative PDR and disable its compass (see `FusionEngine.live`).
+    public var compassFreeHeading = false
 
     /// 横向距离（深度相机量到的左右货架距离）观测的权重，0 = 不用。需要设置 `raycaster`。
     public var lateralWeight: Double = 0
@@ -468,6 +472,9 @@ public final class MagneticLocalizer {
 
     public var config: MagneticConfig {
         didSet {
+            if oldValue.compassFreeHeading != config.compassFreeHeading {
+                rebuildCorridorHeadingMap()
+            }
             if oldValue.sustainedClusterEvidence != config.sustainedClusterEvidence { clearClusterEvidence() }
             if oldValue.correlatedLikelihood != config.correlatedLikelihood {
                 resetMagneticHistory()
@@ -483,6 +490,20 @@ public final class MagneticLocalizer {
     public var raycaster: ShelfRaycaster?
 
     private var rng: MagRNG
+    private var corridorHeadingMap: CorridorHeadingMap?
+    private var straightHeadingMotion = StraightHeadingMotion()
+    // Eval-only diagnostics: unweighted proposal counts for the latest step's motion prediction.
+    var captureWallHits = false
+    private(set) var lastWallHits: (hits: Int, trials: Int)?
+
+    private func rebuildCorridorHeadingMap() {
+        if config.compassFreeHeading, let rooms = walkable?.rooms {
+            corridorHeadingMap = CorridorHeadingMap(rooms: rooms)
+        } else {
+            corridorHeadingMap = nil
+        }
+        straightHeadingMotion = StraightHeadingMotion()
+    }
     private var xs: [Double] = []
     private var ys: [Double] = []
     private var bias: [Double] = []     // 航向偏差，弧度
@@ -668,6 +689,7 @@ public final class MagneticLocalizer {
     /// 冷启动收敛门的温度是带着这个折算调的，冷启动时进保护期会过度自信地错定（评审；违反「只靠地磁冷启动不报错位置」）。
     public func carryModeChanged(spreadDeg: Double?, centersDeg: [Double] = [0], scaleSigma: Double? = nil,
                                  keepBias: Bool = false, suppressLostCm: Double = 1500) {
+        straightHeadingMotion = StraightHeadingMotion()
         guard !xs.isEmpty else { return }
         let centers = centersDeg.isEmpty ? [0.0] : centersDeg
         let ss = scaleSigma ?? config.initialScaleSigma
@@ -763,6 +785,7 @@ public final class MagneticLocalizer {
         self.rng = MagRNG(seed: seed)
         challengerSeed = seed &* 0xD1B5_4A32_D192_ED03 &+ 1
         mappedCells = Self.mappedCells(field: field, walkable: walkable)
+        rebuildCorridorHeadingMap()
         reset(start: nil)
     }
 
@@ -785,6 +808,7 @@ public final class MagneticLocalizer {
     public func replaceGeometry(walkable w: WalkableMap?, raycaster rc: ShelfRaycaster?) {
         clearClusterEvidence()
         walkable = w
+        rebuildCorridorHeadingMap()
         unsurveyedCoastRooms = nil
         raycaster = rc
         clearWallStall()
@@ -869,6 +893,7 @@ public final class MagneticLocalizer {
     ///   撒得很开（例如 Wi-Fi 粗定位，σ 8 m）时用：挪到最近可走点会把粒子堆在通道边上。
     public func reset(start: Point2?, spreadCm: Double = 150, headingUnknown: Bool = false, priorFraction: Double = 0,
                       walkableTries: Int = 0) {
+        straightHeadingMotion = StraightHeadingMotion()
         leaveTrackingProfile()
         clearInertialCoast()
         clearClusterEvidence()
@@ -889,7 +914,8 @@ public final class MagneticLocalizer {
         magneticWeight = 1
         coldStart = start == nil
         let blindSequence = coldStart && config.coldSequenceValidation
-        self.headingUnknown = (start == nil || headingUnknown) && (config.uniformHeadingWhenUnknown || blindSequence)
+        self.headingUnknown = (start == nil || headingUnknown)
+            && (config.uniformHeadingWhenUnknown || blindSequence || config.compassFreeHeading)
         firstUpdateDone = false
         lowStreak = 0
         let n = max(coldStart ? config.coldStartParticleCount : config.particleCount, 10)
@@ -900,7 +926,7 @@ public final class MagneticLocalizer {
         resetMagneticHistory()
         let initialLogWeight = config.correlatedLikelihood == nil ? 0 : -log(Double(n))
         logw = [Double](repeating: initialLogWeight, count: n)
-        let globalPriorFraction = blindSequence ? 0 : priorFraction
+        let globalPriorFraction = blindSequence || config.compassFreeHeading ? 0 : priorFraction
         for i in 0..<n {
             var p: Point2
             if let s = start {
@@ -1020,6 +1046,7 @@ public final class MagneticLocalizer {
     /// 再撒开一些（两路的误差互不相关，之前学到的偏差不能直接沿用）。不是跟踪档（冷启动）或来源没变时什么都不做。
     public func setOdometry(_ o: OdometrySource) {
         guard let cur = config.trackingOdometry, cur != o else { return }
+        straightHeadingMotion = StraightHeadingMotion()
         config.applyTrackingOdometry(o)
         let hs = config.initialHeadingBiasSigmaDeg * Double.pi / 180
         for i in 0..<xs.count {
@@ -1201,6 +1228,7 @@ public final class MagneticLocalizer {
     public func step(delta: Point2, feature: MagneticFeature?, trust: Double = 1,
                      lateral: LateralObservation? = nil, magneticReadingFresh: Bool = true) -> MagneticEstimate {
         positionChange = nil
+        lastWallHits = nil
         if stationaryFrozen {
             frozenBuffer.append((stationaryClockMs, delta))
             if frozenBuffer.count > 600 { frozenBuffer.removeFirst(frozenBuffer.count - 600) }
@@ -1527,19 +1555,42 @@ public final class MagneticLocalizer {
         let scaleWalk = config.scaleWalkPerM * distM.squareRoot()
         let hs = config.corridorHeadingSigmaDeg * Double.pi / 180
         let useHeading = config.corridorHeadingWeight > 0 && dist >= 10
+        let corridor = coastDistanceCm == nil && config.trackingOdometry != .vio ? corridorHeadingMap : nil
+        let useCorridor = corridor != nil && straightHeadingMotion.observe(delta, distance: dist)
+        if corridor == nil { straightHeadingMotion = StraightHeadingMotion() }
+        let rawAngle = useCorridor ? atan2(delta.y, delta.x) : 0
         let monitorWall = config.wallStallRecovery && hasConverged && !externalPriorApplied && walkable != nil
             && coastDistanceCm == nil
         let priorMax = monitorWall ? (logw.max() ?? 0) : 0
         var priorMass = 0.0, blockedMass = 0.0
+        let countWallHits = captureWallHits
+        var wallHits = 0
         for i in 0..<xs.count {
             let prior = monitorWall ? exp(logw[i] - priorMax) : 0
             var blocked = false
+            var hitGeometry = false
             bias[i] += rng.normal() * biasWalk
             scale[i] = min(max(scale[i] + rng.normal() * scaleWalk, config.scaleRange.lowerBound), config.scaleRange.upperBound)
+            let old = Point2(xs[i], ys[i])
+            if useCorridor, let corridor, let w = walkable, let rooms = w.rooms,
+               let axis = corridor.axis(at: old, rooms: rooms) {
+                // PF bias rotates the xy vector counterclockwise, so add (axis − course).
+                let error = CorridorHeadingMap.axisDifference(axis - rawAngle - bias[i])
+                if abs(error) <= .pi / 4 {
+                    let change = error * min(0.55 * distM, 0.30)
+                    let angle = rawAngle + bias[i] + change
+                    let end = old + Point2(cos(angle), sin(angle)) * (dist * scale[i])
+                    if let endAxis = corridor.axis(at: end, rooms: rooms),
+                       abs(CorridorHeadingMap.axisDifference(endAxis - axis)) < 10 * .pi / 180,
+                       field.contains(end), w.isSegmentClear(from: old, to: end),
+                       !rooms.crossesWithoutDoor(from: old, to: end) {
+                        bias[i] += change
+                    }
+                }
+            }
             let c = cos(bias[i]), s = sin(bias[i])
             let dx = (delta.x * c - delta.y * s) * scale[i]
             let dy = (delta.x * s + delta.y * c) * scale[i]
-            let old = Point2(xs[i], ys[i])
             var nx = old.x + dx + rng.normal() * posSigma
             var ny = old.y + dy + rng.normal() * posSigma
             let hitBounds = nx < 0 || nx > field.widthCm || ny < 0 || ny > field.heightCm
@@ -1551,6 +1602,7 @@ public final class MagneticLocalizer {
             var np = Point2(nx, ny)
             if let w = walkable {
                 if !w.isWalkable(np) || !w.isSegmentClear(from: old, to: np) {
+                    hitGeometry = true
                     // 贴墙滑：整步走不过去时先试只走 x、再试只走 y（人沿墙 / 店铺边走，推算的方向偏了一点）
                     let slide = config.wallSlide
                         ? [Point2(np.x, old.y), Point2(old.x, np.y)].first { $0 != old && w.isWalkable($0) && w.isSegmentClear(from: old, to: $0) }
@@ -1564,6 +1616,7 @@ public final class MagneticLocalizer {
                         logw[i] += config.blockedPenalty
                     }
                 } else if let g = roomGraph, g.crossesWithoutDoor(from: old, to: np) {
+                    hitGeometry = true
                     np = old                          // 不经门换房间：当穿墙，原地不动，再多扣一笔
                     blocked = true
                     logw[i] += config.blockedPenalty + config.roomCrossingPenalty
@@ -1579,12 +1632,14 @@ public final class MagneticLocalizer {
                 priorMass += prior
                 if blocked || (hitBounds && (np - old).length < 0.1 * dist) { blockedMass += prior }
             }
+            if countWallHits && (hitBounds || hitGeometry) { wallHits += 1 }
             let w = exp(logw[i])
             mx += (np.x - old.x) * w; my += (np.y - old.y) * w; mw += w
             xs[i] = np.x
             ys[i] = np.y
         }
         meanMotion = mw > 0 ? Point2(mx / mw, my / mw) : delta
+        if countWallHits, !xs.isEmpty { lastWallHits = (wallHits, xs.count) }
         if monitorWall && priorMass > 0 { updateWallStall(blockedShare: blockedMass / priorMass, dist: dist) }
     }
 
@@ -2482,7 +2537,8 @@ public final class MagneticLocalizer {
             ny[i] = p.y
             src[i] = -1
             anchor[i] = a
-            let uniformYaw = headingUnknown && (config.uniformHeadingForInjection || (config.coldSequenceValidation && usesColdSequence))
+            let uniformYaw = headingUnknown && (config.uniformHeadingForInjection || config.compassFreeHeading
+                || (config.coldSequenceValidation && usesColdSequence))
             nb[i] = uniformYaw ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
             ns[i] = 1 + rng.normal() * config.initialScaleSigma
             e0[i] = .nan; e1[i] = .nan; e2[i] = .nan
@@ -2704,6 +2760,7 @@ public final class MagneticLocalizer {
             rescaleParticles(centers: centers, factor: config.stationaryFreezeSpreadCm / spread)
         }
         stationaryFrozen = true
+        straightHeadingMotion = StraightHeadingMotion()
         frozenBuffer.removeAll()
         return true
     }

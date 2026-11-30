@@ -89,9 +89,11 @@ public extension MagneticConfig {
     /// - Parameters:
     ///   - odometry: 运动来源。
     ///   - headingKnown: 起始朝向是否知道（用户在屏幕上指过 / 面朝下一个点位）。不知道时调用方 reset 时要传 headingUnknown。
-    static func tracking(odometry: OdometrySource, headingKnown: Bool = true) -> MagneticConfig {
+    ///   - mapAreaM2: 地图外框面积；实时定位和回放传入，小场地沿用冷启动的无罗盘航向。nil 保持原档。
+    static func tracking(odometry: OdometrySource, headingKnown: Bool = true, mapAreaM2: Double? = nil) -> MagneticConfig {
         var c = MagneticConfig()
         c.trackingHeadingKnown = headingKnown
+        c.compassFreeHeading = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
         // 混合偏移：没定到按起伏找，定到后估出整体偏移再按绝对值比（每次读数的整体水平会差 10～16 µT）
         c.hybridOffset = true
         // 以垂直分量 Bz 为主：人掉头时手机偏置的估计误差会让 Bh 和 |B| 的误差反过来，Bz 不受影响
@@ -209,14 +211,16 @@ public extension MagneticConfig {
         // 报的不确定度用误差模型（ReportedUncertainty），不用簇内散布（太自信）
         c.honestUncertainty = true
         c.reportScaleSigma = visualOdometry ? ReportedUncertainty.vioScaleSigma : ReportedUncertainty.pdrScaleSigma
-        c.magOnlyColdStartReports = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
+        let smallMap = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
+        c.magOnlyColdStartReports = smallMap
         // 定到之后换成跟踪档（顾客都是冷启动：没有这一步，走到没采过的地方置信度清零→判丢→全图跳，
         // 远跳确认、附近找回这些跟踪策略也永远用不上）。2026-11-30 办公室实测：走进没采过的厨房后跳回走廊 9.9 m
         // 只在小场地开：大场地只靠地磁冷启动本来不报位置，定到多半是锁错，跟踪策略（不全图注入、远簇要确认）
         // 只会把错的锁得更久（Lab public/pdr/cold-mag-search 中位 69.4 → 81.8 m）
-        c.trackingAfterColdConvergence = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
-        c.inertialCoast = c.trackingAfterColdConvergence
-        if magOnlyColdStartAllowed(mapAreaM2: mapAreaM2) {
+        c.trackingAfterColdConvergence = smallMap
+        c.inertialCoast = smallMap
+        c.compassFreeHeading = smallMap
+        if smallMap {
             c.sustainedClusterEvidence = true
             c.coldStartParticleCount = SmallMapColdStart.particleCount
             c.coldChallenger = true

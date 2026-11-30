@@ -239,6 +239,49 @@ final class EvalMotionTests: XCTestCase {
         XCTAssertTrue(SessionEvaluator.replayFusion(start: .zero, headingRad: 0, carryMotion: true).config.motion.enabled)
     }
 
+    func testSmallMapReplayRecomputesGyroHeadingAndIgnoresCompass() throws {
+        let (map, built, t, root) = try setup()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let originalDeclination = SessionEvaluator.coldCompassDeclinationDeg
+        defer { SessionEvaluator.coldCompassDeclinationDeg = originalDeclination }
+        // Supply a valid legacy compass prior; the live profile must ignore it.
+        SessionEvaluator.coldCompassDeclinationDeg = 0
+
+        func replay(magX: Int, loggedHeading: Int, turnRate: Double, legacy: Bool = false) throws -> [SessionEvaluator.TrackPoint] {
+            var imu = "t_ms,ax,ay,az,gx,gy,gz,mx,my,mz,mag_acc,qw,qx,qy,qz,heading_deg,gvx,gvy,gvz\n"
+            for i in 0...500 {
+                let az = 9.80665 + 2 * sin(2 * Double.pi * 1.8 * Double(i) * 0.02)
+                let gz = i > 150 ? turnRate : 0
+                imu += "\(i * 20),0,0,\(az),0,0,\(gz),\(magX),0,-25,2,1,0,0,0,\(loggedHeading),0,0,9.80665\n"
+            }
+            try imu.write(to: t.appendingPathComponent("imu.csv"), atomically: true, encoding: .utf8)
+            try "t_ms,heading_deg\n0,\(loggedHeading)\n"
+                .write(to: t.appendingPathComponent("track.csv"), atomically: true, encoding: .utf8)
+            var points: [SessionEvaluator.TrackPoint] = []
+            _ = try SessionEvaluator.evaluate(dir: t, map: map, field: built.field, ble: nil,
+                walkable: SessionEvaluator.walkable(map),
+                configure: { cfg in
+                    if legacy { cfg.compassFreeHeading = false }
+                    cfg.coldStartParticleCount = 300
+                    cfg.coldChallenger = false
+                }, motion: .pdrIMU, motionDiagnostics: true, noReference: true, onTrack: { points.append($0) })
+            return points
+        }
+
+        let a = try replay(magX: 40, loggedHeading: 270, turnRate: 0)
+        let b = try replay(magX: -40, loggedHeading: 90, turnRate: 0)
+        let turned = try replay(magX: 40, loggedHeading: 270, turnRate: 0.25)
+        let legacy = try replay(magX: 40, loggedHeading: 270, turnRate: 0, legacy: true)
+        XCTAssertGreaterThan(a.count, 20)
+        XCTAssertEqual(a.map(\.odometry), b.map(\.odometry))
+        let end = try XCTUnwrap(a.last?.odometry)
+        XCTAssertGreaterThan(end.distance(to: try XCTUnwrap(turned.last?.odometry)), 100)
+        XCTAssertGreaterThan(end.distance(to: try XCTUnwrap(legacy.last?.odometry)), 100)
+        XCTAssertNil(a.first?.wallTrials)
+        XCTAssertTrue(a.contains { ($0.wallTrials ?? 0) > 0 && $0.wallHits != nil && $0.headingSpreadDeg != nil })
+        XCTAssertTrue(a.dropFirst().contains { $0.wallTrials == nil }, "非预测拍不重复输出计数")
+    }
+
     /// --carry-motion / --stationary-freeze 的回放能跑通，手持看屏直走时不比老路径差多少
     func testPdrIMUWithCarryMotionAndFreeze() throws {
         let (map, built, t, root) = try setup()
