@@ -15,6 +15,7 @@ struct MappingView: View {
     @ObservedObject private var tel = Telemetry.shared
     @ObservedObject private var mode = AppMode.shared
     @ObservedObject private var lib = MapLibrary.shared
+    @ObservedObject private var routes = SurveyRoutesStore.shared
 
     @State private var note = ""
     @State private var showOptions = false
@@ -23,6 +24,11 @@ struct MappingView: View {
     @State private var scanTarget: ScanTarget?
     @State private var confirmStop = false
     @State private var mapFollow = true
+    /// 采集中的地图上叠加已采路线（按「已采路线」页的筛选）
+    @AppStorage(SurveyRouteFilter.liveOverlayKey) private var liveRoutes = false
+    @AppStorage(SurveyRouteFilter.problemsOnlyKey) private var routesProblemsOnly = true
+    @AppStorage(SurveyRouteFilter.timeKey) private var routesTime = "all"
+    @AppStorage(SurveyRouteFilter.showOthersKey) private var routesShowOthers = true
 
     /// 一次采集结束后的成果
     struct Summary: Equatable {
@@ -103,6 +109,7 @@ struct MappingView: View {
     @ViewBuilder private var prepareView: some View {
         VStack(spacing: DS.Spacing.l) {
             coverageCard
+            if store.usesStoreMap && tel.enabled { routesCard }
             checklistCard
             if !survey.coverage.zoneStatus.isEmpty { zoneCard }
             optionsCard
@@ -183,6 +190,45 @@ struct MappingView: View {
                   showsResetButton: false,
                   accessibilitySummary: "建图进度预览，已覆盖 \(Int(paintFraction * 100))%")
             .allowsHitTesting(false)
+    }
+
+    /// 已采路线（磁场一致性）：哪里只走过一遍、哪里对不上，点进去看图
+    private var routesCard: some View {
+        let c = routes.counts()
+        return DSCard(title: "已采路线", systemImage: "point.topleft.down.curvedto.point.bottomright.up", tint: DS.Palette.mapping) {
+            if routes.routes.isEmpty {
+                Text(routes.loading ? "读取中…" : (routes.message ?? "还没有已采路线"))
+                    .font(.callout).foregroundStyle(DS.Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: DS.Spacing.m) {
+                    ForEach(RouteGrade.allCases) { g in
+                        HStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 2).fill(g.color).frame(width: 12, height: 4)
+                            Text("\(g.short) \(c[g] ?? 0)").monospacedDigit()
+                        }
+                    }
+                    if routes.warningCount > 0 {
+                        Label("\(routes.warningCount)", systemImage: "exclamationmark.circle.fill")
+                            .foregroundStyle(RouteGrade.yellow.color)
+                    }
+                }
+                .font(.footnote)
+                .foregroundStyle(DS.Palette.textSecondary)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(RouteGrade.allCases.map { "\($0.title) \(c[$0] ?? 0) 段" }.joined(separator: "，"))
+                Text("灰 = 只走过一遍，黄 / 红 = 和别的路线对不上。采集前看一眼，把这些地方补走。")
+                    .font(.footnote).foregroundStyle(DS.Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            NavigationLink {
+                SurveyRoutesView()
+            } label: {
+                Label("查看已采路线", systemImage: "map")
+            }
+            .buttonStyle(.dsSecondaryTint(DS.Palette.mapping))
+        }
+        .task(id: lib.activeId) { await routes.refresh(mapId: lib.activeId) }
     }
 
     private var legend: some View {
@@ -295,10 +341,19 @@ struct MappingView: View {
                 if survey.stage == .tracking || demo {
                     warningChips.padding(DS.Spacing.m)
                 }
-                VStack {
+                VStack(spacing: DS.Spacing.s) {
                     DSIconButton(systemImage: mapFollow ? "location.fill" : "location",
                                  label: mapFollow ? "正在跟随我的位置" : "跟随我的位置",
                                  active: mapFollow) { mapFollow = true }
+                    if tel.enabled {
+                        DSIconButton(systemImage: "point.topleft.down.curvedto.point.bottomright.up",
+                                     label: liveRoutes ? "隐藏已采路线（只看本次）" : "显示已采路线",
+                                     active: liveRoutes) {
+                            liveRoutes.toggle()
+                            AppLog.tap("采集中已采路线", liveRoutes ? "显示" : "隐藏")
+                            if liveRoutes { Task { await routes.refresh(mapId: lib.activeId) } }
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(DS.Spacing.m)
@@ -332,6 +387,10 @@ struct MappingView: View {
                          zoneEntry: survey.coverage.zoneEntry,
                          zoneLabels: survey.coverage.zoneLabels,
                          nextLane: surveying ? survey.coverage.nextLane.map { ($0.from, $0.to) } : nil,
+                         surveyRoutes: liveRoutes && !demo
+                             ? SurveyRouteFilter.strokes(routes.routes, problemsOnly: routesProblemsOnly, time: routesTime,
+                                                         showOthers: routesShowOthers)
+                             : [],
                          showHeading: demo || survey.stage != .needPosition,
                          headingEditing: survey.headingEditing,
                          onLongPress: anchorAction,
@@ -356,6 +415,10 @@ struct MappingView: View {
 
     @ViewBuilder private var warningChips: some View {
         VStack(alignment: .leading, spacing: DS.Spacing.s) {
+            if liveRoutes && !routes.routes.isEmpty {
+                StatusPill(text: "已采路线：灰 = 只走过一遍，黄 / 红 = 对不上",
+                           systemImage: "point.topleft.down.curvedto.point.bottomright.up", tone: .mapping)
+            }
             if survey.speedMS > SurveyEngine.maxSpeedMS {
                 StatusPill(text: "走太快了，放慢一点", systemImage: "tortoise.fill", tone: .warning)
             }
