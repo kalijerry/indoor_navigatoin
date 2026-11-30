@@ -73,6 +73,19 @@ final class SustainedClusterTests: XCTestCase {
         XCTAssertTrue(tick(fresh: true).converged)
     }
 
+    func testRejectedFarClusterStillAllowsLocalCorrection() {
+        let l = localizer(wall: true)
+        l.reset(start: Point2(275, 225), spreadCm: 0)
+        l.setParticleCloudForTesting { Point2($0 < 25 ? 445 : 825, 225) }
+
+        let e = l.step(delta: Point2(0, 50), feature: sample)
+        XCTAssertTrue(e.converged)
+        XCTAssertEqual(e.position.x, 445, accuracy: 1e-6)
+        XCTAssertEqual(e.position.y, 275, accuracy: 1e-6)
+        XCTAssertGreaterThan(e.confidence, l.effectiveLostConfidence)
+        XCTAssertNil(e.positionChange)
+    }
+
     func testOrdinarySwitchCannotCrossWallEvenWithSustainedEvidence() {
         for hasWall in [true, false] {
             let l = localizer(wall: hasWall)
@@ -83,10 +96,10 @@ final class SustainedClusterTests: XCTestCase {
                 y += 50
                 return l.step(delta: Point2(0, 50), feature: sample, magneticReadingFresh: fresh)
             }
-            for fresh in [true, true, false, true, true] {
+            for fresh in [true, true, false, true, true, true] {
                 let e = tick(fresh: fresh)
                 XCTAssertTrue(e.converged)
-                XCTAssertEqual(e.position.x, 275, accuracy: 1e-6, "旧簇虽弱也要等三次连续的新鲜观测")
+                XCTAssertEqual(e.position.x, 275, accuracy: 1e-6, "跨 3 m 后即使旧簇很弱，也不能用三次观测走捷径")
                 XCTAssertNil(e.positionChange)
             }
             let confirmed = tick()

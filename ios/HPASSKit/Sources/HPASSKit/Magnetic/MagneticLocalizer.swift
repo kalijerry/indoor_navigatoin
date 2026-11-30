@@ -165,7 +165,7 @@ public struct MagneticConfig {
     public var jumpConfirmUpdates: Int = 6
     /// 小场地冷启动：连续新鲜磁证据才能首锁；已锁后普通大跳还必须有直达的可走路段。
     public var sustainedClusterEvidence = false
-    /// 原来的簇权重占比低于这个值，就不再坚持，立刻切换。
+    /// 判断原簇是否失去支持的权重占比；旧换簇策略允许据此立即切换。
     public var keepClusterMinMass: Double = 0.12
     /// 已收敛时注入随机粒子的比例（没收敛时用 `randomInjection`）。
     public var randomInjectionConverged: Double = 0.003
@@ -2006,12 +2006,9 @@ public final class MagneticLocalizer {
         if clear, magneticWindowHasFreshEvidence, lastMappedWeight > 0,
            best.mass > max(1.5 * mine.mass, 0.4),
            !config.wallStallRecovery || (!tryingWallLocally && hasRelocationCoverage(at: best.center)) {
-            // #104 在旧簇几乎消失且新簇不远时允许立即纠偏。保留三次同簇的新鲜证据，
-            // 但不必等稳定跟踪用的长窗口；稍远或旧簇仍有支持时继续用原来的长窗口。
-            let quickCorrection = mine.mass < config.keepClusterMinMass && distance <= 2 * threshold
+            // 走廊无墙不等于磁场能区分位置。超过近距门槛的切换即使旧簇很弱，也走完整的确认窗口。
             if switchEvidence.confirm(best.center, motion: motionSinceUpdate, pathCm: pathSinceResetCm,
-                                      updates: quickCorrection ? 3 : max(4, config.jumpConfirmUpdates),
-                                      minPathCm: quickCorrection ? 0 : 150) {
+                                      updates: max(4, config.jumpConfirmUpdates), minPathCm: 150) {
                 commitCluster(best.center, from: previous)
                 switchEvidence = ClusterEvidence()
                 return
@@ -2019,7 +2016,18 @@ public final class MagneticLocalizer {
         } else {
             switchEvidence = ClusterEvidence()
         }
-        // 保留推算锚点，不让均值漂移或「旧簇太轻 → 判丢 → 同一远簇回捕」绕过这道门。
+        // 暂不切到远簇，也可以用原锚点附近的后验做小幅校正。只推算而不重新居中，会让锚点
+        // 逐步偏离粒子云，固定半径算出的置信度便可能误触判丢。校正不能越过近距门槛或穿墙。
+        let local = cluster(from: c)
+        let localConfidence = local.mass * (1 - local.unc / config.confidenceScaleCm)
+        if max(c.distance(to: local.center), previous.distance(to: local.center)) <= threshold,
+           localConfidence >= effectiveLostConfidence,
+           isOrdinaryCorrectionClear(from: c, to: local.center),
+           isOrdinaryCorrectionClear(from: previous, to: local.center) {
+            committed = local.center
+            return
+        }
+        // 没有符合条件的本地校正时，避免「旧簇太轻 → 判丢 → 同一远簇回捕」绕过远跳门。
         // #100 的独立挑战者仍在比较同段读数，可以纠正真的错锁。
         holdingAgainstFar = mine.mass < config.keepClusterMinMass && best.mass > 0.4
     }
