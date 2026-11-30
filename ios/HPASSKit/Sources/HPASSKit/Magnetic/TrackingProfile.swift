@@ -199,6 +199,7 @@ public extension MagneticConfig {
         if magOnlyColdStartAllowed(mapAreaM2: mapAreaM2) {
             c.coldStartParticleCount = SmallMapColdStart.particleCount
             c.coldChallenger = true
+            c.wallStallRecovery = !visualOdometry
             c.coldChallengerParticleCount = SmallMapColdStart.challengerParticleCount
         }
         return c

@@ -365,7 +365,7 @@ public enum SessionEvaluator {
                                 carryMotion: Bool = false, stationaryFreeze: Bool = false,
                                 stepLengthScale: Double = 1, learnedStepScales: [CarryMode: Double] = [:],
                                 scaleDiagnostics: Bool = false, posteriorStepScale: Bool = false,
-                                blindTrack: Bool = false, resetAtMs: Int64? = nil, recoveryWarmStart: Bool = false,
+                                noReference: Bool = false, blindTrack: Bool = false, resetAtMs: Int64? = nil, recoveryWarmStart: Bool = false,
                                 sequenceRetrievalDiagnostics: Bool = false,
                                 sequenceAuditMinimumDistanceCm: Double = 0,
                                 onSequenceAudit: ((Int64, Int64?, SequenceRetrievalAudit) -> Void)? = nil,
@@ -378,14 +378,16 @@ public enum SessionEvaluator {
         if recoveryWarmStart && (!blindTrack || resetAtMs == nil) { throw BlindReplayError.warmStartRequiresForcedLoss }
         if resetAtMs != nil && !blindTrack { throw BlindReplayError.requiresUnseededIMU }
         let warmStart: Point2? = recoveryWarmStart ? try Self.loadRecoveryWarmStart(dir, map: map) : nil
-        let truth = blindTrack ? nil : Self.loadTruth(dir)
-        let s = try SurveySessionLoader.load(dir, requireAnchors: truth == nil && !blindTrack,
+        // No-reference replay skips scoring; blind replay additionally loads only sensors.
+        let skipReference = noReference || blindTrack
+        let truth = skipReference ? nil : Self.loadTruth(dir)
+        let s = try SurveySessionLoader.load(dir, requireAnchors: truth == nil && !skipReference,
                                              mapOriginOffsetCm: map.originOffsetCm, sensorOnly: blindTrack)
         // 参考轨迹：这个会话自己的对齐结果（只用它的锚点和贴通道，不用磁场）；给了标签位置时再用标签锚定修正一遍
         // （采集轨迹中途偏航时，不修正的参考本身就是错的）
         let refB = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: map.crosses)
-        var ref = blindTrack ? [] : (truth ?? refB.add(s).track)
-        if !blindTrack, truth == nil, let tp = refTagPositions, !map.crosses.isEmpty,
+        var ref = skipReference ? [] : (truth ?? refB.add(s).track)
+        if !skipReference, truth == nil, let tp = refTagPositions, !map.crosses.isEmpty,
            let (fn, _) = TagTrajectoryCorrector(tagPositions: tp).solve(track: ref, ble: SurveySessionLoader.loadBLE(dir)) {
             let b2 = SurveyMapBuilder(widthCm: map.width, heightCm: map.height, crosses: map.crosses)
             b2.correction = fn
@@ -519,10 +521,11 @@ public enum SessionEvaluator {
             }
             guard let cb = onTrack else { return }
             let r = refAt(t)
-            guard blindTrack || r != nil else { return }
+            guard skipReference || r != nil else { return }
             let e = sh.estimate
             var tp = TrackPoint(tMs: t, estimate: e?.position, converged: e?.converged ?? false,
-                                uncertaintyCm: e?.uncertaintyCm, reference: r ?? .zero, hasReference: r != nil,
+                                uncertaintyCm: e?.uncertaintyCm,
+                                reference: r ?? (blindTrack ? .zero : Point2(.nan, .nan)), hasReference: r != nil,
                                 published: e.map { $0.converged && !$0.roomOnly } ?? false, forcedReset: forcedReset,
                                 roomId: e?.roomId, roomMass: e?.roomMass ?? 0,
                                 carryMode: fusion?.carryMode ?? .unknown, frozen: sh.localizer.stationaryFrozen, odometry: odometry)
