@@ -20,6 +20,7 @@ public final class ShadowLocalizer {
     public var fixedBias: (Double, Double, Double)?
     private var lastRaw: (t: Int64, v: (Double, Double, Double))?
     private var latest: MagneticFeature?
+    private var lastSequenceSampleMs: Int64?
     /// 最近一次的磁场特征（诊断用：量读数和地图的残差）
     public var latestFeature: MagneticFeature? { latest }
     private var lastA: Point2?
@@ -77,9 +78,12 @@ public final class ShadowLocalizer {
         self.useRawMag = useRawMag
     }
 
-    public func imu(_ s: IMUSample) {
+    public func imu(_ s: IMUSample, useCalibratedBeforeRaw: Bool = false) {
         extractor.updateGravity(s)
         if useRawMag && fixedBias != nil {
+            if useCalibratedBeforeRaw && lastRaw == nil {
+                latest = extractor.process(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs) ?? latest
+            }
             // 原始磁力计逐个出特征（rawMag），这里只更新重力
         } else if useRawMag {
             if let r = lastRaw, abs(r.t - s.tMs) <= 30 { bias.add(tMs: s.tMs, raw: r.v, calibrated: (s.mx, s.my, s.mz)) }
@@ -94,6 +98,24 @@ public final class ShadowLocalizer {
         if useRawMag, let b = fixedBias {
             latest = extractor.process(magnetic: (v.0 - b.0, v.1 - b.1, v.2 - b.2), tMs: tMs) ?? latest
         } else if useRawMag, let m = bias.corrected(v) { latest = extractor.process(magnetic: m, tMs: tMs) ?? latest }
+    }
+
+    /// Injected loss for sensor-only replay. The baseline uses the legacy loss
+    /// transition; the experimental localizer restarts its global search.
+    func forceReplayLoss() {
+        localizer.declareLost()
+        localizer.releaseStationaryFreeze()
+        estimate = nil
+        estimateA = nil
+        stableCm = 0
+        rotFit.reset()
+        accum = .zero
+        lastA = nil
+        latest = nil
+        lastSequenceSampleMs = nil
+        lastRaw = nil
+        bias.reset()
+        extractor.reset()
     }
 
     public func bleReading(tMs: Int64, id: String, rssi: Double) {
@@ -195,7 +217,15 @@ public final class ShadowLocalizer {
             let gate = prev?.converged == true ? WiFiColdStartProfile.holdSpreadCm : WiFiColdStartProfile.reportSpreadCm
             e.converged = spread < gate && headingSpread < WiFiColdStartProfile.reportHeadingSpreadDeg
         } else {
-            e = localizer.step(delta: step, feature: latest, trust: 1)
+            let fresh: Bool
+            if let t = tMs, let sample = extractor.lastMagneticSampleMs,
+               sample != lastSequenceSampleMs, sample <= t, t - sample <= 250 {
+                fresh = true
+                lastSequenceSampleMs = sample
+            } else {
+                fresh = false
+            }
+            e = localizer.step(delta: step, feature: latest, trust: 1, magneticReadingFresh: fresh)
         }
         estimate = e
         estimateA = a

@@ -21,6 +21,10 @@ public struct MagneticConfig {
     public var particleCount = 1500
     /// 冷启动（没有起点）时用的粒子数，收敛后自动缩到 `particleCount`。
     public var coldStartParticleCount = 6000
+    /// Experimental independent sequence validation for an unconstrained global search.
+    public var coldSequenceValidation = false
+    /// Experimental: veto only when a fresh, distinct sequence winner contradicts the filter.
+    public var coldSequenceVeto = false
     /// 收敛判据：簇内不确定度小于该值（cm）、置信度大于 `convergedConfidence`，连续 3 次更新。
     public var convergedUncertaintyCm: Double = 200
     public var convergedConfidence: Double = 0.6
@@ -484,6 +488,17 @@ public final class MagneticLocalizer {
     private var updateCount = 0
     private var lastEffectiveRatio = 1.0
     private var coldStart = false
+    var stableClusterTies = false
+    var coldSequenceDiagnostics = false
+    private var coldSequence = ColdMagneticSequence()
+
+    func sequenceDiagnostics() -> [Point2] {
+        guard coldSequenceDiagnostics else { return [] }
+        return coldSequence.diagnostics(field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph)
+    }
+    private var usesColdSequence: Bool {
+        (config.coldSequenceValidation || config.coldSequenceVeto) && coldStart && !hasConverged && !externalPriorApplied
+    }
     private var convergedStreak = 0
     private var hasConverged = false
     private var lowStreak = 0
@@ -670,6 +685,7 @@ public final class MagneticLocalizer {
         walkable = w
         raycaster = rc
         mappedCells = Self.mappedCells(field: field, walkable: w)
+        coldSequence = ColdMagneticSequence()
         if let w {
             for i in xs.indices {
                 let p = Point2(xs[i], ys[i])
@@ -748,6 +764,7 @@ public final class MagneticLocalizer {
     ///   撒得很开（例如 Wi-Fi 粗定位，σ 8 m）时用：挪到最近可走点会把粒子堆在通道边上。
     public func reset(start: Point2?, spreadCm: Double = 150, headingUnknown: Bool = false, priorFraction: Double = 0,
                       walkableTries: Int = 0) {
+        coldSequence = ColdMagneticSequence()
         pathSinceResetCm = start == nil ? 0 : 3000     // 已知起点：不用等走够路
         sinceFixCm = 0
         stationaryFrozen = false
@@ -755,7 +772,7 @@ public final class MagneticLocalizer {
         recentTotals = []
         magneticWeight = 1
         coldStart = start == nil
-        self.headingUnknown = (start == nil || headingUnknown) && config.uniformHeadingWhenUnknown
+        self.headingUnknown = (start == nil || headingUnknown) && (config.uniformHeadingWhenUnknown || (coldStart && config.coldSequenceValidation))
         firstUpdateDone = false
         lowStreak = 0
         let n = max(coldStart ? config.coldStartParticleCount : config.particleCount, 10)
@@ -766,6 +783,7 @@ public final class MagneticLocalizer {
         resetMagneticHistory()
         let initialLogWeight = config.correlatedLikelihood == nil ? 0 : -log(Double(n))
         logw = [Double](repeating: initialLogWeight, count: n)
+        let globalPriorFraction = config.coldSequenceValidation && coldStart ? 0 : priorFraction
         for i in 0..<n {
             var p: Point2
             if let s = start {
@@ -783,7 +801,7 @@ public final class MagneticLocalizer {
             }
             xs[i] = min(max(p.x, 0), field.widthCm)
             ys[i] = min(max(p.y, 0), field.heightCm)
-            let usePrior = !self.headingUnknown || Double(i) < Double(n) * min(max(priorFraction, 0), 1)
+            let usePrior = !self.headingUnknown || Double(i) < Double(n) * min(max(globalPriorFraction, 0), 1)
             bias[i] = usePrior ? rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
                                : (rng.uniform() * 2 - 1) * Double.pi
             scale[i] = 1 + rng.normal() * config.initialScaleSigma
@@ -848,6 +866,11 @@ public final class MagneticLocalizer {
     }
 
     public func declareLost() {
+        if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence = ColdMagneticSequence() }
+        if config.coldSequenceValidation {
+            resetGlobalSequenceSearch()
+            return
+        }
         if config.correlatedLikelihood != nil { resetResidualHistory() }
         pathSinceResetCm = 0
         searchPathCm = 0
@@ -859,6 +882,14 @@ public final class MagneticLocalizer {
         holdingAgainstFar = false
         lastGoodFix = nil
         sinceGoodCm = 0
+    }
+
+    private func resetGlobalSequenceSearch() {
+        reset(start: nil, headingUnknown: true)
+        weightUpdates = 0
+        magWeightFactors = (1, 1, 1, 1)
+        meanMotion = .zero
+        lastLogEvidence = 0
     }
 
     /// 运动来源换了（视觉里程计 ↔ 计步）：跟踪配置档换成对应的参数，粒子的航向偏差 / 步长比例按新来源的初始 1σ
@@ -1044,7 +1075,7 @@ public final class MagneticLocalizer {
     ///   可信度低时观测更新的权重按比例缩小，为 0 时这段读数完全不参与；位置预测不受影响。
     @discardableResult
     public func step(delta: Point2, feature: MagneticFeature?, trust: Double = 1,
-                     lateral: LateralObservation? = nil) -> MagneticEstimate {
+                     lateral: LateralObservation? = nil, magneticReadingFresh: Bool = true) -> MagneticEstimate {
         if stationaryFrozen {
             frozenBuffer.append((stationaryClockMs, delta))
             if frozenBuffer.count > 600 { frozenBuffer.removeFirst(frozenBuffer.count - 600) }
@@ -1074,11 +1105,20 @@ public final class MagneticLocalizer {
                         lastGoodFix = nil
                         sinceGoodCm = 0
                         globalFallbackCount += 1
+                        if config.coldSequenceValidation {
+                            resetGlobalSequenceSearch()
+                            return estimate()
+                        }
                     }
                 }
             }
         }
 
+        if (usesColdSequence || (coldSequenceDiagnostics && coldStart)) && !stationaryFrozen {
+            coldSequence.collectRanking = coldSequenceDiagnostics
+            let observation = magneticReadingFresh && trust.isFinite && trust >= 0.5 ? feature : nil
+            coldSequence.observe(delta: delta, feature: observation)
+        }
         travelledCm += dist
         if config.correlatedLikelihood != nil { residualDistanceCm += dist }
         sinceFixCm += dist
@@ -1525,7 +1565,9 @@ public final class MagneticLocalizer {
         if !hasConverged {
             if magOnlyColdStartSuppressed { convergedStreak = 0; return }
             let gated = coldStartGateActive
-            let pass = good && consistent && (!gated || coldGatePasses(e))
+            let pass = good && consistent && (!gated || coldGatePasses(e)) && (!usesColdSequence
+                || coldSequence.agrees(with: e.position, field: field, endpoints: mappedCells, walkable: walkable, rooms: roomGraph,
+                                       allowUnavailable: config.coldSequenceVeto))
             convergedStreak = pass ? convergedStreak + 1 : 0
             if convergedStreak >= (gated ? max(config.coldMinStreak, 1) : 3) {
                 hasConverged = true
@@ -1579,6 +1621,7 @@ public final class MagneticLocalizer {
 
     /// 自己判定丢了（置信度持续低）：退回没把握的状态；已知起点开始时保留最后一次可靠位置做局部找回。
     func loseTrack() {
+        if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence = ColdMagneticSequence() }
         if config.correlatedLikelihood != nil { resetResidualHistory() }
         searchPathCm = 0
         hasConverged = false
@@ -1586,6 +1629,7 @@ public final class MagneticLocalizer {
         lowStreak = 0
         holdingAgainstFar = false
         lostCount += 1
+        if config.coldSequenceValidation && !recoveringLocally { resetGlobalSequenceSearch() }
     }
 
     /// 测试用：每个粒子的航向偏差（rad）。
@@ -1628,10 +1672,13 @@ public final class MagneticLocalizer {
     /// 从零开始一轮后台搜索。观测更新的节拍对齐主滤波器（走过的路、攒的特征照抄），两边在同一时刻、同一段读数上更新
     private func spawnChallenger() {
         var c = config
+        c.coldSequenceValidation = false
+        c.coldSequenceVeto = false
         c.coldChallenger = false
         if let n = config.coldChallengerParticleCount { c.coldStartParticleCount = n }
         challengerSeed &+= 0x9E37_79B9_7F4A_7C15
         let ch = challenger ?? MagneticLocalizer(field: field, walkable: walkable, config: c, seed: challengerSeed)
+        ch.stableClusterTies = stableClusterTies
         ch.config = c
         ch.reset(start: nil, headingUnknown: true)
         ch.carryMode = carryMode
@@ -1808,7 +1855,8 @@ public final class MagneticLocalizer {
             ny[i] = p.y
             src[i] = -1
             anchor[i] = a
-            nb[i] = headingUnknown && config.uniformHeadingForInjection ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
+            let uniformYaw = headingUnknown && (config.uniformHeadingForInjection || (config.coldSequenceValidation && usesColdSequence))
+            nb[i] = uniformYaw ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
             ns[i] = 1 + rng.normal() * config.initialScaleSigma
             e0[i] = .nan; e1[i] = .nan; e2[i] = .nan
             o0[i] = .nan; o1[i] = .nan; o2[i] = .nan
@@ -1866,7 +1914,10 @@ public final class MagneticLocalizer {
                 sumX[k, default: 0] += w[i] * xs[i]
                 sumY[k, default: 0] += w[i] * ys[i]
             }
-            let top = mass.max(by: { $0.value < $1.value })!
+            let top = mass.max { lhs, rhs in
+                if stableClusterTies && lhs.value == rhs.value { return lhs.key > rhs.key }
+                return lhs.value < rhs.value
+            }!
             cx = sumX[top.key]! / top.value
             cy = sumY[top.key]! / top.value
         }

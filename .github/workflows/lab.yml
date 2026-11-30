@@ -99,6 +99,24 @@ jobs:
         if: steps.survey_qa_changes.outputs.replay == 'true' || (github.event_name == 'workflow_dispatch' && inputs.only == 'survey-qa')
         run: python3 -m unittest discover -s tools/tests -p test_survey_qa_replay.py -v
 
+      - uses: dorny/paths-filter@v3
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        id: cold_start_changes
+        with:
+          filters: |
+            replay:
+              - '.github/workflows/lab.yml'
+              - 'tools/lab/cold_start_replay.py'
+              - 'tools/tests/test_cold_start_replay.py'
+              - 'ios/HPASSKit/Sources/HPASSKit/Eval/SessionEvaluator.swift'
+              - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/MagneticLocalizer.swift'
+              - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/*Cold*.swift'
+              - 'ios/HPASSKit/Sources/hpass-eval/main.swift'
+
+      - name: Test cold-start metrics and replay
+        if: steps.cold_start_changes.outputs.replay == 'true' || (github.event_name == 'workflow_dispatch' && inputs.only == 'cold-start')
+        run: python3 -m unittest discover -s tools/tests -p test_cold_start_replay.py -v
+
       - uses: actions/cache@v4
         with:
           path: ios/HPASSKit/.build
@@ -156,6 +174,26 @@ jobs:
             cat "$RUNNER_TEMP/office-sequence.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Replay cold-start and loss recovery
+        if: steps.cold_start_changes.outputs.replay == 'true' || (github.event_name == 'workflow_dispatch' && inputs.only == 'cold-start')
+        run: |
+          set +e
+          python3 tools/lab/cold_start_replay.py --work "$WORK" \
+            --eval ios/HPASSKit/.build/release/hpass-eval --tier "$TIER" --out cold-start-replay.json \
+            --require-public --all-office-survey-folds --candidate-sequence 2 \
+            --office-corridor tools/lab/office-corridor-mask.geojson
+          status=$?
+          set -e
+          if [ -f cold-start-replay.json ]; then
+            {
+              echo '### Cold start, loss recovery and tracking'
+              echo '```json'
+              python3 -c 'import json; r=json.load(open("cold-start-replay.json")); [c.pop("attempts", None) for c in r["cohorts"]]; print(json.dumps(r, sort_keys=True))'
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
 
       - name: Run lab
         env:
@@ -216,6 +254,7 @@ jobs:
             lab-results.json
             lab-report.md
             lab-survey-qa.json
+            cold-start-replay.json
           retention-days: 90
 
       - name: Upload to dashboard
