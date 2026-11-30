@@ -8,7 +8,12 @@ final class InertialCoastTests: XCTestCase {
         return MagneticFeature(total: (v * v + h * h).squareRoot(), vertical: v, horizontal: h)
     }
 
-    private func room(hole: ClosedRange<Double> = 1000...2600) -> (MagneticFieldMap, WalkableMap) {
+    private func floor(_ left: Double = 0, _ right: Double = 6000) -> [Point2] {
+        [Point2(left, 100), Point2(right, 100), Point2(right, 500), Point2(left, 500)]
+    }
+
+    private func room(hole: ClosedRange<Double> = 1000...2600, category: String = "kitchen",
+                      openEntry: Bool = true) -> (MagneticFieldMap, WalkableMap) {
         let cells: [MagneticFeature?] = (0..<1440).map { i in
             let x = (Double(i % 120) + 0.5) * 50
             return hole.contains(x) ? nil : feature(x)
@@ -16,8 +21,13 @@ final class InertialCoastTests: XCTestCase {
         let sigma = MagneticFeature(total: 0.5, vertical: 0.5, horizontal: 0.5)
         let map = MagneticFieldMap(widthCm: 6000, heightCm: 600, cellCm: 50, cells: cells,
                                    sigmas: cells.map { $0 == nil ? nil : sigma })
-        let walk = WalkableMap(floor: [[Point2(0, 100), Point2(6000, 100), Point2(6000, 500), Point2(0, 500)]],
-                               obstacles: [], widthCm: 6000, heightCm: 600)
+        let units = [MapUnit(id: "west", category: "walkway", polygon: floor(0, 1000)),
+                     MapUnit(id: "hole", category: category, polygon: floor(1000, 2600)),
+                     MapUnit(id: "east", category: "walkway", polygon: floor(2600, 6000))]
+        let doors = (openEntry ? [1000.0, 2600.0] : [2600.0]).map {
+            MapRect(center: Point2($0, 300), width: 400, thickness: 10, rotationDeg: 90)
+        }
+        let walk = WalkableMap(units: units, doors: doors, walls: [], obstacles: [], widthCm: 6000, heightCm: 600)
         return (map, walk)
     }
 
@@ -35,6 +45,7 @@ final class InertialCoastTests: XCTestCase {
         c.magneticCorrelationCm = 0
         c.convergedMagWeight = 1
         c.observationSigmaFloorUT = 1
+        c.roomConstraints = true
         c.wallSlide = true
         return c
     }
@@ -52,45 +63,65 @@ final class InertialCoastTests: XCTestCase {
         XCTAssertFalse(estimate.inertialCoasting)
     }
 
-    func testNarrowGapKeepsKnownStartTrackingUnchanged() {
-        let (field, walkable) = room(hole: 1000...1100)
+    func testGapsOutsideUnsurveyedRoomsLeaveTrackingUnchanged() throws {
+        let (field, _) = room()
+        let noRoomGraph = WalkableMap(floor: [floor()], obstacles: [], widthCm: 6000, heightCm: 600)
+        var legacy = StoreMap(width: 6000, height: 600, shelves: [], crosses: [],
+                              others: [(shapeType: "MapDoor", x: 1000, y: 300, width: 400, height: 10, rotation: 90)])
+        legacy.floor = [floor(0, 1000), floor(1000, 2600), floor(2600, 6000)]
+        let fallbackRoomGraph = try XCTUnwrap(WalkableMap(roomsOf: legacy))
+        let (corridorField, corridorGap) = room(category: "walkway")
+        let (partialField, partiallyMappedRoom) = room(hole: 1100...2600)
+        let (narrowField, narrowGap) = room(hole: 1000...1100)
+        let fixtures = [(field, noRoomGraph, "no room graph"), (field, fallbackRoomGraph, "legacy floor labels"),
+                        (corridorField, corridorGap, "walkway unit"), (partialField, partiallyMappedRoom, "6.25% covered"),
+                        (narrowField, narrowGap, "narrow gap in a mapped room")]
         let withCoast = fixedMotion()
         var withoutCoast = withCoast
         withoutCoast.inertialCoast = false
-        let active = MagneticLocalizer(field: field, walkable: walkable, config: withCoast, seed: 7)
-        let reference = MagneticLocalizer(field: field, walkable: walkable, config: withoutCoast, seed: 7)
-        var truth = Point2(800, 300)
-        for l in [active, reference] { l.reset(start: truth, spreadCm: 0) }
-        var crossedGap = false
-        for _ in 0..<24 {
-            let delta = Point2(25, 0)
-            truth = truth + delta
-            let e = active.step(delta: delta, feature: feature(truth.x))
-            let expected = reference.step(delta: delta, feature: feature(truth.x))
-            crossedGap = crossedGap || field.sample(at: e.position) == nil
-            XCTAssertFalse(e.inertialCoasting)
-            XCTAssertEqual(e.updates, expected.updates)
-            XCTAssertEqual(e.position, expected.position)
-            XCTAssertEqual(e.converged, expected.converged)
+        for (mag, walkable, name) in fixtures {
+            let active = MagneticLocalizer(field: mag, walkable: walkable, config: withCoast, seed: 7)
+            let reference = MagneticLocalizer(field: mag, walkable: walkable, config: withoutCoast, seed: 7)
+            var truth = Point2(800, 300)
+            for l in [active, reference] { l.reset(start: truth, spreadCm: 0) }
+            var crossedGap = false
+            for _ in 0..<40 {
+                let delta = Point2(25, 0)
+                truth = truth + delta
+                let e = active.step(delta: delta, feature: feature(truth.x))
+                let expected = reference.step(delta: delta, feature: feature(truth.x))
+                crossedGap = crossedGap || mag.sample(at: e.position) == nil
+                XCTAssertFalse(e.inertialCoasting, name)
+                XCTAssertEqual(e.updates, expected.updates, name)
+                XCTAssertEqual(e.position, expected.position, name)
+                XCTAssertEqual(e.converged, expected.converged, name)
+                XCTAssertEqual(e.confidence, expected.confidence, name)
+                XCTAssertEqual(e.uncertaintyCm, expected.uncertaintyCm, name)
+            }
+            XCTAssertTrue(crossedGap, name)
         }
-        XCTAssertTrue(crossedGap)
     }
 
-    func testMappedParticleSupportPreventsCoastEvenIfReportIsInHole() {
-        let (field, walkable) = room()
+    func testNearlyEmptyRoomStartsCoastingWithMappedParticleTail() {
+        let (field, walkable) = room(hole: 1050...2600, category: "room") // one of 32 native columns mapped
         var c = fixedMotion()
         c.resampleThreshold = 0
         let loc = MagneticLocalizer(field: field, walkable: walkable, config: c, seed: 7)
         loc.reset(start: Point2(1300, 300), spreadCm: 0)
         loc.moveParticlesForTesting(fraction: 0.2, to: Point2(2800, 300), spreadCm: 0)
-        var e = loc.estimate()
-        for _ in 0..<24 {
-            let prior = e.updates
-            e = loc.step(delta: Point2(50, 0), feature: feature(2800))
-            XCTAssertNil(field.sample(at: e.position))
-            XCTAssertFalse(e.inertialCoasting)
-            XCTAssertEqual(e.updates, prior + 1)
-        }
+        let e = loc.step(delta: Point2(25, 0), feature: feature(2800))
+        XCTAssertNil(field.sample(at: e.position))
+        XCTAssertTrue(e.inertialCoasting)
+        XCTAssertEqual(e.updates, 0)
+    }
+
+    func testClosedBoundaryDoesNotEnterUnsurveyedRoom() {
+        let (field, walkable) = room(openEntry: false)
+        let loc = MagneticLocalizer(field: field, walkable: walkable, config: fixedMotion(), seed: 7)
+        loc.reset(start: Point2(900, 300), spreadCm: 0)
+        let e = loc.step(delta: Point2(250, 0), feature: nil)
+        XCTAssertFalse(e.inertialCoasting)
+        XCTAssertEqual(e.position.x, 900, accuracy: 0.001)
     }
 
     func testTenMetersWithoutCoverageKeepsTrackingAndSlidesAlongWall() {
@@ -101,9 +132,7 @@ final class InertialCoastTests: XCTestCase {
         let loc = MagneticLocalizer(field: field, walkable: walkable, config: c, seed: 7)
         loc.reset(start: Point2(800, 300), spreadCm: 0)
         var e = loc.step(delta: Point2(250, 0), feature: nil)
-        XCTAssertFalse(e.inertialCoasting, "跨过覆盖边界的整步不算已在空洞里走过")
-        for _ in 0..<8 { e = loc.step(delta: Point2(25, 0), feature: nil) }
-        XCTAssertTrue(e.inertialCoasting)
+        XCTAssertTrue(e.inertialCoasting, "按房间入口判断，不再等待走满 2 m")
         let entry = e
         let misleading = feature(4400) // 有读数，但不是可用于此处定位的地图观测
         for _ in 0..<48 {

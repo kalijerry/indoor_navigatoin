@@ -187,7 +187,7 @@ public struct MagneticConfig {
     public var coverageGatedMagWeight = false
     /// 估计点落在没有磁场数据的格子上时置信度归零（于是持续几次就判丢）。跟踪时关掉：没采过的地方本来就该纯推算。
     public var zeroConfidenceOffMap = true
-    /// 已有可信起点的跟踪：地磁断档时按惯导和几何续航，回到覆盖区后只在附近重新锚定。
+    /// 已有可信起点的跟踪：进入基本未采磁的显式房间时按惯导和几何续航，之后只在附近重新锚定。
     public var inertialCoast = false
     /// 原来的簇权重占比低于 `keepClusterMinMass` 时立刻切换——只在新簇离得近（≤ 2 × `jumpGateCm`）时这样做；
     /// 远处的簇照样要连续 `jumpConfirmUpdates` 次确认，确认期间原来的簇权重低也不算「走向丢失」
@@ -567,9 +567,8 @@ public final class MagneticLocalizer {
     /// 当前认定的位置（簇中心）。跳到远处另一个簇需要连续确认。
     private var committed: Point2?
     private var lastTrackedPosition: Point2?
-    private static let coastEntryCm = 200.0
+    private var unsurveyedCoastRooms: Set<Int>?
     private static let coastMaxMappedShare = 0.02
-    private var unsupportedTravelCm = 0.0
     private var coastDistanceCm: Double?
     private var coastHasCoverage = false
     private var coastConfirmUpdates = 0
@@ -748,6 +747,7 @@ public final class MagneticLocalizer {
     /// 后台挑战者一起换。
     public func replaceGeometry(walkable w: WalkableMap?, raycaster rc: ShelfRaycaster?) {
         walkable = w
+        unsurveyedCoastRooms = nil
         raycaster = rc
         clearWallStall()
         mappedCells = Self.mappedCells(field: field, walkable: w)
@@ -1262,7 +1262,6 @@ public final class MagneticLocalizer {
 
     private func clearInertialCoast() {
         if coastDistanceCm != nil { clearMagneticWindow() }
-        unsupportedTravelCm = 0
         coastDistanceCm = nil
         coastHasCoverage = false
         coastConfirmUpdates = 0
@@ -1284,13 +1283,11 @@ public final class MagneticLocalizer {
 
     private func advanceInertialCoast(dist: Double) {
         guard config.inertialCoast, trackingAnchored, hasConverged,
+              let rooms = roomGraph, rooms.hasExplicitUnits,
               let start = lastTrackedPosition ?? committed else { clearInertialCoast(); return }
         guard dist > 0 || coastDistanceCm != nil else { return }
         let proposed = dist > 0 ? start + meanMotion : start
-        if coastDistanceCm == nil && field.sample(at: proposed) != nil {
-            unsupportedTravelCm = 0
-            return
-        }
+        if coastDistanceCm == nil, unsurveyedCoastRooms?.isEmpty == true { return }
         let p: Point2
         if coastSegmentIsClear(from: start, to: proposed) {
             p = proposed
@@ -1301,12 +1298,13 @@ public final class MagneticLocalizer {
             p = start
         }
         if coastDistanceCm == nil {
-            // 短缝、均值落在空格或短暂越界都不接管 #100 的跟踪。只累计实际走进空洞后的位移。
-            guard field.contains(start), field.contains(p), field.sample(at: p) == nil,
-                  !hasMeaningfulMappedWeight() else { unsupportedTravelCm = 0; return }
-            unsupportedTravelCm = field.sample(at: start) == nil ? unsupportedTravelCm + (p - start).length : 0
-            guard unsupportedTravelCm >= Self.coastEntryCm else { return }
-            coastDistanceCm = unsupportedTravelCm
+            // 单个缺格不能接管跟踪。报告轨迹实际走入基本未采磁的房间才开始续航；
+            // 门口仍在有图的尾部粒子不阻止进入，它们的权重只用于决定何时恢复观测。
+            guard p != start, field.contains(start), field.sample(at: p) == nil,
+                  let room = rooms.roomIndex(at: p), pointInPolygon(p, rooms.rooms[room].polygon) else { return }
+            if unsurveyedCoastRooms == nil { unsurveyedCoastRooms = rooms.unsurveyedRoomIndices(in: field) }
+            guard unsurveyedCoastRooms?.contains(room) == true else { return }
+            coastDistanceCm = (p - start).length
             lowStreak = 0
             switchStreak = 0
             holdingAgainstFar = false
