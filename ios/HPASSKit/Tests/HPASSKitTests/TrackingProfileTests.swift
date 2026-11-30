@@ -341,6 +341,7 @@ final class TrackingProfileTests: XCTestCase {
         let p = MagneticConfig.liveColdStart(visualOdometry: false)
         for c in [v, p] {
             XCTAssertFalse(c.magOnlyColdStartReports)
+            XCTAssertFalse(c.compassFreeHeading)
             XCTAssertTrue(c.hybridOffset)
             XCTAssertEqual(c.initialHeadingBiasSigmaDeg, 30)
             XCTAssertNil(c.trackingOdometry)
@@ -368,6 +369,7 @@ final class TrackingProfileTests: XCTestCase {
     func testLiveColdStartSmallVenueReportsMagOnly() {
         let office = MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 231)
         XCTAssertTrue(office.magOnlyColdStartReports)
+        XCTAssertTrue(office.compassFreeHeading)
         XCTAssertTrue(MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 1000).magOnlyColdStartReports)
         XCTAssertFalse(MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 4613).magOnlyColdStartReports)
         XCTAssertFalse(MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: nil).magOnlyColdStartReports)
@@ -381,6 +383,37 @@ final class TrackingProfileTests: XCTestCase {
         let l = MagneticLocalizer(field: world(), config: office, seed: 5)
         l.reset(start: nil, headingUnknown: true)
         XCTAssertFalse(l.magOnlyColdStartSuppressed)
+    }
+
+    func testCompassFreeHeadingUsesTheSameMapGateInLiveProfilesAndOracleReplay() {
+        let cases: [(Double?, Bool)] = [(nil, false), (0, false), (240, true), (1000, true), (1001, false)]
+        for (area, enabled) in cases {
+            for odometry in [OdometrySource.pdr, .vio] {
+                let cold = MagneticConfig.liveColdStart(visualOdometry: odometry == .vio, mapAreaM2: area)
+                let tracking = MagneticConfig.tracking(odometry: odometry, mapAreaM2: area)
+                XCTAssertEqual(cold.compassFreeHeading, enabled)
+                XCTAssertEqual(tracking.compassFreeHeading, enabled)
+                XCTAssertEqual(SessionEvaluator.oracleTrackingConfig(odometry: odometry, mapAreaM2: area).compassFreeHeading,
+                               tracking.compassFreeHeading)
+            }
+        }
+        let legacy = SessionEvaluator.oracleTrackingConfig(odometry: .pdr, mapAreaM2: 240) { $0.compassFreeHeading = false }
+        XCTAssertFalse(legacy.compassFreeHeading)
+    }
+
+    func testSmallMapColdStartIgnoresCompassPriorFractionUnlessKilled() {
+        var config = MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 240)
+        config.coldStartParticleCount = 2000
+        func histogram(_ cfg: MagneticConfig, prior: Double) -> [Double] {
+            let loc = MagneticLocalizer(field: world(), config: cfg, seed: 13)
+            loc.reset(start: nil, headingUnknown: true, priorFraction: prior)
+            return loc.headingBiasHistogram()
+        }
+        let uniform = histogram(config, prior: 0)
+        XCTAssertEqual(histogram(config, prior: 0.5), uniform)
+        config.compassFreeHeading = false
+        let legacy = histogram(config, prior: 0.5)
+        XCTAssertGreaterThan(legacy[5] + legacy[6], uniform[5] + uniform[6] + 0.15)
     }
 
     /// 小场地的冷启动搜索更强（SmallMapColdStart）：粒子更多、定到之后后台挑战者接着搜；大场地 / 面积不知道时照旧。

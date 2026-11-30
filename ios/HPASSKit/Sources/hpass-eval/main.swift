@@ -31,8 +31,9 @@ import HPASSKit
 //                                 学一遍 K（这段路当时若是开着摄像头增强定位，App 会学到的；App 测绘时不学 K），带给下一个会话。合成位姿（公开数据集）别用
 //   --posterior-k                 对照：按原来的做法把粒子步长比例后验写进 K（StepScaleCalibrator.learnFromPosterior）
 //   --step-scale x                诊断：惯导步长整体乘 x（FusionConfig.stepLengthScale）
-//   --odo-out odo.csv             诊断：每个运动节拍一行纯推算位置（pdr-imu：惯导输出；poses：只转了方向的位姿）+ 参考 + 估计
-//                                 + 粒子步长比例的加权中位数 / 标准差 + 生效的步长 K
+//   --odo-out odo.csv             诊断：纯推算 + 参考 + 估计 + 粒子步长比例及步长 K；
+//                                 有粒子预测时附航向散布和触墙提案计数
+//   --no-compass-free-heading     对照实验：关闭小地图无罗盘产品档，允许使用旧档罗盘
 //   --fill-radius cm / --gp-length cm / --fill gp|idw   磁场图补空格的试验开关（默认 = 产品设置 150 / 100 / gp）
 //   --no-tracking-calibration / --tracking-temperature T   跟踪似然的地图标定：不标定（老地图）/ 直接给温度（默认建图会话两折交叉验证标定）
 //   --correlated-likelihood       试验性的 Bz / Bh 相关残差似然。默认关闭。噪声参数未按场地拟合：
@@ -356,11 +357,16 @@ do {
     }
     let shArg = arg("--start-heading") ?? "truth"
     guard let startHeading = SessionEvaluator.StartHeading(rawValue: shArg) else { print("--start-heading 只能是 truth 或 unknown"); exit(2) }
-    // 冷启动罗盘：和 App 一样，地图有朝向（房间图由云端建图按 MapBearingEstimator.estimateDeclination 估，商场图 --bearing / 建图估）
-    // 时惯导开罗盘、一半粒子信罗盘方向。这里从建图会话现估；--no-cold-compass = 老行为（整圆猜朝向）
-    let trackCompass = CommandLine.arguments.contains("--track-compass")
+    // 只有旧档才从建图会话估罗盘方位；--no-cold-compass 可单独禁止旧档的罗盘。
+    let disableCompassFreeHeading = cli.contains("--no-compass-free-heading")
+    let oracleStart = cli.contains("--oracle-start")
+    let compassFreeProfile = !disableCompassFreeHeading && (!useWiFi || oracleStart)
+        && MagneticConfig.magOnlyColdStartAllowed(mapAreaM2: map.width * map.height / 10_000)
+    let trackCompass = cli.contains("--track-compass")
     SessionEvaluator.oracleStartSpreadCm = arg("--start-spread").flatMap(Double.init)
-    if !blindTrack, motion == .pdrIMU, map.crosses.isEmpty, trackCompass || !CommandLine.arguments.contains("--oracle-start"), !CommandLine.arguments.contains("--no-cold-compass") {
+    if motion == .pdrIMU, compassFreeProfile {
+        print("航向：小场地无罗盘产品档（IMU 陀螺相对航向）")
+    } else if !blindTrack, motion == .pdrIMU, map.crosses.isEmpty, trackCompass || !oracleStart, !cli.contains("--no-cold-compass") {
         var ests: [(deg: Double, devDeg: Double, n: Int)] = []
         for d in build {
             guard let s = try? SurveySessionLoader.load(d, mapOriginOffsetCm: map.originOffsetCm) else { continue }
@@ -381,13 +387,13 @@ do {
     if motion == .pdrIMU { print("运动来源：真实 IMU 计步推算（FusionEngine）" + (CommandLine.arguments.contains("--oracle-start") ? "，起步朝向 \(startHeading.rawValue)" : "")) }
     // --track-out：每个运动节拍一行（会话、第几次、时刻、估计、是否有把握、不确定度、参考），给 tools/lab/office_metrics.py
     let trackOut = arg("--track-out")
-    // --odo-out：诊断用，--motion pdr-imu 时每个运动节拍一行纯推算位置（惯导引擎输出）+ 参考 + 滤波估计
+    // --odo-out：诊断用，每个运动节拍的纯推算 + 参考 + 滤波估计；仅真正预测的节拍附航向/触墙诊断。
     let odoOut = arg("--odo-out")
     // --diag-out：诊断用，每个运动节拍一行估计 + 参考 + 置信度 + 粒子散布 / 航向散布 / 步长比例（每拍多扫一遍粒子，只给诊断）
     let diagOut = arg("--diag-out")
     if diagOut != nil { SessionEvaluator.trackDiagnostics = true }
     var diagLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,confidence,spread_cm,heading_spread_deg,scale_median,scale_sigma,odo_x,odo_y,heading_hist,spread_est_cm,mean_x,mean_y"]
-    var odoLines = ["session,run,t_ms,odo_x,odo_y,ref_x,ref_y,est_x,est_y,converged,unc_cm,scale_med,scale_sigma,step_k,jump_reason"]
+    var odoLines = ["session,run,t_ms,odo_x,odo_y,ref_x,ref_y,est_x,est_y,converged,unc_cm,scale_med,scale_sigma,step_k,jump_reason,heading_spread_deg,wall_hits,wall_trials"]
     let retrievalColumns = sequenceRetrievalDiagnostics
         ? ",sequence_endpoint_count,sequence_retrieval_status,sequence_retrieval_method,sequence_search_index,sequence_search_poses,sequence_search_elapsed_ms" : ""
     var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset,sequence_candidates,sequence_handoff"
@@ -441,6 +447,7 @@ do {
                 if CommandLine.arguments.contains("--adaptive") { cfg.adaptiveMagWeight = true }
                 if CommandLine.arguments.contains("--wall-slide") { cfg.wallSlide = true }
                 if useRooms { cfg.roomConstraints = true; cfg.reportRoom = true }
+                if disableCompassFreeHeading { cfg.compassFreeHeading = false }
                 // 似然标定的试验开关（默认不给 = 用配置档里的值）
                 if let v = arg("--obs-sigma-floor").flatMap(Double.init) { cfg.observationSigmaFloorUT = v }
                 if let v = arg("--mag-corr-cm").flatMap(Double.init) { cfg.magneticCorrelationCm = v }
@@ -494,7 +501,7 @@ do {
                 if let v = arg("--challenger-bf").flatMap(Double.init) { cfg.coldChallengerLogBayesFactor = v }
                 if let v = arg("--challenger-particles").flatMap(Int.init) { cfg.coldChallengerParticleCount = v }
             }, seed: UInt64(k + 1), refTagPositions: refTags,
-                                                  oracleStart: CommandLine.arguments.contains("--oracle-start"),
+                                                  oracleStart: oracleStart,
                                                   odometry: odometry,
                                                   // 冷启动收敛门：只在冷启动、还没用过蓝牙先验时起作用；--oracle-start 的跟踪从不用
                                                   coldStartGate: CommandLine.arguments.contains("--cold-gate"),
@@ -502,6 +509,7 @@ do {
                                                   carryMotion: carryMotion, stationaryFreeze: stationaryFreeze,
                                                   stepLengthScale: fixedStepScale, learnedStepScales: kIn,
                                                   scaleDiagnostics: odoOut != nil,
+                                                  motionDiagnostics: odoOut != nil,
                                                   posteriorStepScale: CommandLine.arguments.contains("--posterior-k"),
                                                   noReference: noReference,
                                                   blindTrack: blindTrack, resetAtMs: resetAtMs,
@@ -528,9 +536,12 @@ do {
                     let scaleFields = [p.scaleMedian, p.scaleSigma, p.stepK]
                         .map { $0.map { String(format: "%.4f", $0) } ?? "" }.joined(separator: ",")
                     let jumpReason = p.positionChange?.rawValue ?? ""
+                    let motionFields = [p.wallTrials == nil ? "" : f1(p.headingSpreadDeg),
+                                        p.wallHits.map { String($0) } ?? "", p.wallTrials.map { String($0) } ?? ""]
+                        .joined(separator: ",")
                     odoLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(o.x)),\(f1(o.y)),\(f1(reference?.x)),\(f1(reference?.y)),"
                                     + "\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),"
-                                     + "\(scaleFields),\(jumpReason)")
+                                    + "\(scaleFields),\(jumpReason),\(motionFields)")
                 }
                 func coordinate(_ v: Double?) -> String {
                     if blindTrack { return v.flatMap { $0.isFinite ? String($0) : nil } ?? "" }

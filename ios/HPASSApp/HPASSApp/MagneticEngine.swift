@@ -226,6 +226,14 @@ final class MagneticEngine: ObservableObject {
     @Published private(set) var uncertaintyCm: Double = 0
     /// 用磁罗盘持续修正航向。钢货架附近罗盘常偏，默认关，只靠陀螺。
     @Published var useCompassHeading = false
+    /// 无罗盘航向由 HPASSKit 小场地产品档决定；本机设置只能关闭。
+    var usesCompassFreeHeading: Bool {
+        MagMapStore.shared.field != nil && MagneticConfig.magOnlyColdStartAllowed(mapAreaM2: Self.mapAreaM2)
+            && !compassFreeHeadingKilled
+    }
+    private var compassFreeHeadingKilled: Bool {
+        (UserDefaults.standard.object(forKey: "compassFreeHeading") as? Bool) == false
+    }
     /// 有磁场地图时，用地磁粒子滤波纠偏。默认打开（没有磁场图时自然不生效）。
     @Published var useMagCorrection = true
     /// 「视觉增强」（设置里，默认关）：终端用户定位不需要摄像头，任何携带方式都只靠计步 + 地磁 + 地图。
@@ -566,7 +574,7 @@ final class MagneticEngine: ObservableObject {
         BackgroundKeeper.shared.begin("实时定位")
         startARGate()
         if reviewMode { arGateTick() }          // 复核：马上开摄像头，不等姿态
-        AppLog.i("地磁", "实时定位：打开传感器，视觉增强 \(cameraAllowed ? "开（竖持时才开摄像头）" : "关（不用摄像头）")，深度 \(depthMode.title)，罗盘修正 \(useCompassHeading ? "开" : "关")，地磁纠偏 \(useMagCorrection ? "开" : "关")")
+        AppLog.i("地磁", "实时定位：打开传感器，视觉增强 \(cameraAllowed ? "开（竖持时才开摄像头）" : "关（不用摄像头）")，深度 \(depthMode.title)，罗盘修正 \(!usesCompassFreeHeading && useCompassHeading ? "开" : "关")，地磁纠偏 \(useMagCorrection ? "开" : "关")")
         startBLE()
         loadMonitor()
     }
@@ -771,17 +779,18 @@ final class MagneticEngine: ObservableObject {
         recordUIPosition(tMs: Fmt.nowMs(), converged: false)
         trail = []
         fixClassifier.reset()
-        AppLog.i("地磁", "自动定位：冷启动，运动 计步，" + (MagneticConfig.magOnlyColdStartAllowed(mapAreaM2: Self.mapAreaM2) ? "小场地只靠地磁也报，" : "") + "地图朝向 " + (store.mapUpBearingDeg.map { "\(Int($0))°（一半粒子按罗盘，一半全方向）" } ?? "未设置（全方向猜）"))
+        let headingSource = usesCompassFreeHeading ? "陀螺相对航向，粒子全方向搜索"
+            : (store.mapUpBearingDeg.map { "地图朝向 \(Int($0))°（一半粒子按罗盘，一半全方向）" } ?? "地图朝向未设置（全方向猜）")
+        AppLog.i("地磁", "自动定位：冷启动，运动 计步，" + (MagneticConfig.magOnlyColdStartAllowed(mapAreaM2: Self.mapAreaM2) ? "小场地只靠地磁也报，" : "") + headingSource)
     }
 
-    /// 冷启动的惯导 + 粒子：有地图朝向时用罗盘给一个大致方向，一半粒子信它、一半全方向；
-    /// 没有地图朝向时只用陀螺给相对方向，粒子全方向猜。
+    /// 冷启动默认没有绝对航向。只有回退到旧档、且有地图朝向时才使用罗盘先验。
     private func makeColdStart(field: MagneticFieldMap) -> (FusionEngine, MagneticLocalizer) {
         let store = MagMapStore.shared
         let center = Point2(store.widthCm / 2, store.heightCm / 2)
         let fusion: FusionEngine
         var prior = 0.0
-        if let decl = store.declinationDeg {
+        if !usesCompassFreeHeading, let decl = store.declinationDeg {
             fusion = makeFusion(at: center, heading: nil, declinationDeg: decl, compass: true)
             prior = 0.5
         } else {
@@ -818,8 +827,10 @@ final class MagneticEngine: ObservableObject {
         // 和离线评估（SessionEvaluator .pdrIMU、hpass-eval --motion pdr-imu）同一份配置（HPASSKit FusionEngine.live）：
         // 有场地通道时惯导位置被限制在通道里，罗盘按页面开关（冷启动显式指定）
         // 有磁场图时惯导只当增量送粒子滤波：不加通道约束（冷启动的绝对位置 / 航向是随便给的，投影会剪掉增量；粒子滤波自己有墙）
-        return FusionEngine.live(corridors: store.field == nil ? store.crosses : [], start: p, headingRad: heading,
-                                 compass: compass ?? useCompassHeading, stepLengthScale: stepScale,
+        let relative = usesCompassFreeHeading
+        return FusionEngine.live(corridors: store.field == nil ? store.crosses : [], start: p,
+                                 headingRad: relative ? (heading ?? 0) : heading,
+                                 compass: !relative && (compass ?? useCompassHeading), stepLengthScale: stepScale,
                                  declinationDeg: declinationDeg ?? store.declinationDeg,
                                  carryMotion: Self.carryMotionEnabled)
     }
@@ -833,7 +844,7 @@ final class MagneticEngine: ObservableObject {
             // 这里只是初值：每一步按实际在推粒子的来源 loc.setOdometry(.vio / .pdr)（视觉里程计没对齐、跟丢、
             // 启动失败时是计步在推，要用计步那套参数）
             // 终端用户定位永远是计步在推粒子（摄像头只是可选的位置观测），用计步那套参数
-            cfg = MagneticConfig.tracking(odometry: .pdr, headingKnown: !headingUnknown)
+            cfg = MagneticConfig.tracking(odometry: .pdr, headingKnown: !headingUnknown, mapAreaM2: Self.mapAreaM2)
         } else {
             // 冷启动配置档（HPASSKit MagneticConfig.liveColdStart，评估的冷启动同一套）：
             // 大场地只靠地磁不报位置，等蓝牙 / 贴近标签 / 货架标识牌给出外部先验，或用户指起点；
@@ -841,6 +852,7 @@ final class MagneticEngine: ObservableObject {
             cfg = MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: Self.mapAreaM2)
         }
         cfg.lateralWeight = depthMode == .fuse ? 1 : 0
+        if compassFreeHeadingKilled { cfg.compassFreeHeading = false }
         cfg.carryModeAdaptive = Self.carryMotionEnabled
         let walk = MagMapStore.shared.walkableMap()
         if walk?.rooms != nil {
@@ -1299,6 +1311,7 @@ final class MagneticEngine: ObservableObject {
             // 蓝牙扫描只在前台（没有服务 UUID 过滤，iOS 后台不回报）；锁屏后的冷启动拿不到蓝牙先验
             "ble_background": false,
             "carry_motion": Self.carryMotionEnabled,
+            "compass_free_heading": usesCompassFreeHeading,
             "room_constraints": MagMapStore.shared.walkableMap()?.rooms != nil,
             "mag_pollution": queue.sync { pipe.magBias.polluted },
             "battery_start": Double(liveStartBattery), "thermal_start": liveStartThermal,

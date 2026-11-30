@@ -57,7 +57,9 @@ final class ColdToTrackingTests: XCTestCase {
         let cold = office(switching: true)
         var s = cold
         s.applyTrackingStrategy()
-        let t = MagneticConfig.tracking(odometry: .pdr)
+        let t = MagneticConfig.tracking(odometry: .pdr, mapAreaM2: 240)
+        XCTAssertTrue(t.compassFreeHeading)
+        XCTAssertEqual(s.compassFreeHeading, t.compassFreeHeading)
         XCTAssertEqual(s.zeroConfidenceOffMap, t.zeroConfidenceOffMap)
         XCTAssertEqual(s.localRecovery, t.localRecovery)
         XCTAssertEqual(s.localRecoveryGlobalAfterCm, t.localRecoveryGlobalAfterCm)
@@ -121,11 +123,13 @@ final class ColdToTrackingTests: XCTestCase {
         }
         XCTAssertTrue(loc.trackingAfterCold)
         XCTAssertFalse(loc.config.zeroConfidenceOffMap)
+        XCTAssertTrue(loc.config.compassFreeHeading)
         XCTAssertTrue(loc.challengerActive)
         loc.declareLost()
         XCTAssertFalse(loc.trackingAfterCold)
         XCTAssertTrue(loc.config.zeroConfidenceOffMap)
         XCTAssertFalse(loc.config.localRecovery)
         XCTAssertTrue(loc.config.trackingAfterColdConvergence)
+        XCTAssertTrue(loc.config.compassFreeHeading)
     }
 }

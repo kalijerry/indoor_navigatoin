@@ -154,12 +154,27 @@ def published_ui_summary(sessions):
 
 def aggregate(path, expected):
     tracks = {}
+    heading_spread = []
+    wall_hits = wall_trials = 0
     with path.open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
         has_jump_reasons = "jump_reason" in (reader.fieldnames or ())
         for row in reader:
             if row["ref_x"] or row["ref_y"]:
                 raise ReplayError("Unexpected reference data in no-reference replay.")
+            if value := row.get("heading_spread_deg"):
+                spread = float(value)
+                if math.isfinite(spread) and spread >= 0:
+                    heading_spread.append(spread)
+            hits, trials = row.get("wall_hits"), row.get("wall_trials")
+            if hits or trials:
+                if not hits or not trials:
+                    raise ReplayError("Invalid replay wall-hit counts.")
+                hits, trials = int(hits), int(trials)
+                if not 0 <= hits <= trials or trials == 0:
+                    raise ReplayError("Invalid replay wall-hit counts.")
+                wall_hits += hits
+                wall_trials += trials
             key = (row["session"], int(row["run"]))
             pdr = (float(row["odo_x"]), float(row["odo_y"]))
             shown = (float(row["est_x"]), float(row["est_y"])) if row["converged"] == "1" else None
@@ -195,8 +210,13 @@ def aggregate(path, expected):
                 gap_jumps += j > i + 1
             fused_cm += distance
             paired_pdr_cm += sum(math.dist(odometry[k], odometry[k + 1]) for k in range(i, j))
+    heading_spread.sort()
     return {"jumps_gt_3m": sum(jumps.values()), "jump_reasons": dict(jumps),
             "jump_reasons_available": has_jump_reasons, "jumps_after_reporting_gap": gap_jumps,
+            "median_heading_spread_deg": statistics.median(heading_spread) if heading_spread else None,
+            "p90_heading_spread_deg": heading_spread[round(0.9 * (len(heading_spread) - 1))] if heading_spread else None,
+            "heading_spread_samples": len(heading_spread),
+            "wall_hits": wall_hits if wall_trials else None, "wall_trials": wall_trials if wall_trials else None,
             "fused_m": round(fused_cm / 100, 2),
             "pdr_matched_m": round(paired_pdr_cm / 100, 2), "pdr_all_m": round(all_pdr_cm / 100, 2),
             "fused_pdr_ratio": round(fused_cm / paired_pdr_cm, 3) if paired_pdr_cm else None,
@@ -245,6 +265,16 @@ def markdown(result):
             else:
                 reasons = f'unavailable (older evaluator): {m["jumps_gt_3m"]}'
             lines.append(f'| {name.title()} | {reasons or "none"} | {m["jumps_after_reporting_gap"]} |')
+        lines.extend(["", "| Revision | Particle heading spread p50 / p90 (°) | Wall / boundary hits per particle proposal |",
+                      "|---|---:|---:|"])
+        for name in ("baseline", "candidate"):
+            m = result[prefix + name]
+            spread = m["median_heading_spread_deg"]
+            heading = "unavailable" if spread is None else (
+                f'{spread:.1f} / {m["p90_heading_spread_deg"]:.1f} (n={m["heading_spread_samples"]})')
+            hits, trials = m["wall_hits"], m["wall_trials"]
+            wall = "unavailable" if trials is None else f"{hits:,} / {trials:,} ({hits / trials:.1%})"
+            lines.append(f"| {name.title()} | {heading} | {wall} |")
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '

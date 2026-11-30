@@ -195,9 +195,9 @@ public enum SessionEvaluator {
     /// 已知起点（`oracleStart`）跟踪用的配置：产品的跟踪配置档 + 命令行覆盖。冷启动收敛门只属于冷启动，
     /// 这里总是关掉（就算命令行的覆盖打开了它）。
     /// - headingKnown: 起点朝向已知（跟踪档的航向偏差按 10° 级先验撒）；false = 整圆（口袋 / 包里起步，手机-行走夹角未知）
-    public static func oracleTrackingConfig(odometry: OdometrySource, headingKnown: Bool = true,
+    public static func oracleTrackingConfig(odometry: OdometrySource, headingKnown: Bool = true, mapAreaM2: Double? = nil,
                                             configure: ((inout MagneticConfig) -> Void)? = nil) -> MagneticConfig {
-        var cfg = MagneticConfig.tracking(odometry: odometry, headingKnown: headingKnown)
+        var cfg = MagneticConfig.tracking(odometry: odometry, headingKnown: headingKnown, mapAreaM2: mapAreaM2)
         configure?(&cfg)
         cfg.clearColdStartGate()
         return cfg
@@ -257,6 +257,9 @@ public enum SessionEvaluator {
         /// 航向偏差的圆周标准差（度）、步长比例的加权中位数 / 标准差
         public var spreadCm: Double? = nil
         public var headingSpreadDeg: Double? = nil
+        /// Motion diagnostics for this particle prediction; nil on ticks without one.
+        public var wallHits: Int? = nil
+        public var wallTrials: Int? = nil
         public var scaleMedian: Double? = nil
         public var scaleSigma: Double? = nil
         /// 航向偏差的加权直方图（12 格，−180°…180°）
@@ -272,7 +275,7 @@ public enum SessionEvaluator {
     /// 逐点轨迹里带上粒子散布等诊断量（hpass-eval --diag-out）。默认关：每拍要多扫一遍粒子
     nonisolated(unsafe) public static var trackDiagnostics = false
     /// 冷启动（真实计步）用罗盘：地图 +y 轴的罗盘方位（°，见 `MapBearingEstimator.estimateDeclination`）。
-    /// App 地图有朝向时冷启动就这样：惯导开罗盘、一半粒子信罗盘方向、一半整圆（MagneticEngine.makeColdStart）。nil = 不用
+    /// 仅旧档才用：惯导开罗盘、一半粒子信罗盘方向、一半整圆（MagneticEngine.makeColdStart）。nil = 不用
     nonisolated(unsafe) public static var coldCompassDeclinationDeg: Double?
     /// 已知起点跟踪时也开罗盘（实验，hpass-eval --track-compass）：惯导按这个地图 +y 罗盘方位慢慢往罗盘拉。nil = 不用
     nonisolated(unsafe) public static var trackCompassDeclinationDeg: Double?
@@ -366,7 +369,7 @@ public enum SessionEvaluator {
                                 startHeading: StartHeading = .truth,
                                 carryMotion: Bool = false, stationaryFreeze: Bool = false,
                                 stepLengthScale: Double = 1, learnedStepScales: [CarryMode: Double] = [:],
-                                scaleDiagnostics: Bool = false, posteriorStepScale: Bool = false,
+                                scaleDiagnostics: Bool = false, motionDiagnostics: Bool = false, posteriorStepScale: Bool = false,
                                 noReference: Bool = false, blindTrack: Bool = false, resetAtMs: Int64? = nil, recoveryWarmStart: Bool = false,
                                 sequenceRetrievalDiagnostics: Bool = false,
                                 sequenceAuditMinimumDistanceCm: Double = 0,
@@ -402,11 +405,13 @@ public enum SessionEvaluator {
             return t - ref[lo].tMs > 300 ? nil : ref[lo].p  // 参考点比查询时刻旧 300 ms 以上就不算
         }
         let pdr = motion == .pdrIMU
+        let mapAreaM2 = map.width * map.height / 10_000
         // 冷启动配置档按地图外框面积取（和 App 实时定位页一样：小场地的搜索更强，见 SmallMapColdStart）；
         // 已知起点下面马上换成跟踪档，不传（不多撒一遍冷启动粒子，随机数序列和原来一样）
         let sh = ShadowLocalizer(field: field, walkable: walkable, useRawMag: blindTrack || !s.raw.isEmpty, configure: configure, seed: seed,
                                 coldStartGate: coldStartGate, visualOdometry: !pdr,
-                                mapAreaM2: oracleStart || recoveryWarmStart ? nil : map.width * map.height / 10_000)
+                                mapAreaM2: oracleStart || recoveryWarmStart ? nil : mapAreaM2)
+        sh.localizer.captureWallHits = motionDiagnostics
         // Dictionary iteration order cannot decide among equal-mass modes in paired blind replays.
         sh.localizer.stableClusterTies = blindTrack
         if blindTrack {
@@ -421,9 +426,9 @@ public enum SessionEvaluator {
         sh.captureSequenceObservationTimes = onSequenceAudit != nil
         sh.bleMap = ble
         sh.crossCheckEnabled = crossCheck
-        // 真实计步：惯导引擎和 App 实时定位页同一份配置（FusionEngine.live，罗盘关）。
-        // 已知起点 = 真值起点 + 起步朝向（见 StartHeading）；冷启动 = 地图中心、朝向 0（App 没设地图朝向时的冷启动），
-        // 粒子本来就整圆撒开，惯导的绝对朝向和位置都不进滤波器，只用它的增量。
+        // 真实计步：从 imu.csv 的陀螺和重力重新跑 FusionEngine.live，不读取 track.csv 的融合航向，
+        // 也不用 imu.csv 的 heading_deg 或四元数偏航。无罗盘冷启动从地图中心、相对航向 0 起步；
+        // 只有旧档可以启用磁罗盘和粒子航向先验。已知起点的真值起步朝向只用于 oracle 基准。
         // - 通道约束关（corridors 空）：只用增量时，按随便给的绝对位置 / 航向投影到通道会把增量剪掉或冻住（评审）；
         // - 起步朝向在参考轨迹的第一个点重新设：盲测会话里 IMU 比参考轨迹早开始（敲击、把手机放进口袋、转身起步），
         //   这段预滚的偏航不能变成之后每一步的恒定航向误差（评审）。
@@ -438,22 +443,24 @@ public enum SessionEvaluator {
         if pdr {
             if let start = warmStart {
                 fusion = Self.replayFusion(start: start, headingRad: 0, carryMotion: carryMotion, stepLengthScale: stepLengthScale)
-                var config = oracleTrackingConfig(odometry: .pdr, headingKnown: false, configure: configure)
+                var config = oracleTrackingConfig(odometry: .pdr, headingKnown: false, mapAreaM2: mapAreaM2, configure: configure)
                 config.uniformHeadingWhenUnknown = true
                 sh.localizer.config = config
                 sh.localizer.reset(start: start, spreadCm: TrackingProfile.startSpreadCm, headingUnknown: true)
             } else if oracleStart, let r0 = ref.first {
                 let h = startHeading == .truth ? Self.truthHeading(ref) : nil
-                if let decl = Self.trackCompassDeclinationDeg {
+                let config = oracleTrackingConfig(odometry: odometry, headingKnown: h != nil,
+                                                  mapAreaM2: mapAreaM2, configure: configure)
+                if !config.compassFreeHeading, let decl = Self.trackCompassDeclinationDeg {
                     fusion = FusionEngine.live(corridors: [], start: r0.p, headingRad: h ?? 0, compass: true,
                                                stepLengthScale: stepLengthScale, declinationDeg: decl, carryMotion: carryMotion)
                 } else {
                     fusion = Self.replayFusion(start: r0.p, headingRad: h ?? 0, carryMotion: carryMotion, stepLengthScale: stepLengthScale)
                 }
                 seedAt = (r0.p, h)
-                sh.localizer.config = oracleTrackingConfig(odometry: odometry, headingKnown: h != nil, configure: configure)
+                sh.localizer.config = config
                 sh.localizer.reset(start: r0.p, spreadCm: Self.oracleStartSpreadCm ?? TrackingProfile.startSpreadCm, headingUnknown: h == nil)
-            } else if !blindTrack, let decl = Self.coldCompassDeclinationDeg {
+            } else if !blindTrack, (!sh.localizer.config.compassFreeHeading || wifi != nil), let decl = Self.coldCompassDeclinationDeg {
                 fusion = FusionEngine.live(corridors: [], start: Point2(map.width / 2, map.height / 2), headingRad: nil, compass: true,
                                            stepLengthScale: stepLengthScale, declinationDeg: decl, carryMotion: carryMotion)
                 sh.localizer.reset(start: nil, headingUnknown: true, priorFraction: 0.5)
@@ -480,7 +487,7 @@ public enum SessionEvaluator {
                 let da = s.poses[pj].a - a0, dm = rj.p - r0.p
                 let phi = atan2(dm.y, dm.x) - atan2(da.y, da.x)
                 poseRot = (cos(phi), sin(phi))
-                sh.localizer.config = oracleTrackingConfig(odometry: odometry, configure: configure)
+                sh.localizer.config = oracleTrackingConfig(odometry: odometry, mapAreaM2: mapAreaM2, configure: configure)
                 sh.localizer.reset(start: r0.p, spreadCm: TrackingProfile.startSpreadCm, headingUnknown: false)
             }
         }
@@ -516,7 +523,7 @@ public enum SessionEvaluator {
         // 每个运动节拍（位姿 / 惯导输出）都写一行轨迹，滤波器这一拍没更新时用它最新的估计
         var auditedSequence = false
         func track(_ t: Int64, odometry: Point2? = nil, forcedReset: Bool = false,
-                   positionChange: MagneticPositionChange? = nil) {
+                   positionChange: MagneticPositionChange? = nil, didUpdateLocalizer: Bool = false) {
             if !auditedSequence, let onSequenceAudit,
                let audit = sh.localizer.sequenceAudit(minimumDistanceCm: sequenceAuditMinimumDistanceCm) {
                 auditedSequence = true
@@ -553,6 +560,11 @@ public enum SessionEvaluator {
                 tp.scaleSigma = ss.sigma
                 tp.headingHistogram = sh.localizer.headingBiasHistogram(bins: 12)
                 if let p = e?.position { tp.spreadAroundEstimateCm = sh.localizer.weightedSpread(around: p) }
+            }
+            if motionDiagnostics, didUpdateLocalizer, let wall = sh.localizer.lastWallHits {
+                tp.wallHits = wall.hits
+                tp.wallTrials = wall.trials
+                if tp.headingSpreadDeg == nil { tp.headingSpreadDeg = sh.localizer.weightedSpread().headingSpreadDeg }
             }
             if scaleDiagnostics, odometry != nil {
                 let st = sh.localizer.scaleStatistics()
@@ -608,7 +620,7 @@ public enum SessionEvaluator {
                 let est = sh.odometryStep(delta: d, tMs: out.tMs)
                 if let est, let r = refAt(out.tMs) { score(est, r) }
                 if carryMotion { calibrator.step(deltaCm: d.length, engine: f, localizer: sh.localizer) }
-                track(out.tMs, odometry: out.position, positionChange: est?.positionChange)
+                track(out.tMs, odometry: out.position, positionChange: est?.positionChange, didUpdateLocalizer: est != nil)
             case .raw(let t, let v):
                 sh.rawMag(tMs: t, v)
                 lastRawV = (t, v)
@@ -619,7 +631,8 @@ public enum SessionEvaluator {
                 let est = sh.pose(a: pa, normal: p.normal, tMs: p.tMs)
                 if let est, let r = refAt(p.tMs) { score(est, r) }
                 // 位姿（只转了方向、没平移到地图）当「纯推算」给 --odo-out：诊断只用它的路程 / 位移比例
-                track(p.tMs, odometry: scaleDiagnostics ? pa : nil, positionChange: est?.positionChange)
+                track(p.tMs, odometry: scaleDiagnostics ? pa : nil, positionChange: est?.positionChange,
+                      didUpdateLocalizer: est != nil)
             }
         }
         var rep = EvalReport(session: dir.lastPathComponent, medianCm: ev.percentile(0.5), p90Cm: ev.percentile(0.9),

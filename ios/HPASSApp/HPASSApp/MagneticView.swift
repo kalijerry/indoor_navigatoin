@@ -987,7 +987,11 @@ struct MagneticView: View {
                     }
                     .disabled(!ARKitLogger.supportsLiDAR)
                     Toggle("用计步器的距离校正步长", isOn: $engine.usePedometerScale)
-                    Toggle("用罗盘修正航向", isOn: $engine.useCompassHeading)
+                    if engine.usesCompassFreeHeading {
+                        Text("航向不用罗盘；地磁纠偏时结合地图").font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Toggle("用罗盘修正航向", isOn: $engine.useCompassHeading)
+                    }
                 }
                 if store.field == nil {
                     Text("还没有磁场图：只能靠计步推算，没有地磁纠偏。先去「采集」页采集并生成磁场图。")
