@@ -114,8 +114,10 @@ extension LocalizationFix {
     /// 可信时用修正后的航向（见 `MagneticEstimate.correctedHeading`），否则 headingRad = nil。
     public static func from(_ e: MagneticEstimate, timestampMs: Int64, pdrHeadingRad: Double?,
                             classifier: inout FixQualityClassifier, source: PositionSource = .magnetic) -> LocalizationFix {
-        let q = classifier.classify(position: e.position, timestampMs: timestampMs, uncertaintyCm: e.uncertaintyCm,
+        let classified = classifier.classify(position: e.position, timestampMs: timestampMs, uncertaintyCm: e.uncertaintyCm,
                                     converged: e.converged, roomOnly: e.roomOnly)
+        // 续航仍可沿当前路线走，但不能凭没有地磁锚点的推算点判到达或触发重新规划。
+        let q: FixQuality = e.inertialCoasting && classified == .reliable ? .degraded : classified
         let h = pdrHeadingRad.flatMap { e.correctedHeading(pdrHeadingRad: $0) }
         return LocalizationFix(position: e.position, timestampMs: timestampMs, headingRad: h,
                                headingUncertaintyRad: h == nil ? nil : e.headingBiasSigmaRad,

@@ -408,6 +408,7 @@ final class TrackingProfileTests: XCTestCase {
     func testColdChallengerReplacesWrongLock() {
         let map = world(period: nil)
         var cfg = MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 240)
+        XCTAssertTrue(cfg.inertialCoast, "产品档打开续航后，有地磁证据的错锁仍应能修正")
         cfg.coldStartParticleCount = 4000
         cfg.coldChallengerParticleCount = 4000
         let loc = MagneticLocalizer(field: map, config: cfg, seed: 3)

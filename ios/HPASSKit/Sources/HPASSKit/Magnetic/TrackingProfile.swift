@@ -105,6 +105,7 @@ public extension MagneticConfig {
         c.randomInjectionConverged = 0
         c.keepClusterRequiresNear = true
         c.zeroConfidenceOffMap = false
+        c.inertialCoast = true
         c.localRecovery = true
         c.localRecoveryGlobalAfterCm = TrackingProfile.localRecoveryGlobalAfterCm
         c.coverageGatedMagWeight = true
@@ -212,6 +213,7 @@ public extension MagneticConfig {
         // 定到之后换成跟踪档（顾客都是冷启动：没有这一步，走到没采过的地方置信度清零→判丢→全图跳，
         // 远跳确认、附近找回这些跟踪策略也永远用不上）。2026-11-30 办公室实测：走进没采过的厨房后跳回走廊 9.9 m
         c.trackingAfterColdConvergence = true
+        c.inertialCoast = true
         if magOnlyColdStartAllowed(mapAreaM2: mapAreaM2) {
             c.coldStartParticleCount = SmallMapColdStart.particleCount
             c.coldChallenger = true
@@ -287,6 +289,8 @@ public extension MagneticConfig {
     /// - 地磁权重见 `WiFiColdStartProfile.magneticWeight`。
     static func wifiColdStart(odometry: OdometrySource) -> MagneticConfig {
         var c = MagneticConfig.tracking(odometry: odometry, headingKnown: false)
+        // 这个评估档持续用外部坐标观测，不按地磁覆盖切换。
+        c.inertialCoast = false
         c.lostUpdates = Int.max
         c.localRecovery = false
         c.uniformHeadingForInjection = true
