@@ -95,6 +95,21 @@ final class RoomGraphTests: XCTestCase {
 
     // MARK: 地图解析 / 栅格
 
+    func testFloorUnionLetsMotionCrossARasterRectangleSeam() throws {
+        let data = Data("""
+            {"width":400,"height":300,"mapElementList":[],"floorPolygons":[
+              [0,0,200,0,200,200,0,200],[200,0,400,0,400,200,200,200]]}
+            """.utf8)
+        let map = try StoreDataLoader.loadMap(data)
+        let left = Point2(150, 100), right = Point2(250, 100)
+        let floorUnion = try XCTUnwrap(SessionEvaluator.walkable(map))
+        XCTAssertTrue(floorUnion.isSegmentClear(from: left, to: right))
+        XCTAssertFalse(floorUnion.isWalkable(Point2(250, 250)))
+        XCTAssertNil(floorUnion.rooms)
+        let legacyRooms = try XCTUnwrap(SessionEvaluator.walkable(map, rooms: true)?.rooms)
+        XCTAssertTrue(legacyRooms.crossesWithoutDoor(from: left, to: right))
+    }
+
     func testLoaderParsesUnitsWallsDoors() throws {
         let m = try Self.office()
         XCTAssertEqual(m.units.map(\.id), ["A", "B", "C"])

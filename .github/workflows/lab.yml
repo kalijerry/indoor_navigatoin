@@ -37,6 +37,16 @@ on:
       only:
         description: "只跑 id 含这个字符串的场景（留空 = 全部）"
         required: false
+      cold_candidate:
+        description: "冷启动对照候选（仅用于 cold-start）"
+        type: choice
+        options: ["1", "2", "3", "4", "5"]
+        default: "5"
+      cold_baseline:
+        description: "冷启动基线（4 为同重置对照，仅配候选 3 或 5）"
+        type: choice
+        options: ["0", "4"]
+        default: "0"
       update_baseline:
         description: "把这次结果提成新基线（推一个分支并尝试开 PR）"
         type: boolean
@@ -99,6 +109,45 @@ jobs:
         if: steps.survey_qa_changes.outputs.replay == 'true' || (github.event_name == 'workflow_dispatch' && inputs.only == 'survey-qa')
         run: python3 -m unittest discover -s tools/tests -p test_survey_qa_replay.py -v
 
+      - uses: dorny/paths-filter@v3
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        id: cold_start_changes
+        with:
+          filters: |
+            replay:
+              - '.github/workflows/lab.yml'
+              - 'tools/lab/cold_start_replay.py'
+              - 'tools/lab/sequence_retrieval_audit.py'
+              - 'tools/lab/sequence_geometry_audit.py'
+              - 'tools/lab/sequence_offset_audit.py'
+              - 'tools/lab/magnetic_waypoint_repeatability.py'
+              - 'tools/lab/magnetic_edge_repeatability.py'
+              - 'tools/lab/magnetic_sparse_retrieval.py'
+              - 'tools/tests/test_cold_start_replay.py'
+              - 'tools/tests/test_sequence_retrieval_audit.py'
+              - 'tools/tests/test_sequence_geometry_audit.py'
+              - 'tools/tests/test_sequence_offset_audit.py'
+              - 'tools/tests/test_magnetic_waypoint_repeatability.py'
+              - 'tools/tests/test_magnetic_edge_repeatability.py'
+              - 'tools/tests/test_magnetic_sparse_retrieval.py'
+              - 'ios/HPASSKit/Sources/HPASSKit/Eval/MagneticWaypointAudit.swift'
+              - 'ios/HPASSKit/Sources/HPASSKit/Eval/SessionEvaluator.swift'
+              - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/MagneticLocalizer.swift'
+              - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/ShadowLocalizer.swift'
+              - 'ios/HPASSKit/Sources/HPASSKit/Magnetic/*Cold*.swift'
+              - 'ios/HPASSKit/Sources/hpass-eval/main.swift'
+
+      - name: Test cold-start metrics and replay
+        if: steps.cold_start_changes.outputs.replay == 'true' || (github.event_name == 'workflow_dispatch' && inputs.only == 'cold-start')
+        run: |
+          python3 -m unittest discover -s tools/tests -p test_cold_start_replay.py -v
+          python3 -m unittest discover -s tools/tests -p test_sequence_retrieval_audit.py -v
+          python3 -m unittest discover -s tools/tests -p test_sequence_geometry_audit.py -v
+          python3 -m unittest discover -s tools/tests -p test_sequence_offset_audit.py -v
+          python3 -m unittest discover -s tools/tests -p test_magnetic_waypoint_repeatability.py -v
+          python3 -m unittest discover -s tools/tests -p test_magnetic_edge_repeatability.py -v
+          python3 -m unittest discover -s tools/tests -p test_magnetic_sparse_retrieval.py -v
+
       - uses: actions/cache@v4
         with:
           path: ios/HPASSKit/.build
@@ -156,6 +205,30 @@ jobs:
             cat "$RUNNER_TEMP/office-sequence.json"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Replay cold-start and loss recovery
+        if: steps.cold_start_changes.outputs.replay == 'true' || (github.event_name == 'workflow_dispatch' && inputs.only == 'cold-start')
+        env:
+          COLD_CANDIDATE: ${{ inputs.cold_candidate || '5' }}
+          COLD_BASELINE: ${{ inputs.cold_baseline || '0' }}
+        run: |
+          set +e
+          python3 tools/lab/cold_start_replay.py --work "$WORK" \
+            --eval ios/HPASSKit/.build/release/hpass-eval --tier "$TIER" --out cold-start-replay.json \
+            --require-public --all-office-survey-folds --baseline-sequence "$COLD_BASELINE" --candidate-sequence "$COLD_CANDIDATE" \
+            --sequence-retrieval-diagnostics \
+            --office-corridor tools/lab/office-corridor-mask.geojson
+          status=$?
+          set -e
+          if [ -f cold-start-replay.json ]; then
+            {
+              echo '### Cold start, loss recovery and tracking'
+              echo '```json'
+              python3 -c 'import json; r=json.load(open("cold-start-replay.json")); [c.pop("attempts", None) for c in r["cohorts"]]; print(json.dumps(r, sort_keys=True))'
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
 
       - name: Run lab
         env:
@@ -216,6 +289,7 @@ jobs:
             lab-results.json
             lab-report.md
             lab-survey-qa.json
+            cold-start-replay.json
           retention-days: 90
 
       - name: Upload to dashboard

@@ -11,6 +11,12 @@ import HPASSKit
 //   --start-heading truth|unknown 已知起点（--oracle-start）的起步朝向：真值前 1.5 m 方向（默认）/ 整圆撒开
 //   --no-reference               冷启动计步回放不读真值、不按参考时段裁切；CSV 的参考列留空
 //   --track-out track.csv         每个运动节拍一行估计 + 参考（tools/lab/office_metrics.py 用）
+//   --sequence-audit-out audit.json  盲测首个就绪地磁窗口的限额检索和离线穷举
+//   --sequence-audit-min-cm cm  只在指定累积惯导路程后取首个就绪窗口
+//   --sequence-audit-field-out field.json  审计专用的全精度地磁图
+//   --sequence-geometry-in windows.json --sequence-geometry-out scores.json  离线形状对照，地图须含 magField
+//   --sequence-offset-audit-in windows.json --sequence-offset-audit-out scores.json  离线固定整图位姿的偏移先验对照
+//   --magnetic-waypoint-in timestamps.json --magnetic-waypoint-out features.json  只回放传感器与地磁特征
 //   --carry-motion                pdr-imu 时打开携带无关的运动模型 + 粒子按携带模式重撒 + 步长 K 在线标定（App 同一套接法）
 //   --stationary-freeze           pdr-imu 时打开静止冻结（惯导说没在动就算静止；办公室坐着不动用，配合 --rooms）
 //   --dr-dump dr.csv              诊断：只对 --test 跑纯计步推算（起点 / 朝向取参考轨迹），逐拍写 CSV，给 tools/bench/dr_decompose.py 拆误差
@@ -36,6 +42,43 @@ import HPASSKit
 func arg(_ name: String) -> String? {
     guard let i = CommandLine.arguments.firstIndex(of: name), i + 1 < CommandLine.arguments.count else { return nil }
     return CommandLine.arguments[i + 1]
+}
+
+let cli = CommandLine.arguments
+let blindTrack = cli.contains("--blind-track")
+let coldSequence = arg("--cold-sequence") ?? "0"
+let sequenceRetrievalDiagnostics = cli.contains("--sequence-retrieval-diagnostics")
+let sequenceAuditOut = arg("--sequence-audit-out")
+let sequenceAuditMinimumDistance = arg("--sequence-audit-min-cm").flatMap(Double.init)
+let resetAtMs = arg("--reset-at-ms").flatMap(Int64.init)
+let recoveryWarmStart = cli.contains("--recovery-warm-start")
+guard ["0", "1", "2", "3", "4", "5"].contains(coldSequence), !cli.contains("--cold-sequence") || arg("--cold-sequence") != nil else {
+    print("--cold-sequence requires 0, 1, 2, 3, 4, or 5")
+    exit(2)
+}
+guard !cli.contains("--reset-at-ms") || (resetAtMs != nil && blindTrack) else {
+    print("--reset-at-ms requires an integer timestamp with --blind-track")
+    exit(2)
+}
+guard !recoveryWarmStart || (blindTrack && resetAtMs != nil) else {
+    print("--recovery-warm-start requires --blind-track and --reset-at-ms, with one warm_start.csv per test session")
+    exit(2)
+}
+guard !cli.contains("--sequence-audit-out") || (sequenceAuditOut.map { !$0.hasPrefix("--") } == true
+       && blindTrack && coldSequence == "0" && resetAtMs == nil && (arg("--runs") ?? "1") == "1") else {
+    print("--sequence-audit-out requires a path, --blind-track, --cold-sequence 0, one run, and no forced reset")
+    exit(2)
+}
+guard !cli.contains("--sequence-audit-min-cm") || (sequenceAuditOut != nil
+    && sequenceAuditMinimumDistance.map { $0.isFinite && $0 >= 0 } == true) else {
+    print("--sequence-audit-min-cm requires a nonnegative finite distance and --sequence-audit-out")
+    exit(2)
+}
+if blindTrack && (arg("--motion") != "pdr-imu" || (arg("--track-out") == nil && sequenceAuditOut == nil) || !cli.contains("--no-ble")
+    || ["--oracle-start", "--wifi", "--track-compass", "--cold-compass-deg", "--carry-k", "--k-state", "--vio-k",
+        "--dr-dump", "--residual-out"].contains(where: cli.contains)) {
+    print("--blind-track requires --motion pdr-imu, --no-ble, and --track-out or --sequence-audit-out, with no oracle or reference-motion options")
+    exit(2)
 }
 
 func correlatedParameters() -> CorrelatedResidualModel.Parameters? {
@@ -77,13 +120,105 @@ func list(_ s: String?) -> [URL] {
     }
 }
 
+if let path = arg("--magnetic-waypoint-in") {
+    guard let output = arg("--magnetic-waypoint-out") else {
+        print("--magnetic-waypoint-in requires --magnetic-waypoint-out")
+        exit(2)
+    }
+    do {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let queries = try JSONDecoder().decode([MagneticWaypointAudit.Query].self, from: data)
+        let results = try MagneticWaypointAudit.evaluate(queries)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(results).write(to: URL(fileURLWithPath: output), options: .atomic)
+        exit(0)
+    } catch {
+        print("磁场路标诊断失败：\(error)")
+        exit(1)
+    }
+}
+if let input = arg("--pdr-only-in") {
+    guard let output = arg("--pdr-only-out"), arg("--map") == nil else {
+        print("--pdr-only-in requires --pdr-only-out and takes only an IMU CSV")
+        exit(2)
+    }
+    do {
+        let rows = try DeadReckoningDump.runUnseeded(imuCSV: URL(fileURLWithPath: input))
+        let csv = [DeadReckoningDump.csvHeader] + DeadReckoningDump.csvLines(session: "imu", rows: rows)
+        try (csv.joined(separator: "\n") + "\n").write(toFile: output, atomically: true, encoding: .utf8)
+        exit(0)
+    } catch {
+        print("Pure IMU replay failed")
+        exit(1)
+    }
+}
 guard let mapPath = arg("--map") else {
     print("用法：hpass-eval --map map.json --build 会话1,会话2 --test 会话3,会话4 [--no-ble] [--json 输出.json]")
     exit(2)
 }
 do {
     let correlatedLikelihood = correlatedParameters()
-    let map = try StoreDataLoader.loadMap(Data(contentsOf: URL(fileURLWithPath: mapPath)))
+    let mapData = try Data(contentsOf: URL(fileURLWithPath: mapPath))
+    let map = try StoreDataLoader.loadMap(mapData)
+    if let input = arg("--sequence-persistence-in") {
+        guard !blindTrack, let output = arg("--sequence-persistence-out"),
+              let field = try StoreDataLoader.loadMagneticField(mapData) else {
+            print("--sequence-persistence-in requires --sequence-persistence-out and an offline map with magField")
+            exit(2)
+        }
+        let request = try JSONDecoder().decode(SequencePersistenceAudit.Request.self,
+                                              from: Data(contentsOf: URL(fileURLWithPath: input)))
+        let walkable = SessionEvaluator.walkable(map, rooms: cli.contains("--rooms"))
+        let result = try SequencePersistenceAudit.evaluate(request, field: field, walkable: walkable, rooms: walkable?.rooms)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(result).write(to: URL(fileURLWithPath: output), options: .atomic)
+        exit(0)
+    }
+    if let input = arg("--sequence-offset-audit-in") {
+        guard !blindTrack, let output = arg("--sequence-offset-audit-out"),
+              let field = try StoreDataLoader.loadMagneticField(mapData) else {
+            print("--sequence-offset-audit-in requires --sequence-offset-audit-out and an offline map with magField")
+            exit(2)
+        }
+        let request = try JSONDecoder().decode(SequenceOffsetAudit.Request.self,
+                                              from: Data(contentsOf: URL(fileURLWithPath: input)))
+        let result = try SequenceOffsetAudit.evaluate(request, field: field, walkable: SessionEvaluator.walkable(map))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(result).write(to: URL(fileURLWithPath: output), options: .atomic)
+        exit(0)
+    }
+    if let input = arg("--sequence-geometry-in") {
+        guard !blindTrack, let output = arg("--sequence-geometry-out"),
+              let field = try StoreDataLoader.loadMagneticField(mapData) else {
+            print("--sequence-geometry-in requires --sequence-geometry-out and an offline map with magField")
+            exit(2)
+        }
+        let request = try JSONDecoder().decode(SequenceGeometryAudit.Request.self,
+                                              from: Data(contentsOf: URL(fileURLWithPath: input)))
+        let useGeometryRooms = cli.contains("--rooms")
+        let walkable = SessionEvaluator.walkable(map, rooms: useGeometryRooms)
+        let results = try SequenceGeometryAudit.evaluate(request, field: field, walkable: walkable, rooms: walkable?.rooms)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(results).write(to: URL(fileURLWithPath: output), options: .atomic)
+        exit(0)
+    }
+    if let path = arg("--reference-out") {
+        let sessions = list(arg("--test"))
+        guard !blindTrack, !sessions.isEmpty else { print("--reference-out requires --test sessions"); exit(2) }
+        var rows = ["session,t_ms,x_cm,y_cm"]
+        for dir in sessions {
+            let label = "\"" + dir.lastPathComponent.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            let points = try SessionEvaluator.acceptanceReference(dir: dir, map: map)
+            guard points.count > 1 else { print("No reference path for \(dir.lastPathComponent)"); exit(2) }
+            rows += points.map { "\(label),\($0.tMs),\($0.p.x),\($0.p.y)" }
+        }
+        try (rows.joined(separator: "\n") + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+        exit(0)
+    }
     // 诊断：--test 的每个会话只跑纯计步推算（不建图、不定位），逐拍和参考轨迹一起写成 CSV（tools/bench/dr_decompose.py 拆误差）
     if let dp = arg("--dr-dump") {
         var lines = [DeadReckoningDump.csvHeader]
@@ -97,7 +232,9 @@ do {
     }
     let build = list(arg("--build")), test = list(arg("--test"))
     guard !build.isEmpty, !test.isEmpty else { print("--build 和 --test 都要给"); exit(2) }
-    let overlap = Set(build.map(\.standardizedFileURL)).intersection(test.map(\.standardizedFileURL))
+    let overlap = Set(build.map { $0.resolvingSymlinksInPath().standardizedFileURL })
+        .intersection(test.map { $0.resolvingSymlinksInPath().standardizedFileURL })
+    if blindTrack && !overlap.isEmpty { print("--blind-track requires disjoint build and test sessions"); exit(2) }
     if !overlap.isEmpty { print("⚠️ 有会话同时在建图和测试里：\(overlap.map(\.lastPathComponent))，结果会偏乐观") }
     // 标签位置表：建图时和 hpass-build 一样用来修正轨迹 / 质量筛选，测试时用来修正参考轨迹
     var refTags: [String: Point2]?
@@ -174,6 +311,10 @@ do {
     if let fp = arg("--field-out") {
         try JSONSerialization.data(withJSONObject: field.jsonObject()).write(to: URL(fileURLWithPath: fp))
     }
+    if let fp = arg("--sequence-audit-field-out"), sequenceAuditOut != nil {
+        try JSONSerialization.data(withJSONObject: SequenceGeometryAudit.fieldObject(field), options: [.sortedKeys])
+            .write(to: URL(fileURLWithPath: fp), options: .atomic)
+    }
     // 诊断：只导出测试会话「实测特征 vs 地图在参考位置」的残差（每 50 cm 一条），不跑定位
     if let rp = arg("--residuals") {
         var csv = "session,t_ms,path_cm,f_total,f_vertical,f_horizontal,m_total,m_vertical,m_horizontal,s_total,s_vertical,s_horizontal,ref_x,ref_y" + "\n"
@@ -219,7 +360,7 @@ do {
     // 时惯导开罗盘、一半粒子信罗盘方向。这里从建图会话现估；--no-cold-compass = 老行为（整圆猜朝向）
     let trackCompass = CommandLine.arguments.contains("--track-compass")
     SessionEvaluator.oracleStartSpreadCm = arg("--start-spread").flatMap(Double.init)
-    if motion == .pdrIMU, map.crosses.isEmpty, trackCompass || !CommandLine.arguments.contains("--oracle-start"), !CommandLine.arguments.contains("--no-cold-compass") {
+    if !blindTrack, motion == .pdrIMU, map.crosses.isEmpty, trackCompass || !CommandLine.arguments.contains("--oracle-start"), !CommandLine.arguments.contains("--no-cold-compass") {
         var ests: [(deg: Double, devDeg: Double, n: Int)] = []
         for d in build {
             guard let s = try? SurveySessionLoader.load(d, mapOriginOffsetCm: map.originOffsetCm) else { continue }
@@ -247,7 +388,17 @@ do {
     if diagOut != nil { SessionEvaluator.trackDiagnostics = true }
     var diagLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,confidence,spread_cm,heading_spread_deg,scale_median,scale_sigma,odo_x,odo_y,heading_hist,spread_est_cm,mean_x,mean_y"]
     var odoLines = ["session,run,t_ms,odo_x,odo_y,ref_x,ref_y,est_x,est_y,converged,unc_cm,scale_med,scale_sigma,step_k"]
-    var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen"]
+    let retrievalColumns = sequenceRetrievalDiagnostics
+        ? ",sequence_endpoint_count,sequence_retrieval_status,sequence_retrieval_method,sequence_search_index,sequence_search_poses,sequence_search_elapsed_ms" : ""
+    var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset,sequence_candidates,sequence_handoff"
+                      + retrievalColumns]
+    struct SequenceAuditEntry: Encodable {
+        let session: String
+        let observationMs: Int64?
+        let magneticSampleMs: Int64?
+        let audit: SequenceRetrievalAudit?
+    }
+    var sequenceAuditEntries: [SequenceAuditEntry] = []
     let carryMotion = CommandLine.arguments.contains("--carry-motion")
     let stationaryFreeze = CommandLine.arguments.contains("--stationary-freeze")
     if motion == .pdrIMU && (carryMotion || stationaryFreeze) {
@@ -276,6 +427,7 @@ do {
             let kIn: [CarryMode: Double] = carryK
                 ? Dictionary(uniqueKeysWithValues: (kState.runs[String(k + 1)] ?? [:]).compactMap { kv in CarryMode(rawValue: kv.key).map { ($0, kv.value) } })
                 : [:]
+            var auditEntry = SequenceAuditEntry(session: t.lastPathComponent, observationMs: nil, magneticSampleMs: nil, audit: nil)
             var r = try SessionEvaluator.evaluate(dir: t, map: map, field: field, ble: ble, walkable: walk,
                                                   crossCheck: !CommandLine.arguments.contains("--no-crosscheck"), configure: { cfg in
                 if let correlatedLikelihood { cfg.correlatedLikelihood = correlatedLikelihood }
@@ -333,6 +485,11 @@ do {
                 if let v = arg("--uniform-inject").flatMap(Int.init) { cfg.uniformHeadingForInjection = v != 0 }
                 // 冷启动搜索的试验开关（默认按地图面积取，见 SmallMapColdStart）：粒子数、挑战者开关 / 门限 / 粒子数
                 if let v = arg("--cold-particles").flatMap(Int.init) { cfg.coldStartParticleCount = v }
+                cfg.coldSequenceValidation = coldSequence == "1"
+                cfg.coldSequenceVeto = coldSequence == "2"
+                cfg.coldSequenceHandoff = coldSequence == "3" || coldSequence == "5"
+                cfg.coldSequenceGlobalResetControl = coldSequence == "4"
+                cfg.coldSequenceLargeMapRetrieval = coldSequence == "5"
                 if let v = arg("--challenger").flatMap(Int.init) { cfg.coldChallenger = v != 0 }
                 if let v = arg("--challenger-bf").flatMap(Double.init) { cfg.coldChallengerLogBayesFactor = v }
                 if let v = arg("--challenger-particles").flatMap(Int.init) { cfg.coldChallengerParticleCount = v }
@@ -347,26 +504,52 @@ do {
                                                   scaleDiagnostics: odoOut != nil,
                                                   posteriorStepScale: CommandLine.arguments.contains("--posterior-k"),
                                                   noReference: noReference,
+                                                  blindTrack: blindTrack, resetAtMs: resetAtMs,
+                                                  recoveryWarmStart: recoveryWarmStart,
+                                                  sequenceRetrievalDiagnostics: sequenceRetrievalDiagnostics,
+                                                  sequenceAuditMinimumDistanceCm: sequenceAuditMinimumDistance ?? 0,
+                                                  onSequenceAudit: sequenceAuditOut == nil ? nil : { tMs, magneticSampleMs, audit in
+                auditEntry = SequenceAuditEntry(session: t.lastPathComponent, observationMs: tMs,
+                                                magneticSampleMs: magneticSampleMs, audit: audit)
+            },
                                                   onTrack: trackOut == nil && odoOut == nil && diagOut == nil ? nil : { p in
                 func f1(_ v: Double?) -> String { v.flatMap { $0.isFinite ? String(format: "%.1f", $0) : nil } ?? "" }
                 func f3(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }
+                let reference: Point2? = p.hasReference ? p.reference : nil
                 if diagOut != nil {
                     diagLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),\(p.converged ? 1 : 0),"
-                                     + "\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(p.reference.x)),\(f1(p.reference.y)),"
+                                     + "\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(reference?.x)),\(f1(reference?.y)),"
                                      + "\(f3(p.confidence)),\(f1(p.spreadCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(p.headingSpreadDeg)),"
                                      + "\(f3(p.scaleMedian)),\(f3(p.scaleSigma)),\(f1(p.odometry?.x)),\(f1(p.odometry?.y)),"
                                      + (p.headingHistogram ?? []).map { String(format: "%.2f", $0) }.joined(separator: ";")
                                      + ",\(f1(p.spreadAroundEstimateCm)),\(f1(p.particleMean?.x)),\(f1(p.particleMean?.y))")
                 }
                 if odoOut != nil, let o = p.odometry {
-                    odoLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(o.x)),\(f1(o.y)),\(f1(p.reference.x)),\(f1(p.reference.y)),"
+                    odoLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(o.x)),\(f1(o.y)),\(f1(reference?.x)),\(f1(reference?.y)),"
                                     + "\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),"
                                     + [p.scaleMedian, p.scaleSigma, p.stepK].map { $0.map { String(format: "%.4f", $0) } ?? "" }.joined(separator: ","))
                 }
-                trackLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(f1(p.estimate?.x)),\(f1(p.estimate?.y)),"
-                                  + "\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(p.reference.x)),\(f1(p.reference.y)),"
-                                  + "\(p.roomId ?? ""),\(p.roomId == nil ? "" : String(format: "%.3f", p.roomMass)),\(p.carryMode.rawValue),\(p.frozen ? 1 : 0)")
+                func coordinate(_ v: Double?) -> String {
+                    if blindTrack { return v.flatMap { $0.isFinite ? String($0) : nil } ?? "" }
+                    return f1(v)
+                }
+                let retrieval: String
+                if sequenceRetrievalDiagnostics {
+                    let index = p.sequenceSearchIndex.map { "\($0)" } ?? ""
+                    let elapsed = p.sequenceSearchElapsedMs.map { String(format: "%.3f", $0) } ?? ""
+                    retrieval = ",\(p.sequenceEndpointCount),\(p.sequenceRetrievalStatus),\(p.sequenceRetrievalMethod),"
+                        + "\(index),\(p.sequenceSearchPoses),\(elapsed)"
+                } else {
+                    retrieval = ""
+                }
+                trackLines.append("\(t.lastPathComponent),\(k + 1),\(p.tMs),\(coordinate(p.estimate?.x)),\(coordinate(p.estimate?.y)),"
+                                  + "\(p.converged ? 1 : 0),\(f1(p.uncertaintyCm.flatMap { $0.isFinite ? $0 : nil })),\(f1(reference?.x)),\(f1(reference?.y)),"
+                                  + "\(p.roomId ?? ""),\(p.roomId == nil ? "" : String(format: "%.3f", p.roomMass)),\(p.carryMode.rawValue),\(p.frozen ? 1 : 0),"
+                                  + "\(p.published ? 1 : 0),\(p.forcedReset ? 1 : 0),"
+                                  + p.sequenceCandidates.map { "\($0.x):\($0.y)" }.joined(separator: "|")
+                                  + ",\(p.sequenceHandoff ? 1 : 0)" + retrieval)
             })
+            if sequenceAuditOut != nil { sequenceAuditEntries.append(auditEntry) }
             if carryK {
                 r.sequenceIndex = kState.sessions + ti
                 var kOut = r.learnedStepScales ?? [:]
@@ -442,6 +625,11 @@ do {
     if let p = trackOut {
         try (trackLines.joined(separator: "\n") + "\n").write(toFile: p, atomically: true, encoding: .utf8)
         print("逐点轨迹已写到 \(p)（\(trackLines.count - 1) 行）")
+    }
+    if let p = sequenceAuditOut {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(sequenceAuditEntries).write(to: URL(fileURLWithPath: p), options: .atomic)
     }
     if let j = arg("--json") {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]

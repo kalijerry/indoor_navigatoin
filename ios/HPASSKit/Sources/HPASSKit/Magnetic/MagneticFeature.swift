@@ -48,6 +48,7 @@ public final class MagneticFeatureExtractor {
     private var up: FusionVec3?
     private var smoothed: MagneticFeature?
     private var lastTMs: Int64?
+    var lastMagneticSampleMs: Int64? { lastTMs }
     /// 最近一次「向上」是不是外部 / 样本给的（不是加速度低通）。
     public private(set) var upIsExternal = false
 
