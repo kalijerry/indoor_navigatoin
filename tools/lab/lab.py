@@ -525,7 +525,7 @@ def office_runs(eval_cmd, d: Path, site: dict, runs: int, flags: list[str], orac
 
 def run_suite(suite: dict, tier: str, work: Path, eval_cmd: list[str], only: str | None = None,
               jobs: int = 1) -> dict:
-    """jobs > 1 时各场景并行回放（本地多核用；CI 默认 1）。结果顺序和场景顺序一致。"""
+    """jobs > 1 时各场景并行回放（CI 按核数传 --jobs）。结果顺序和场景顺序一致。"""
     runs = suite["runs"][tier]
     tasks = []
 
@@ -796,7 +796,7 @@ def main(argv=None):
     p.add_argument("--eval", required=True, help="hpass-eval 可执行文件")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--only", help="只跑 id 含这个字符串的场景")
-    p.add_argument("--jobs", type=int, default=1, help="并行回放的场景数（本地多核用）")
+    p.add_argument("--jobs", type=int, default=1, help="并行回放的场景数（CI 按核数）")
     p = sub.add_parser("report")
     p.add_argument("--results", type=Path, required=True)
     p.add_argument("--baseline", type=Path)
