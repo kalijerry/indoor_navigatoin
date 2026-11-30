@@ -47,6 +47,10 @@ test("read token only allows GET on data APIs", () => {
   assert.ok(!ok("GET", "/ws"));
   assert.ok(!ok("GET", "/api/builds"));
   assert.ok(!ok("GET", "/api/builds/x.ipa"));
+  assert.ok(ok("GET", "/api/devices"));
+  assert.ok(ok("GET", "/api/config/archive"));
+  assert.ok(!ok("DELETE", "/api/devices/iPhone-1"));
+  assert.ok(!ok("PUT", "/api/config/archive"));
 });
 
 test("read token listed in DEV_ONLY_READ_TOKENS becomes dev-only", () => {
@@ -64,7 +68,7 @@ test("dev token only reaches sessions, map geometry and the dataset manifest", (
   assert.ok(ok("GET", "/api/datasets"));
   assert.ok(!ok("PUT", "/api/datasets"));
   for (const p of ["/api/packages", "/api/packages/office", "/api/segments/office", "/api/logs", "/api/reports",
-                   "/api/config/exclude", "/api/builds", "/ws", "/"]) assert.ok(!ok("GET", p), p);
+                   "/api/config/exclude", "/api/config/archive", "/api/devices", "/api/builds", "/ws", "/", "/admin"]) assert.ok(!ok("GET", p), p);
 });
 
 test("dev session set comes from manifest; holdout names hidden in dev view", () => {

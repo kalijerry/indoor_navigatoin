@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>定位后台</title>
+<title>定位看板</title>
 <style>
   :root {
     --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7280; --line: #e3e6eb;
@@ -56,17 +56,18 @@
 </head>
 <body>
 <header>
-  <h1>定位后台</h1>
+  <h1>定位看板</h1>
   <span class="dot" id="conn"></span><span id="connText" class="kv">未连接</span>
   <input id="token" type="password" placeholder="口令" style="width:160px">
   <button id="connect">连接</button>
   <span class="kv" id="summary"></span>
-  <a href="/routes" style="margin-left:auto">建图路线（分段拖动 / 着色）→</a>
+  <a href="/admin" style="margin-left:auto">后台管理（会话 / 设备 / 评估）→</a>
 </header>
 <main>
   <section class="panel">
     <h2>设备</h2>
     <div id="devices"><div class="kv">还没有设备。App 里「场地数据 → 云端后台」填好地址和口令就会出现。</div></div>
+    <div id="hiddenDevs" class="kv"></div>
   </section>
   <section class="panel" id="mapWrap">
     <canvas id="map"></canvas>
@@ -75,8 +76,6 @@
   <section class="panel">
     <div class="tabs">
       <button data-tab="logs" class="on">日志</button>
-      <button data-tab="sessions">会话</button>
-      <button data-tab="reports">评估</button>
       <button data-tab="builds">下载</button>
     </div>
     <div id="tab-logs">
@@ -86,9 +85,7 @@
       </div>
       <div id="logs"></div>
     </div>
-    <div id="tab-sessions" hidden><button id="reloadSessions">刷新</button> <button id="rebuildAll">强制重建全部地图</button> <span id="rebuildMsg" class="kv"></span><table id="sessions"></table></div>
     <div id="tab-builds" hidden><button id="reloadBuilds">刷新</button> <button id="dlTags">下载标签位置表（标签 → 通道 / 段 / 层 / 货架图 / 商品）</button><div id="builds"></div></div>
-    <div id="tab-reports" hidden><button id="reloadReports">刷新</button><div id="reports"></div></div>
   </section>
 </main>
 <script>
@@ -124,9 +121,11 @@ function onMsg(m) {
     case "online": m.online ? state.online.add(m.device) : state.online.delete(m.device); renderDevices(); break;
     case "state": state.devices[m.device] = m; pushTrail(m); renderDevices(); draw(); break;
     case "log": state.logs.push(m); if (state.logs.length > 2000) state.logs.splice(0, 500); appendLog(m); break;
+    case "forget": delete state.hellos[m.device]; delete state.devices[m.device]; state.online.delete(m.device);
+      state.logs = state.logs.filter((x) => x.device !== m.device); if (state.sel === m.device) state.sel = null; renderDevices(); renderLogs(); draw(); break;
     case "event": appendLog({ t: m.t, level: "info", cat: "后台", msg: "事件：" + m.name + (m.session ? " " + m.session : ""), device: m.device || "" }); break;
   }
-  $("summary").textContent = Object.keys(state.hellos).length + " 台设备，" + state.online.size + " 台在线";
+  $("summary").textContent = activeDevices().length + " 台设备，" + state.online.size + " 台在线";
 }
 
 function pushTrail(s) {
@@ -139,11 +138,22 @@ function pushTrail(s) {
 
 function fmtT(ms) { const d = new Date(ms); return d.toLocaleTimeString("zh-CN", { hour12: false }); }
 
+// 前台只显示在线或最近 7 天上过线的设备；很久没动静的在后台「设备」页里看 / 删除
+const ACTIVE_MS = 7 * 24 * 3600 * 1000;
+function lastSeen(n) { return Math.max((state.hellos[n] || {}).recv || 0, (state.devices[n] || {}).recv || 0); }
+function activeDevices() {
+  const names = [...new Set([...Object.keys(state.hellos), ...Object.keys(state.devices)])];
+  return names.filter((n) => state.online.has(n) || Date.now() - lastSeen(n) < ACTIVE_MS)
+              .sort((a, b) => (state.online.has(b) - state.online.has(a)) || lastSeen(b) - lastSeen(a));
+}
 function renderDevices() {
   const box = $("devices");
-  const names = [...new Set([...Object.keys(state.hellos), ...Object.keys(state.devices)])];
-  if (!names.length) return;
-  if (!state.sel) { state.sel = names[0]; loadMapFor(state.sel); }
+  const all = new Set([...Object.keys(state.hellos), ...Object.keys(state.devices)]);
+  const names = activeDevices();
+  const old = all.size - names.length;
+  $("hiddenDevs").innerHTML = old ? `另有 ${old} 台超过 7 天没上线的设备没显示，<a href="/admin#devices">到后台查看或删除</a>` : "";
+  if (!names.length) { box.innerHTML = '<div class="kv">最近 7 天没有设备上线。</div>'; return; }
+  if (!state.sel || !names.includes(state.sel)) { state.sel = names[0]; loadMapFor(state.sel); }
   box.innerHTML = "";
   for (const n of names) {
     const h = state.hellos[n] || {}, s = state.devices[n] || {};
@@ -182,32 +192,10 @@ $("filter").oninput = renderLogs; $("level").onchange = renderLogs;
 for (const b of document.querySelectorAll(".tabs button")) {
   b.onclick = () => {
     document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("on", x === b));
-    for (const t of ["logs", "sessions", "reports", "builds"]) $("tab-" + t).hidden = t !== b.dataset.tab;
-    if (b.dataset.tab === "sessions") loadSessions();
-    if (b.dataset.tab === "reports") loadReports();
+    for (const t of ["logs", "builds"]) $("tab-" + t).hidden = t !== b.dataset.tab;
     if (b.dataset.tab === "builds") loadBuilds();
   };
 }
-async function loadSessions() {
-  const r = await api("/api/sessions"); if (!r.ok) return;
-  const list = await r.json();
-  $("sessions").innerHTML = "<tr><th>会话</th><th>大小</th><th>上传</th></tr>" + list.map((o) => {
-    const name = o.key.replace("sessions/", "");
-    return `<tr><td><a href="#" data-dl="${esc(name)}">${esc(name)}</a></td><td>${(o.size / 1e6).toFixed(1)} MB</td><td>${new Date(o.uploaded).toLocaleString("zh-CN")}</td></tr>`;
-  }).join("");
-  for (const a of document.querySelectorAll("[data-dl]")) a.onclick = async (e) => {
-    e.preventDefault();
-    const r = await api("/api/sessions/" + encodeURIComponent(a.dataset.dl)); if (!r.ok) return;
-    const u = URL.createObjectURL(await r.blob()); const x = document.createElement("a"); x.href = u; x.download = a.dataset.dl; x.click(); URL.revokeObjectURL(u);
-  };
-}
-$("reloadSessions").onclick = loadSessions;
-$("rebuildAll").onclick = async () => {
-  $("rebuildMsg").textContent = "提交中…";
-  const r = await api("/api/rebuild", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ force: true }) });
-  const d = await r.json().catch(() => ({}));
-  $("rebuildMsg").textContent = r.ok ? d.message || "已开始重建" : d.error || "失败（HTTP " + r.status + "）";
-};
 async function loadBuilds() {
   const r = await api("/api/builds"); if (!r.ok) return;
   // 后台只收签名（Ad Hoc）包；这里再过滤一次，旧的未签名包不显示
@@ -225,80 +213,6 @@ $("dlTags").onclick = async () => {
   const r = await api("/api/esl/locations.csv"); if (!r.ok) { alert("后台还没有标签位置表（App 开发模式里导入一次就会传上来）"); return; }
   const u = URL.createObjectURL(await r.blob()); const x = document.createElement("a"); x.href = u; x.download = "esl_locations.csv"; x.click(); URL.revokeObjectURL(u);
 };
-async function loadReports() {
-  const r = await api("/api/reports"); if (!r.ok) return;
-  const list = await r.json();
-  const box = $("reports"); box.innerHTML = list.length ? "" : '<div class="kv">还没有报告。电脑上跑 hpass-eval --json 后上传（见 server/telemetry/README.md）。</div>';
-  const labs = [];
-  for (const o of list.slice(0, 20)) {
-    const rr = await api("/api/" + o.key); if (!rr.ok) continue;
-    const data = await rr.json();
-    const div = document.createElement("div");
-    if (data && data.kind === "lab") {
-      // 定位实验室（Lab CI）报告：一次运行一张表，另外在最上面画各场景的趋势
-      labs.push({ key: o.key, data });
-      const pc = (v) => (v != null ? Math.round(v * 100) + "%" : "—");
-      const mm = (v) => (v != null ? (v / 100).toFixed(1) + " m" : "—");
-      div.innerHTML = `<h2>${esc(o.key.replace("reports/", ""))}</h2><div class="kv">实验室 · ${esc(data.tier)} · 每场景 ${data.runs} 个种子 · 提交 ${esc((data.commit || "").slice(0, 7))} · ${esc(data.created || "")}</div>` +
-        `<table><tr><th>场景</th><th>中位</th><th>P75</th><th>P90</th><th>错定</th><th>覆盖</th><th>首次定位</th></tr>` +
-        (data.results || []).map((x) => { const m = x.metrics;
-          return m ? `<tr><td>${esc(x.title)}<br><span class="kv">${esc(x.id)}</span></td><td>${mm(m.median_cm)}</td><td>${mm(m.p75_cm)}</td><td>${mm(m.p90_cm)}</td><td>${pc(m.wrong_fix)}</td><td>${pc(m.coverage)}</td><td>${m.first_fix_m != null ? m.first_fix_m.toFixed(1) + " m" : "—"}</td></tr>`
-                   : `<tr><td>${esc(x.title)}</td><td colspan="6">❌ 运行失败</td></tr>`; }).join("") + "</table>";
-      box.appendChild(div);
-      continue;
-    }
-    if (data && data.kind === "collection_eval") {
-      // 采集 / 定位效果评估（tools/collection_eval.py）：每张地图一行
-      const v = (x, u) => (x != null ? x + (u || "") : "—");
-      const rows = Object.entries(data.maps || {}).map(([mid, g]) => { const s = g.summary || {};
-        return `<tr><td>${esc(mid)}</td><td>${s.surveys}（${v(s.survey_path_m, " m")}）</td><td>${v(s.sessions_in_field)}</td>` +
-          `<td>${s.coverage != null ? Math.round(s.coverage * 100) + "%" : "—"}</td><td>${v(s.revisit_raw_ut, " µT")} / ${v(s.revisit_ios_ut, " µT")}</td>` +
-          `<td>${s.live_scored}/${s.live_sessions}</td><td>${v(s.live_err_rms_m, " m")}</td><td>${v(s.live_jumps_per_min)}</td>` +
-          `<td>${s.review_sessions ? `${v(s.review_err_median_m, " m")} / ${v(s.review_err_p90_m, " m")}（${s.review_sessions} 次）` : "—"}</td></tr>`; }).join("");
-      div.innerHTML = `<h2>${esc(o.key.replace("reports/", ""))}</h2><div class="kv">采集 / 定位效果评估 · ${esc(data.created || "")}</div>` +
-        `<table><tr><th>地图</th><th>建图采集</th><th>进磁场图</th><th>覆盖</th><th>回访一致性 原始 / iOS</th><th>可评定位</th><th>定位误差</th><th>跳 &gt;3 m /分钟</th><th>视觉复核 中位 / P90</th></tr>${rows}</table>`;
-      box.appendChild(div);
-      continue;
-    }
-    if (!Array.isArray(data)) {
-      // 云端融合报告
-      const sess = (data.sessions || []).map((s) => `<tr><td>${esc(s.name)}</td><td>${s.cells}</td><td>${s.offset.map((x) => x.toFixed(1)).join(" / ")}</td><td>${s.component}</td><td>${esc((s.warnings || []).join("；"))}</td></tr>`).join("");
-      const corr = data.corrections || {};
-      const qual = (data.quality || []).map((q) => { const c = corr[q.name];
-        return `<tr><td>${q.kept ? "✅" : "❌"} ${esc(q.name)}</td><td>${c ? c.beforeMedianM + " → " + c.afterMedianM + " m（挪 " + c.maxShiftM + " m）" : "—"}</td>` +
-          `<td>${q.bleMedianM != null ? q.bleMedianM + " m（最差 " + q.bleWorstM + "）" : "—"}</td><td>${q.magResidualUT != null ? q.magResidualUT + " µT（最差 " + q.magWorstUT + "）" : "—"}</td>` +
-          `<td>${esc(q.reason || (q.droppedSpans.length ? "丢掉 " + q.droppedSpans.map((x) => x[0] + "–" + x[1] + " 秒").join("、") : "全部合格"))}</td></tr>`; }).join("");
-      const tests = (data.tests || []).map((x) => `<tr><td>${esc(x.session)}</td><td>${x.inMapMedianCm != null ? Math.round(x.inMapMedianCm) + " cm" : "—"}</td><td>${x.inMapP90Cm != null ? Math.round(x.inMapP90Cm) + " cm" : "—"}</td><td>${x.jumps}</td></tr>`).join("");
-      div.innerHTML = `<h2>${esc(o.key.replace("reports/", ""))}</h2>
-        <div class="kv">${esc(data.name || "")} · 磁场 ${data.fieldCells} 格 · 蓝牙 ${data.bleTags} 个标签 · 覆盖 ${data.coverage != null ? (data.coverage * 100).toFixed(1) + "%" : "—"} · 包 ${Math.round((data.packageBytes || 0) / 1024)} KB · ${data.components} 个连通分量</div>
-        ${(data.warnings || []).map((w) => `<div class="log warn">${esc(w)}</div>`).join("")}
-        ${(data.zones || []).length ? `<div class="kv">采集区域：${data.zones.map((z) => `${z.id === data.nextZone ? "👉 " : ""}${esc(z.name)} ${Math.round(z.fraction * 100)}%${z.done ? " ✅" : ""}`).join(" · ")}${data.nextZone ? `（下次采区域 ${data.nextZone}）` : "（全部采完）"}</div>` : ""}
-        ${qual ? `<table><tr><th>质量筛选</th><th>标签修正（人−标签中位）</th><th>标签距离</th><th>磁场残差</th><th>结果</th></tr>${qual}</table>` : ""}
-        <table><tr><th>会话</th><th>格</th><th>偏移 |B|/Bz/Bh µT</th><th>分量</th><th>提示</th></tr>${sess}</table>
-        ${tests ? `<table><tr><th>测试会话</th><th>覆盖区中位</th><th>P90</th><th>跳</th></tr>${tests}</table>` : ""}
-        ${(data.unfinishedCorridors || []).length ? `<div class="kv">没涂完一半的通道：${esc(data.unfinishedCorridors.slice(0, 30).join("、"))}</div>` : ""}`;
-      box.appendChild(div);
-      continue;
-    }
-    const rows = data;
-    div.innerHTML = `<h2>${esc(o.key.replace("reports/", ""))}</h2><table><tr><th>测试会话</th><th>中位</th><th>P90</th><th>≤1m</th><th>跳</th><th>首次定位</th></tr>` +
-      rows.map((x) => `<tr><td>${esc(x.session)}</td><td>${x.medianCm != null ? Math.round(x.medianCm) + " cm" : "—"}</td><td>${x.p90Cm != null ? Math.round(x.p90Cm) + " cm" : "—"}</td><td>${x.within1m != null ? Math.round(x.within1m * 100) + "%" : "—"}</td><td>${x.jumps}</td><td>${x.firstFixM != null ? x.firstFixM.toFixed(1) + " m" : "没定到"}</td></tr>`).join("") + "</table>";
-    box.appendChild(div);
-  }
-  if (labs.length) {
-    // 趋势：各场景最近几次的中位 / 错定（左旧右新）
-    const runs = labs.slice().reverse();
-    const ids = [...new Set(runs.flatMap((l) => (l.data.results || []).map((x) => x.id)))];
-    const cell = (l, id) => { const x = (l.data.results || []).find((y) => y.id === id); const m = x && x.metrics;
-      return m && m.median_cm != null ? `${(m.median_cm / 100).toFixed(1)} m / ${Math.round((m.wrong_fix || 0) * 100)}%` : "—"; };
-    const t = document.createElement("div");
-    t.innerHTML = `<h2>定位实验室趋势（中位 / 错定，左旧右新）</h2><table><tr><th>场景</th>${runs.map((l) => `<th>${esc((l.data.commit || "").slice(0, 7) || l.key.slice(-12))}</th>`).join("")}</tr>` +
-      ids.map((id) => `<tr><td>${esc(id)}</td>${runs.map((l) => `<td>${cell(l, id)}</td>`).join("")}</tr>`).join("") + "</table>";
-    box.prepend(t);
-  }
-}
-$("reloadReports").onclick = loadReports;
-
 // ---- 地图 ----
 async function loadMapFor(dev) {
   const h = state.hellos[dev]; const id = h && h.mapId; if (!id || state.maps[id]) return;
@@ -342,7 +256,9 @@ function draw() {
     for (const w of m.walls) rect(w, w.type === "MapWall" ? col("--wall") : w.type === "MapDoor" ? "#a16207" : "#22d3ee");
     $("mapInfo").textContent = (m.name || h.mapName || "") + " · " + (m.width / 100).toFixed(0) + " × " + (m.height / 100).toFixed(0) + " m";
   }
+  const shown = new Set(activeDevices());
   for (const [dev, s] of Object.entries(state.devices)) {
+    if (!shown.has(dev)) continue;
     if ((state.hellos[dev] || {}).mapId !== h.mapId || s.x == null) continue;
     const t = state.trails[dev] || [];
     ctx.strokeStyle = "rgba(22,163,74,.7)"; ctx.lineWidth = 2; ctx.beginPath();

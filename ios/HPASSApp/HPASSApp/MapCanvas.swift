@@ -81,6 +81,8 @@ struct MapCanvas: View {
     var nextLane: (Point2, Point2)?
     /// 可能变了的地方（1 m 的橙色方块）
     var alertSpots: [Point2] = []
+    /// 已采路线（建图页「已采路线」）：每段一条折线，按磁场一致性着色；faint = 被筛掉、只当参照
+    var surveyRoutes: [SurveyRouteStroke] = []
     /// 寻找模式：高亮这个货架（红框）
     var highlightShelf: String?
     var showHeading = true
@@ -271,6 +273,47 @@ struct MapCanvas: View {
                 dragOffset = .zero
                 dragMoved = false
             }
+    }
+
+    // MARK: 已采路线
+
+    /// 筛掉的细淡线在底下；选中的路线粗线、末端箭头表示走的方向；「!」= 对不上而且更可能是这段漂偏了
+    private func drawSurveyRoutes(ctx: GraphicsContext, t: MapTransform) {
+        for r in surveyRoutes where r.points.count >= 2 {
+            var p = Path()
+            p.move(to: t.toScreen(r.points[0]))
+            for q in r.points.dropFirst() { p.addLine(to: t.toScreen(q)) }
+            if r.faint {
+                ctx.stroke(p, with: .color(r.color.opacity(0.22)),
+                           style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                continue
+            }
+            if r.selected {
+                ctx.stroke(p, with: .color(DS.Palette.accent.opacity(0.35)),
+                           style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .round))
+            }
+            ctx.stroke(p, with: .color(r.color),
+                       style: StrokeStyle(lineWidth: r.selected ? 4 : 2.5, lineCap: .round, lineJoin: .round))
+            // 末端箭头：从末端往回找一个离开 6 点以上的点定方向
+            let b = t.toScreen(r.points[r.points.count - 1])
+            if let a = r.points.dropLast().reversed().lazy.map({ t.toScreen($0) })
+                .first(where: { hypot($0.x - b.x, $0.y - b.y) >= 6 }) {
+                let ang = atan2(b.y - a.y, b.x - a.x)
+                var head = Path()
+                head.move(to: b)
+                head.addLine(to: CGPoint(x: b.x - 8 * cos(ang - 0.5), y: b.y - 8 * sin(ang - 0.5)))
+                head.addLine(to: CGPoint(x: b.x - 8 * cos(ang + 0.5), y: b.y - 8 * sin(ang + 0.5)))
+                head.closeSubpath()
+                ctx.fill(head, with: .color(r.color))
+            }
+        }
+        for r in surveyRoutes where r.warning && !r.faint && r.points.count >= 2 {
+            let c = t.toScreen(r.points[r.points.count / 2])
+            let rect = CGRect(x: c.x - 8, y: c.y - 8, width: 16, height: 16)
+            ctx.fill(Path(ellipseIn: rect), with: .color(r.color))
+            ctx.stroke(Path(ellipseIn: rect), with: .color(.white), lineWidth: 1.5)
+            ctx.draw(Text("!").font(.system(size: 11, weight: .heavy)).foregroundColor(.white), at: c, anchor: .center)
+        }
     }
 
     // MARK: 变换
@@ -475,6 +518,8 @@ struct MapCanvas: View {
                          with: .color(hit ? Color.orange : Color.secondary.opacity(0.45)))
             }
         }
+
+        if !surveyRoutes.isEmpty { drawSurveyRoutes(ctx: ctx, t: t) }
 
         // 规划路线：白色描边 + 渐变粗线 + 终点旗标
         if let route, route.nodes.count >= 2 {

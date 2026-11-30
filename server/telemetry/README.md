@@ -22,7 +22,7 @@ main 上 `server/telemetry` 有改动时，GitHub Actions「Deploy telemetry wor
 
 **重建地图按钮 / 采集上传后自动重建**：再加一个 Actions 密钥 `MAP_BUILD_TOKEN`：GitHub → Settings → Developer settings → Fine-grained tokens → Generate，
 Repository access 只选本仓库，Permissions → Actions 选 Read and write。加好后手动跑一次「Deploy telemetry worker」，它会写成 Worker secret `GH_TOKEN`。
-之后 App「地图库 → 让云端重新生成当前地图」、看板「会话」页的「强制重建全部地图」都能用；建图采集传上来也会自动触发重建。
+之后 App「地图库 → 让云端重新生成当前地图」、后台「会话」页的「强制重建全部地图」都能用；建图采集传上来也会自动触发重建。
 
 ## App 里
 
@@ -31,9 +31,18 @@ Repository access 只选本仓库，Permissions → Actions 选 Read and write�
 - 「采集结束自动上传会话」默认开，也可以在「导出给电脑建图」里手动上传；
 - 连上时自动上传当前地图（看板画地图用），切换地图会重新上传。
 
-## 看板
+## 前台看板和后台
 
-浏览器打开部署地址，输入口令，点「连接」。左边设备列表，中间地图（滚轮缩放、拖动），右边日志 / 会话 / 评估 / 下载。
+两个页面用同一个口令（浏览器记住一次，两边都能用）：
+
+- **前台** `/`：日常看。左边设备列表（只显示在线或 7 天内上过线的），中间地图（滚轮缩放、拖动），右边日志 / 下载。
+- **后台** `/admin`：管理。
+  - 「会话」：按上传日期列出全部会话，标出数据集清单里的 dev / holdout；可以勾选「隐藏」/「恢复」，或一键隐藏 14 天前的。
+    隐藏只是看板不显示（名单存在 R2 `config/archive.json`），会话文件不删，云端建图、定位实验室、数据集照常用；
+    `GET /api/sessions` 还是返回全部会话，隐藏的多一个 `archived: true`。「强制重建全部地图」也在这里。
+  - 「设备」：所有记得的设备和最后上线时间；「删除记录」只删看板记住的设备信息和最后位置，R2 里的日志、会话不动，设备再连上会重新出现。
+  - 「评估」：评估报告和定位实验室趋势。
+  - 建图路线页 `/routes` 从后台进。
 
 「下载」只放签名（Ad Hoc）安装包：GitHub Actions 的「iOS Ad Hoc (signed)」跑完自动传上来，用 iPhone 的 Safari 打开看板点「安装到 iPhone」即可（手机要先在开发者网站登记）。未签名包后台不收，只在 CI 运行的 Artifacts 里（见 `docs/sideload.md`）。
 
@@ -48,7 +57,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" --data-binary @report.json \
   https://hpass-telemetry.<你的子域>.workers.dev/api/reports/$(date +%Y%m%d_%H%M).json
 ```
 
-会话 zip 从看板「会话」里下载、解压就是 hpass-eval 要的目录。
+会话 zip 从后台「会话」里下载、解压就是 hpass-eval 要的目录。
 
 ## 本地调试
 
@@ -61,7 +70,10 @@ npx wrangler dev        # http://localhost:8787
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/` | 看板 |
+| GET | `/` | 前台看板 |
+| GET | `/admin` | 后台（会话隐藏 / 恢复、设备记录、评估） |
+| PUT/GET | `/api/config/archive` | 后台隐藏的会话名（JSON 数组，不带 .zip），只影响看板显示 |
+| GET | `/api/devices`、DELETE `/api/devices/<名字>` | 看板记住的设备（hello / 最新状态 / 在线）；删除一台的记录（日志、会话不动） |
 | GET | `/ws?role=device&device=名字&token=…` | App 连这里，发 JSON（单条或数组）：`hello` / `log` / `state` |
 | GET | `/ws?role=viewer&token=…` | 看板连这里，先收 `snapshot`，之后实时收设备消息和 `online` |
 | PUT/GET | `/api/sessions/<名字>.zip`、GET `/api/sessions` | 会话上传 / 下载 / 列表 |

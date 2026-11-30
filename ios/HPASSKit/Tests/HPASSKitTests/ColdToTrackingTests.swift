@@ -45,8 +45,9 @@ final class ColdToTrackingTests: XCTestCase {
 
     func testLiveColdStartSwitchesToTrackingStrategy() {
         XCTAssertTrue(MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 240).trackingAfterColdConvergence)
-        XCTAssertTrue(MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 4613).trackingAfterColdConvergence)
-        XCTAssertTrue(MagneticConfig.liveColdStart(visualOdometry: true).trackingAfterColdConvergence)
+        XCTAssertTrue(MagneticConfig.liveColdStart(visualOdometry: true, mapAreaM2: 240).trackingAfterColdConvergence)
+        XCTAssertFalse(MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 4613).trackingAfterColdConvergence)
+        XCTAssertFalse(MagneticConfig.liveColdStart(visualOdometry: true).trackingAfterColdConvergence)
         XCTAssertFalse(MagneticConfig().trackingAfterColdConvergence)
         XCTAssertFalse(MagneticConfig.tracking(odometry: .pdr).trackingAfterColdConvergence)
     }

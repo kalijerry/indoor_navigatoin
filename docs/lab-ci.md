@@ -6,10 +6,12 @@
 
 | 触发 | 档位 | 场景 | 结果去哪 |
 |---|---|---|---|
-| PR（改了 `ios/HPASSKit/Sources`、`tools/lab`、`tools/bench`） | pr | 核心公开场景（含真实 IMU 的 `public/imu/track-mag`、`public/imu/cold-mag-radio`）+ 自采场景，每场景 3 个随机种子 | PR 评论（只保留一条，每次更新）+ 运行 Summary；**有退步 PR 检查失败** |
+| PR（改了 `ios/HPASSKit/Sources`（导航路线规划 `Routing/`、`hpass-replay` 除外）、`tools/lab`、`tools/bench`；只改看板、后台、App 界面、文档的 PR 不跑） | pr | 核心公开场景（含真实 IMU 的 `public/imu/track-mag`、`public/imu/cold-mag-radio`）+ 自采场景，每场景 3 个随机种子 | PR 评论（只保留一条，每次更新）+ 运行 Summary；**有退步 PR 检查失败** |
 | push 到 main | pr | 同上 | 看板「评估」 |
 | 每晚 北京时间 02:00 | nightly | 全部场景，5 个种子 | 看板「评估」，最上面是趋势表 |
 | 手动（Actions → Lab → Run workflow） | 可选 | 可只跑某些场景 | 可勾「把这次结果提成新基线」 |
+
+回放按托管机核数并行（`lab.py run --jobs`、`cold_start_replay.py --jobs`，CI 里取 `hw.ncpu`）：hpass-eval 单线程，各次回放互不共享文件、结果按固定顺序汇总，所以并行只缩短时间，不改变数字。
 
 工作流：[.github/workflows/lab.yml](../.github/workflows/lab.yml)；场景、门槛、档位：[tools/lab/suite.json](../tools/lab/suite.json)；运行器：[tools/lab/lab.py](../tools/lab/lab.py)。
 
