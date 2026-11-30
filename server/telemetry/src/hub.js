@@ -38,6 +38,23 @@ export class Hub {
       this.broadcast(msg);
       return new Response("ok");
     }
+    // 后台「设备」页：列出所有记得的设备（含很久没上线的）
+    if (url.pathname === "/devices" && request.method === "GET") {
+      return new Response(JSON.stringify({ states: this.states, hellos: this.hellos, online: this.onlineDevices() }),
+        { headers: { "content-type": "application/json; charset=utf-8" } });
+    }
+    // 后台删除一台设备的记录（只删看板记住的 hello / 最新状态 / 内存里的日志行；R2 里的日志分块、会话都不动）。
+    // 设备以后再连上会重新出现。
+    if (url.pathname === "/forget" && request.method === "POST") {
+      const { device } = await request.json();
+      const had = device in this.hellos || device in this.states;
+      delete this.hellos[device];
+      delete this.states[device];
+      this.recent = this.recent.filter((m) => m.device !== device);
+      await this.ctx.storage.put({ states: this.states, hellos: this.hellos, recent: this.recent });
+      this.broadcast({ type: "forget", device, t: Date.now() });
+      return new Response(JSON.stringify({ ok: true, had }), { headers: { "content-type": "application/json; charset=utf-8" } });
+    }
     const role = url.searchParams.get("role") === "device" ? "device" : "viewer";
     const device = (url.searchParams.get("device") || "unknown").slice(0, 60);
     const pair = new WebSocketPair();
