@@ -1,4 +1,6 @@
 """定位实验室 lab.py 的单元测试：指标、档位、基线对比、走一遍协议的配对、报告，以及用假的 hpass-eval 跑通整条流程。"""
+from contextlib import redirect_stderr
+import io
 import json
 import sys
 import tempfile
@@ -6,6 +8,7 @@ import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "lab"))
@@ -452,6 +455,79 @@ class EndToEndTests(unittest.TestCase):
             md, regressed = lab.build_report(res, base, SUITE)
             self.assertTrue(regressed)
             self.assertIn("运行失败", md)
+
+
+class PrivateBaselineTests(unittest.TestCase):
+    def test_baseline_writes_successful_private_aggregates_only(self):
+        public = {"id": "public/example", "metrics": {"replays": 1}}
+        private = [{"id": f"private/site-fixture{i}/track", "metrics": {"replays": 2},
+                    "office": {"all": {"replays": 2}}, "session": "do-not-store"} for i in range(3)]
+        failed = {"id": "private/site-failed/track", "error": "do-not-store"}
+        with tempfile.TemporaryDirectory() as td:
+            results, baseline = Path(td) / "results.json", Path(td) / "baseline.json"
+            args = ["baseline", "--results", str(results), "--out", str(baseline), "--require-private"]
+            res = {"tier": "nightly", "runs": 5, "results": [public, failed, *private]}
+            results.write_text(json.dumps(res), encoding="utf-8")
+            self.assertEqual(lab.main(args), 0)
+            baseline_text = baseline.read_text(encoding="utf-8")
+            rows = json.loads(baseline_text)["results"]
+            self.assertEqual(rows, [public, *[{k: r[k] for k in ("id", "metrics", "office")} for r in private]])
+            self.assertNotIn("do-not-store", baseline_text)
+
+            res["results"] = [public, failed]
+            results.write_text(json.dumps(res), encoding="utf-8")
+            with redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(lab.main(args), 1)
+            self.assertIn("没有自采场景的成功结果", errors.getvalue())
+            self.assertEqual(baseline.read_text(encoding="utf-8"), baseline_text)
+
+    def test_private_preparation_uses_only_approved_office_dev(self):
+        office_mid, other_mid = "fixture-office", "fixture-other-site"
+        allowed, other = "dev-survey", "other-site-survey"
+        rows = {allowed: office_mid, "unknown-office": office_mid, "holdout": office_mid,
+                "excluded": office_mid, other: other_mid}
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            dataset = work / "office-v1.json"
+            dataset.write_text(json.dumps({
+                "map": {"map_id": office_mid},
+                "sets": {"dev": [{"name": allowed}], "holdout": [{"name": "holdout"}]},
+                "excluded": [{"name": "excluded"}],
+            }), encoding="utf-8")
+            downloaded = []
+
+            def request(url, token, route):
+                if route.startswith("/api/maps/"):
+                    return b"{}"
+                if route == "/api/sessions":
+                    return json.dumps([{"key": f"sessions/{name}.zip"} for name in rows]).encode()
+                name = route.removeprefix("/api/sessions/").removesuffix(".zip")
+                downloaded.append(name)
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as z:
+                    z.writestr(f"{name}/meta.json", "{}")
+                return buf.getvalue()
+
+            def group(dirs):
+                groups = {}
+                for d in dirs:
+                    groups.setdefault(rows[d.name], {"build": []})["build"].append((d, {}))
+                return groups
+
+            prepared = {}
+
+            def prepare(mid, groups, *_):
+                prepared[mid] = [d.name for d, _ in groups["build"]]
+                return {"label": lab.site_label(mid, "")}
+
+            with patch.dict("os.environ", {"HPASS_URL": "office.invalid", "HPASS_TOKEN": "fixture-secret"}), \
+                 patch.object(lab, "OFFICE_DATASET", dataset), patch.object(lab, "backend_exclude", return_value=set()), \
+                 patch.object(lab, "_req", side_effect=request), patch.object(lab, "usable_dirs", side_effect=lambda ds: ds), \
+                 patch.object(lab, "group_sessions", side_effect=group), patch.object(lab, "prepare_site", side_effect=prepare):
+                self.assertEqual(len(lab.prepare_private(work)), 2)
+            self.assertNotIn("holdout", downloaded)
+            self.assertNotIn("excluded", downloaded)
+            self.assertEqual(prepared, {office_mid: [allowed], other_mid: [other]})
 
 
 if __name__ == "__main__":

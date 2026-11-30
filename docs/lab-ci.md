@@ -13,6 +13,15 @@
 
 工作流：[.github/workflows/lab.yml](../.github/workflows/lab.yml)；场景、门槛、档位：[tools/lab/suite.json](../tools/lab/suite.json)；运行器：[tools/lab/lab.py](../tools/lab/lab.py)。
 
+### 办公室双版本回放（只报告）
+
+同仓 PR 改到 HPASSKit 源码或包配置、`office_wall_replay.py` 或 Lab 工作流时，macOS CI 用
+`git archive` 取 PR base / head 两个准确的提交，各自编译 `hpass-eval`。两边用同一批
+office-v1 开发集数据、每条实时定位会话各跑 3 次，不用摄像头定位、蓝牙或真值轨迹。
+PR 的 Lab 评论与 Summary 只放聚合表：>3 m 跳点次数、输出轨迹与对应区间 PDR 的路程比、报位置比例。
+缺少后台凭据或收到 HTTP 401/403 显示 `skipped: no access`；其他回放错误也不拦合并。
+手动指定 `only=office-wall` 时仅运行此回放，比较默认分支与所选 ref；如需前后版本不同，请选非默认分支。
+
 ## 数据和协议
 
 **公开数据**（每次都跑，不需要任何口令）：Microsoft Indoor Location Competition 2.0 商场一层（MIT 许可，CI 里下载并缓存）。测试会话的位姿是合成漂移，见 [benchmark.md](benchmark.md)。
@@ -46,6 +55,7 @@
 合成位姿只有旋转，老数据集不用翻。ILC 只有手持，口袋 / 包 / 摆臂只能靠自采的 office-carry 协议量。
 
 **自采数据**（有后台口令时自动加入）：后台里每张地图的建图会话和测试会话（采集时打开「这次是测试会话」）。
+office-v1 只回放 [已批准的开发集](datasets/README.md)，不下载清单中已知的封存和排除会话。
 
 | 协议 | 做法 |
 |---|---|
@@ -173,6 +183,15 @@ App **不报位置，也不报很自信的错位置**：实时定位页冷启动
 1. 第一次：还没有 `baseline.json`，实验室只报告不拦。合并后手动跑一次 nightly 并勾「把这次结果提成新基线」，工作流会推一个 `lab/baseline-<运行号>` 分支并尝试开 PR（仓库设置里没允许 Actions 开 PR 时，日志里给出手动开 PR 的链接）。
 2. 之后：算法有了确定的改善（报告里一片 🟢），同样操作更新基线，把进步「锁住」。
 3. 加新场景：改 `suite.json`；新场景没有基线时标 🆕，不拦。
+
+刷新基线必须使用完整 nightly 档，不填 `only`。写入公开场景和成功的自采场景（只含站点代号及聚合指标）；
+如果没有成功的自采结果，不更新基线。合并本工作流后，在仓库目录执行：
+
+```bash
+gh workflow run lab.yml --ref main -f tier=nightly -f update_baseline=true
+```
+
+审核生成的基线 PR 时确认三个自采站点均有成功场景；如果缺站点，先检查 CI 口令权限、站点代号盐和回放报告。
 
 ## 本地
 

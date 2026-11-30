@@ -54,6 +54,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SUITE = HERE / "suite.json"
+OFFICE_DATASET = ROOT / "docs" / "datasets" / "office-v1.json"
 sys.path.insert(0, str(HERE))
 
 import office_metrics  # noqa: E402
@@ -449,6 +450,10 @@ def prepare_private(work: Path) -> list[dict]:
     raw = work / "private-raw"
     raw.mkdir(parents=True, exist_ok=True)
     exclude = backend_exclude(url, token)
+    # CI may use a token that also sees sealed sessions. Never use those in a Lab baseline.
+    office = json.loads(OFFICE_DATASET.read_text(encoding="utf-8"))
+    office_dev = {r["name"] for r in office["sets"]["dev"]}
+    exclude.update(r["name"] for r in office["sets"]["holdout"] + office["excluded"])
     dirs = []
     for o in json.loads(_req(url, token, "/api/sessions")):
         name = o["key"].split("/", 1)[1]
@@ -460,6 +465,9 @@ def prepare_private(work: Path) -> list[dict]:
     dirs = usable_dirs(dirs)
     manifest = []
     for mid, g in sorted(group_sessions(dirs).items()):
+        if mid == office["map"]["map_id"]:
+            g = {kind: [(d, meta) for d, meta in sessions if d.name in office_dev]
+                 for kind, sessions in g.items()}
         if not g["build"]:
             continue
         try:
@@ -805,6 +813,7 @@ def main(argv=None):
     p = sub.add_parser("baseline")
     p.add_argument("--results", type=Path, required=True)
     p.add_argument("--out", type=Path, default=HERE / "baseline.json")
+    p.add_argument("--require-private", action="store_true", help="没有自采场景的成功结果时不替换基线")
     a = ap.parse_args(argv)
     suite = load_suite()
     if hasattr(sys.stdout, "reconfigure"):
@@ -835,6 +844,9 @@ def main(argv=None):
         keep = {"tier": res["tier"], "runs": res["runs"], "commit": res.get("commit"), "created": res.get("created"),
                 "results": [{"id": r["id"], "metrics": r["metrics"], **({"office": r["office"]} if r.get("office") else {})}
                             for r in res["results"] if r.get("metrics")]}
+        if a.require_private and not any(r["id"].startswith("private/") for r in keep["results"]):
+            print("未更新基线：没有自采场景的成功结果。请检查 CI 数据权限和回放报告。", file=sys.stderr)
+            return 1
         a.out.write_text(json.dumps(keep, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         print(f"基线已写入 {a.out}（{len(keep['results'])} 个场景）")
     return 0
