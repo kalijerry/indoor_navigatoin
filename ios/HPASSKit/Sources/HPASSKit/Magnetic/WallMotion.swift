@@ -1,5 +1,37 @@
 import Foundation
 
+struct WallMotionContact {
+    enum Obstacle: String { case wall, furniture, unknown }
+    enum Approach: String { case grazing, headOn = "head_on", unknown }
+    var obstacle: Obstacle = .unknown
+    var approach: Approach = .unknown
+    var tangent: Point2?
+}
+
+struct WallMotionDiagnostic {
+    var contact: WallMotionContact?
+    var slideAttempted = false
+    var lateralAttempted = false
+    var belowGlobalRetryGate = false
+
+    mutating func record(_ result: WallMotionResult) {
+        contact = result.contact
+        recordAttempts(result)
+    }
+
+    mutating func recordAttempts(_ result: WallMotionResult) {
+        slideAttempted = slideAttempted || result.slideAttempted
+        lateralAttempted = lateralAttempted || result.lateralAttempted
+    }
+}
+
+struct WallMotionResult {
+    var point: Point2?
+    var contact: WallMotionContact
+    var slideAttempted = false
+    var lateralAttempted = false
+}
+
 /// Local faces for PDR collision response. Faces only supply an angle; the navigation
 /// raster and door checks remain authoritative about which segments are traversable.
 struct WallMotionFaces {
@@ -7,6 +39,7 @@ struct WallMotionFaces {
         let a: Point2
         let tangent: Point2
         let length: Double
+        let obstacle: WallMotionContact.Obstacle
 
         func distanceSquared(to p: Point2) -> Double {
             let t = min(length, max(0, (p - a).dot(tangent)))
@@ -20,14 +53,14 @@ struct WallMotionFaces {
 
     init(floor: [[Point2]], walls: [MapRect] = [], furniture: [ShelfRect],
          obstaclePolygons: [[Point2]] = [], wallMargin: Double = 0, furnitureMargin: Double) {
-        func faces(_ polygons: [[Point2]]) -> [Face] {
+        func faces(_ polygons: [[Point2]], as obstacle: WallMotionContact.Obstacle) -> [Face] {
             polygons.flatMap { polygon -> [Face] in
                 guard polygon.count >= 3 else { return [] }
                 return polygon.indices.compactMap { i in
                     let a = polygon[i], v = polygon[(i + 1) % polygon.count] - a
                     let length = v.length
                     guard length.isFinite, length > 0.01 else { return nil }
-                    return Face(a: a, tangent: v * (1 / length), length: length)
+                    return Face(a: a, tangent: v * (1 / length), length: length, obstacle: obstacle)
                 }
             }
         }
@@ -37,13 +70,13 @@ struct WallMotionFaces {
             let y = Point2(-sin(r), cos(r)) * (height / 2 + margin)
             return [center - x - y, center + x - y, center + x + y, center - x + y]
         }
-        solids = faces(walls.map { rect($0.center, $0.width, $0.thickness, $0.rotationDeg, wallMargin) }
-            + furniture.map { rect(Point2($0.x, $0.y), $0.width, $0.height, $0.rotation, furnitureMargin) }
-            + obstaclePolygons)
-        outlines = faces(floor)
+        solids = faces(walls.map { rect($0.center, $0.width, $0.thickness, $0.rotationDeg, wallMargin) }, as: .wall)
+            + faces(furniture.map { rect(Point2($0.x, $0.y), $0.width, $0.height, $0.rotation, furnitureMargin) }, as: .furniture)
+            + faces(obstaclePolygons, as: .unknown)
+        outlines = faces(floor, as: .wall)
     }
 
-    func tangent(at contact: Point2, tolerance: Double) -> Point2? {
+    func contact(at contact: Point2, tolerance: Double, intended: Point2) -> WallMotionContact {
         // Prefer physical objects to unit boundaries (unit outlines often overlap walls).
         for group in [solids, outlines] {
             var best: Face?
@@ -58,10 +91,12 @@ struct WallMotionFaces {
             if group.contains(where: {
                 abs($0.tangent.dot(face.tangent)) < 0.90
                     && $0.distanceSquared(to: contact) <= cornerTolerance * cornerTolerance
-            }) { return nil }
-            return face.tangent
+            }) { return WallMotionContact(obstacle: face.obstacle) }
+            let along = abs(intended.dot(face.tangent))
+            let approach: WallMotionContact.Approach = along >= max(1, 0.55 * intended.length) ? .grazing : .headOn
+            return WallMotionContact(obstacle: face.obstacle, approach: approach, tangent: face.tangent)
         }
-        return nil
+        return WallMotionContact()
     }
 }
 
@@ -71,11 +106,9 @@ extension WalkableMap {
         isRouteSegmentClear(from: a, to: b) && !(rooms?.routeCrossesWithoutDoor(from: a, to: b) ?? false)
     }
 
-    /// Call only for a blocked proposal. Project the intended (not noisy) course; head-on
-    /// motion has no usable tangent. An optional retry adds bounded clearance on the start side.
-    func wallMotionSlide(from start: Point2, toward proposed: Point2, intended: Point2,
-                         jitterCm: Double = 0, retryShiftCm: Double? = nil) -> Point2? {
-        guard let faces = wallMotionFaces, isWalkable(start), intended.length >= 1 else { return nil }
+    /// Identify the first obstruction from the walkable side, not the edge nearest the endpoint.
+    func wallMotionContact(from start: Point2, toward proposed: Point2, intended: Point2) -> WallMotionContact {
+        guard let faces = wallMotionFaces, isWalkable(start), intended.length >= 1 else { return WallMotionContact() }
         var lo = 0.0, hi = 1.0
         let delta = proposed - start
         for _ in 0..<6 {
@@ -83,23 +116,35 @@ extension WalkableMap {
             if wallMotionIsClear(from: start, to: start + delta * mid) { lo = mid } else { hi = mid }
         }
         let contact = start + delta * ((lo + hi) / 2)
-        guard let tangent = faces.tangent(at: contact, tolerance: 1.1 * cellCm) else { return nil }
+        return faces.contact(at: contact, tolerance: 1.1 * cellCm, intended: intended)
+    }
+
+    /// Call only for a blocked proposal. Head-on motion has no usable tangent; optional
+    /// lateral clearance does not change this rule and never crosses to the other side.
+    func wallMotionSlide(from start: Point2, toward proposed: Point2, intended: Point2,
+                         jitterCm: Double = 0, retryShiftCm: Double? = nil) -> WallMotionResult {
+        let contact = wallMotionContact(from: start, toward: proposed, intended: intended)
+        var result = WallMotionResult(point: nil, contact: contact)
+        guard contact.approach == .grazing, let tangent = contact.tangent else { return result }
+        result.slideAttempted = true
         let along = tangent * intended.dot(tangent)
-        guard along.length >= max(1, 0.55 * intended.length) else { return nil }
         let normal = Point2(-tangent.y, tangent.x)
         let projected = start + along
         if wallMotionIsClear(from: start, to: projected) {
             let jittered = projected + normal * jitterCm
-            return jitterCm != 0 && wallMotionIsClear(from: start, to: jittered) ? jittered : projected
+            result.point = jitterCm != 0 && wallMotionIsClear(from: start, to: jittered) ? jittered : projected
+            return result
         }
-        guard let shift = retryShiftCm else { return nil }
+        guard let shift = retryShiftCm else { return result }
         // The normal component of the rejected move tells which side is away from the contact.
-        let inward = delta.dot(normal)
-        guard abs(inward) > 1 else { return nil }
+        let inward = (proposed - start).dot(normal)
+        guard abs(inward) > 1 else { return result }
+        result.lateralAttempted = true
         let base = start + normal * (inward > 0 ? -shift : shift)
         let target = base + along
         guard wallMotionIsClear(from: start, to: base), wallMotionIsClear(from: base, to: target),
-              wallMotionIsClear(from: start, to: target) else { return nil }
-        return target
+              wallMotionIsClear(from: start, to: target) else { return result }
+        result.point = target
+        return result
     }
 }

@@ -56,6 +56,7 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertIsNone(stats["wall_hits"])
         self.assertIsNone(stats["coast_time_share"])
         self.assertIsNone(stats["longest_coast_m"])
+        self.assertIsNone(stats["stall_classes"])
 
     def test_coast_aggregates_use_elapsed_time_and_break_at_tracking_or_run_boundary(self):
         with tempfile.TemporaryDirectory() as td:
@@ -106,6 +107,32 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(replay.stall_count(rows), 2)
         self.assertIsNone(replay.stall_count([row(0, 0, None), row(200, 0, None)]))
         self.assertEqual(replay.stall_count([row(0, 0, 100), row(100, 30, 800)]), 0)
+
+    def test_stall_classes_use_one_vote_per_full_plateau_and_keep_missing_separate(self):
+        with tempfile.TemporaryDirectory() as td:
+            track = Path(td) / "odo.csv"
+            track.write_text(
+                "session,run,t_ms,ref_x,ref_y,odo_x,odo_y,est_x,est_y,converged,coasting,wall_motion\n"
+                "a,1,1000,,,0,0,0,0,1,0,\n"
+                "a,1,1500,,,60,0,0,0,1,0,furniture:head_on:0:0:0\n"
+                "a,1,2000,,,120,0,0,0,1,1,wall:grazing:1:0:1\n"
+                "a,1,2500,,,180,0,0,0,1,1,wall:grazing:1:1:0\n"
+                "a,1,3000,,,240,0,,,0,0,\n"
+                "a,1,3500,,,300,0,100,0,1,1,\n"
+                "a,1,4000,,,400,0,100,0,1,1,furniture:head_on:0:0:0\n"
+                "a,2,1000,,,0,0,0,0,1,0,\n"
+                "a,2,2000,,,100,0,0,0,1,0,\n", encoding="utf-8")
+            stats = replay.aggregate(track, {("a", 1), ("a", 2)})
+        self.assertEqual(stats["stall_count"], 3)
+        self.assertEqual(stats["stall_classes"], [
+            {"obstacle": "furniture", "approach": "head_on", "slide_attempted": "no", "lateral_attempted": "no",
+             "below_global_retry_gate": "no", "coast": "coast", "count": 1},
+            {"obstacle": "unavailable", "approach": "unavailable", "slide_attempted": "unavailable",
+             "lateral_attempted": "unavailable", "below_global_retry_gate": "unavailable",
+             "coast": "tracking", "count": 1},
+            {"obstacle": "wall", "approach": "grazing", "slide_attempted": "yes", "lateral_attempted": "yes",
+             "below_global_retry_gate": "yes", "coast": "mixed", "count": 1},
+        ])
 
     def test_jump_reasons_use_the_landing_tick_and_separate_reporting_gaps(self):
         with tempfile.TemporaryDirectory() as td:
@@ -170,7 +197,8 @@ class OfficeWallReplayTests(unittest.TestCase):
             self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
             if argv[1] == "rev-parse":
                 self.assertEqual(argv[-1][-9:], "^{commit}")
-                return argv[-1][:-9] + "\n"
+                ref = argv[-1][:-9]
+                return (head if ref == "HEAD" else ref) + "\n"
             self.assertEqual(argv[1:3], ["archive", "--format=zip"])
             commit = argv[3]
             archived.append(commit)
@@ -187,7 +215,13 @@ class OfficeWallReplayTests(unittest.TestCase):
             self.assertIn("--no-reference", argv)
             self.assertNotIn("--oracle-start", argv)
             package = Path(argv[argv.index("--package-path") + 1])
-            commit = (package / "Sources/hpass-eval/main.swift").read_text(encoding="utf-8")
+            if "--scratch-path" in argv:
+                self.assertEqual(package, ROOT / "ios/HPASSKit")
+                scratch = Path(argv[argv.index("--scratch-path") + 1])
+                self.assertFalse(scratch.is_relative_to(ROOT))
+                commit = head
+            else:
+                commit = (package / "Sources/hpass-eval/main.swift").read_text(encoding="utf-8")
             packages.append(commit)
             track = Path(argv[argv.index("--odo-out") + 1])
             session = Path(argv[argv.index("--test") + 1]).name
@@ -204,6 +238,7 @@ class OfficeWallReplayTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0)
 
         output = io.StringIO()
+        worktree_output = io.StringIO()
         with tempfile.TemporaryDirectory() as td, \
              patch.dict(os.environ, {"HPASS_URL": "office.invalid", "HPASS_KEY": "fixture-secret"}), \
              patch.object(replay, "download_dev", side_effect=download), \
@@ -214,8 +249,12 @@ class OfficeWallReplayTests(unittest.TestCase):
             extra.write_text("fixture-private-extra\n", encoding="utf-8")
             replay.main(["--baseline", base, "--candidate", head, "--runs", "3", "--format", "markdown",
                          "--extra-live", str(extra)])
-        self.assertEqual(archived, [base, head])
-        self.assertEqual(packages, [base, base, head, head])
+            with redirect_stdout(worktree_output):
+                replay.main(["--baseline", base, "--candidate-worktree", "--format", "markdown",
+                             "--extra-live", str(extra)])
+        self.assertEqual(archived, [base, head, base])
+        self.assertEqual(packages, [base, base, head, head] * 2)
+        self.assertIn("| Candidate (worktree @ `bbbbbbbbbbbb`) |", worktree_output.getvalue())
         report = output.getvalue()
         self.assertIn("| Baseline (`aaaaaaaaaaaa`) | 3 | 4.000× | 100.0% |", report)
         self.assertIn("| Candidate (`bbbbbbbbbbbb`) | 0 | 1.000× | 100.0% |", report)

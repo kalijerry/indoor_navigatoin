@@ -13,11 +13,13 @@ final class WallMotionTests: XCTestCase {
                     walls: wall.map { [$0] } ?? [], obstacles: furniture, widthCm: 1500, heightCm: 800)
     }
 
-    private func localizer(_ walk: WalkableMap, at start: Point2, enabled: Bool = true) -> MagneticLocalizer {
+    private func localizer(_ walk: WalkableMap, at start: Point2, enabled: Bool = true,
+                           oppositeFeature: MagneticFeature? = nil) -> MagneticLocalizer {
         let f = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
         let sigma = MagneticFeature(total: 2, vertical: 2, horizontal: 2)
+        let cells: [MagneticFeature?] = (0..<480).map { $0 < 240 ? (oppositeFeature ?? f) : f }
         let field = MagneticFieldMap(widthCm: 1500, heightCm: 800, cellCm: 50,
-            cells: Array(repeating: f, count: 480), sigmas: Array(repeating: sigma, count: 480))
+            cells: cells, sigmas: Array(repeating: sigma, count: 480))
         var c = MagneticConfig()
         c.wallTangentMotion = enabled
         c.wallStallRecovery = enabled
@@ -63,19 +65,82 @@ final class WallMotionTests: XCTestCase {
         checkGlancingMotion(walk, start: center - tangent * 250 + normal * 44)
     }
 
-    func testHeadOnDoesNotSlideOrTunnelAndStopsReportingTracking() {
+    func testHeadOnStallReseedsLocallyAndKeepsReporting() {
         let walk = motion(wall: MapRect(center: center, width: 1150, thickness: 10, rotationDeg: 0))
         let start = Point2(725, 440)
         let l = localizer(walk, at: start)
+        l.captureWallHits = true
         for _ in 0..<2 {
             let e = l.step(delta: Point2(0, -60), feature: nil)
             XCTAssertTrue(e.converged)
             XCTAssertLessThan(e.position.distance(to: start), 1e-7)
         }
         let blocked = l.step(delta: Point2(0, -60), feature: nil)
-        XCTAssertFalse(blocked.converged)
-        XCTAssertLessThan(l.particleMean.distance(to: start), 1e-7)
+        XCTAssertTrue(blocked.converged)
+        XCTAssertNil(blocked.positionChange)
+        XCTAssertEqual(l.lostCount, 0)
+        XCTAssertEqual(blocked.position, start)
+        XCTAssertGreaterThan(l.particleMean.distance(to: start), 0)
+        XCTAssertLessThan(l.particleMean.distance(to: start), 100)
+        XCTAssertTrue(l.headingBiasesForTesting().allSatisfy { $0 == 0 })
+        XCTAssertEqual(l.lastWallMotion?.contact?.approach, .headOn)
+        XCTAssertEqual(l.lastWallMotion?.contact?.obstacle, .wall)
+        XCTAssertEqual(l.lastWallMotion?.slideAttempted, false)
+        XCTAssertEqual(l.lastWallMotion?.lateralAttempted, false)
+        // While the probe tries locally, the published path does not tunnel.
+        var previous = blocked.position
+        for _ in 0..<4 {
+            let e = l.step(delta: Point2(0, -60), feature: nil)
+            XCTAssertTrue(e.converged)
+            XCTAssertTrue(walk.wallMotionIsClear(from: previous, to: e.position))
+            previous = e.position
+        }
+        XCTAssertEqual(l.lostCount, 0)
+    }
+
+    func testWallProbeCanYieldToLostAfterFiveMoreMetersWithoutProgress() throws {
+        let walk = motion(wall: MapRect(center: center, width: 1150, thickness: 10, rotationDeg: 0))
+        // Find the first walkable point on this side so reseeding cannot gain 30 cm
+        // toward the wall, independent of raster thickness and inflation.
+        let start = try XCTUnwrap((400..<460).map { Point2(725, Double($0)) }.first(where: { walk.isWalkable($0) }))
+        let l = localizer(walk, at: start)
+        for _ in 0..<3 { XCTAssertTrue(l.step(delta: Point2(0, -60), feature: nil).converged) }
+        for _ in 0..<8 { XCTAssertTrue(l.step(delta: Point2(0, -60), feature: nil).converged) }
+        XCTAssertFalse(l.step(delta: Point2(0, -60), feature: nil).converged)
         XCTAssertEqual(l.lostCount, 1)
+    }
+
+    func testAmbiguousSideNeedsTwoFreshMagneticUpdatesWithoutLosingTrack() {
+        let walk = motion(wall: MapRect(center: center, width: 1150, thickness: 10, rotationDeg: 0))
+        let here = Point2(725, 430), there = Point2(725, 370)
+        let opposite = MagneticFeature(total: 90, vertical: -72, horizontal: 60)
+        let l = localizer(walk, at: here, oppositeFeature: opposite)
+        l.config.updateDistanceCm = 1
+        l.config.resampleThreshold = 0
+        l.config.lostConfidence = 1
+        l.config.lostUpdates = 1
+        for _ in 0..<2 {
+            XCTAssertTrue(l.step(delta: Point2(0, -60), feature: nil).converged)
+        }
+        // The occupied cells straddle the wall at the moment of the short stall.
+        l.setParticleCloudForTesting { $0.isMultiple(of: 2) ? here : there }
+        let stalled = l.step(delta: Point2(0, -30), feature: nil)
+        XCTAssertEqual(stalled.position, here)
+        XCTAssertTrue(stalled.converged)
+        let stale = l.step(delta: Point2(1, 0), feature: opposite, magneticReadingFresh: false)
+        let first = l.step(delta: Point2(1, 0), feature: opposite)
+        for e in [stale, first] {
+            XCTAssertGreaterThan(e.position.y, 400)
+            XCTAssertNotEqual(e.positionChange, .wallStallReanchor)
+            XCTAssertTrue(e.converged)
+        }
+        let second = l.step(delta: Point2(1, 0), feature: opposite)
+        XCTAssertTrue(second.converged)
+        XCTAssertEqual(second.positionChange, .wallStallReanchor)
+        XCTAssertLessThan(second.position.y, 400)
+        XCTAssertLessThanOrEqual(second.position.distance(to: here), 100)
+        XCTAssertTrue(walk.isWalkable(second.position))
+        XCTAssertEqual(l.lostCount, 0)
     }
 
     func testTwoBlockedUpdatesOpenSameSideRetryAtRasterStaircase() {
@@ -92,6 +157,27 @@ final class WallMotionTests: XCTestCase {
         XCTAssertTrue(retry.converged)
         XCTAssertEqual((retry.position - start).dot(tangent), 62, accuracy: 1e-7)
         XCTAssertGreaterThanOrEqual((retry.position - start).dot(normal), 49.99)
+        XCTAssertTrue(walk.wallMotionIsClear(from: start, to: retry.position))
+    }
+
+    func testReportingAnchorCanRetryWhenLessThanNinetyPercentOfCloudIsBlocked() {
+        let walk = motion(wall: MapRect(center: center, width: 1000, thickness: 10, rotationDeg: angle))
+        let start = center - tangent * 320 + normal * 22
+        let drifted = tangent * 62 - normal * 29
+        let other = Point2(1070, 210)
+        XCTAssertTrue(walk.wallMotionIsClear(from: other, to: other + drifted * 3))
+        let l = localizer(walk, at: start)
+        l.captureWallHits = true
+        l.setParticleCloudForTesting { $0.isMultiple(of: 2) ? start : other }
+        for _ in 0..<2 {
+            let e = l.step(delta: drifted, feature: nil)
+            XCTAssertEqual(e.position.distance(to: start), 0, accuracy: 1e-7)
+            XCTAssertEqual(l.lastWallMotion?.belowGlobalRetryGate, true)
+        }
+        let retry = l.step(delta: drifted, feature: nil)
+        XCTAssertTrue(retry.converged)
+        XCTAssertEqual(l.lastWallMotion?.lateralAttempted, true)
+        XCTAssertEqual((retry.position - start).dot(tangent), 62, accuracy: 1e-7)
         XCTAssertTrue(walk.wallMotionIsClear(from: start, to: retry.position))
     }
 
