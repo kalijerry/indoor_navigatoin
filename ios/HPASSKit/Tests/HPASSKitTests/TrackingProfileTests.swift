@@ -422,6 +422,9 @@ final class TrackingProfileTests: XCTestCase {
         let office = MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 300)
         XCTAssertEqual(office.coldStartParticleCount, SmallMapColdStart.particleCount)
         XCTAssertTrue(office.coldChallenger)
+        XCTAssertTrue(office.corroborateC1Challenger)
+        XCTAssertFalse(MagneticConfig.liveColdStart(visualOdometry: true, mapAreaM2: 300).corroborateC1Challenger)
+        XCTAssertFalse(MagneticConfig.tracking(odometry: .pdr, mapAreaM2: 300).corroborateC1Challenger)
         XCTAssertTrue(office.sustainedClusterEvidence)
         XCTAssertEqual(office.coldChallengerParticleCount, SmallMapColdStart.challengerParticleCount)
         XCTAssertEqual(SmallMapColdStart.challengerParticleCount, MagneticConfig().coldStartParticleCount)
@@ -430,11 +433,34 @@ final class TrackingProfileTests: XCTestCase {
                     MagneticConfig.liveColdStart(visualOdometry: true, mapAreaM2: nil), MagneticConfig()] {
             XCTAssertEqual(big.coldStartParticleCount, MagneticConfig().coldStartParticleCount)
             XCTAssertFalse(big.coldChallenger)
+            XCTAssertFalse(big.corroborateC1Challenger)
             XCTAssertFalse(big.sustainedClusterEvidence)
         }
         XCTAssertTrue(ShadowLocalizer(field: world(), walkable: nil, useRawMag: false, mapAreaM2: 240).localizer.config.coldChallenger)
         XCTAssertFalse(ShadowLocalizer(field: world(), walkable: nil, useRawMag: false).localizer.config.coldChallenger)
         XCTAssertFalse(ShadowLocalizer(field: world(), walkable: nil, useRawMag: false, mapAreaM2: 4613).localizer.config.coldChallenger)
+    }
+
+    func testChallengerRelocationCannotBeDecidedByItsBestWindow() {
+        let threshold = log(100.0)
+        var duel = MagneticLocalizer.ChallengerDuel()
+        duel.record(gain: -1, comparable: true)
+        duel.record(gain: 12, comparable: true)
+        duel.record(gain: 0, comparable: true)
+        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: false))
+        XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true))
+        // 换个更大的最优窗口；原来的正证据仍算，负证据也仍算。
+        duel.record(gain: -7, comparable: true)
+        duel.record(gain: 15, comparable: true)
+        XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true)) // 12 - 8 < ln 100
+        duel.record(gain: 1, comparable: true)
+        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: true))
+        XCTAssertEqual(duel.updates, 6)
+        // 不可比的窗口打断对决；不能用上轮累积的优势确认后面这一次强读数。
+        XCTAssertFalse(duel.record(gain: 20, comparable: false))
+        XCTAssertEqual(duel.updates, 0)
+        duel.record(gain: 12, comparable: true)
+        XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true))
     }
 
     /// 冷启动挑战者：只靠地磁冷启动定到之后整团粒子锁到了错的地方（这里直接把粒子挪到 20 m 外），

@@ -236,6 +236,7 @@ public extension MagneticConfig {
             c.sustainedClusterEvidence = true
             c.coldStartParticleCount = SmallMapColdStart.particleCount
             c.coldChallenger = true
+            c.corroborateC1Challenger = !visualOdometry
             c.wallStallRecovery = !visualOdometry
             c.coldChallengerParticleCount = SmallMapColdStart.challengerParticleCount
         }

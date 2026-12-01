@@ -263,7 +263,8 @@ public struct MagneticConfig {
     // 只靠地磁冷启动定到之后，后台再跑一个从零开始的冷启动搜索（挑战者）。粒子滤波的权重是相对的：
     // 整团粒子都锁在错的地方时，归一化之后它照样「很有把握」，自己判不了丢；随机注入的零星新粒子在
     // 位置 × 航向 × 步长比例里几乎碰不到对的假设。挑战者也定到了、而且离主滤波器的位置远（两个不同的假设）时，
-    // 两边在接下来同一段观测上比证据（只比有地图数据粒子的地磁预测似然，不把运动扣分当成新观测），对数贝叶斯因子超过门限就换成挑战者的粒子；
+    // 两边在同一段观测上比证据（只比有地图数据粒子的地磁预测似然，不把运动扣分当成新观测），
+    // 达到换位门限就采用挑战者的粒子；小地图 PDR 的 C1 换位另需多个窗口支持（见 corroborateC1Challenger）。
     // 主滤波器先到门限、或比满一个窗口都没分出胜负，就留主滤波器（维持现状），挑战者从零重新搜。
     // 挑战者定到的位置离主滤波器很近 = 印证，也从零重新搜。用过外部位置先验（蓝牙 / 区域观测）或已知起点时不跑。
 
@@ -273,6 +274,8 @@ public struct MagneticConfig {
     public var coldChallengerWindowUpdates = 20
     /// 对数贝叶斯因子门限（任何一方领先这么多就判胜负）
     public var coldChallengerLogBayesFactor: Double = log(100)
+    /// C1 远端换位要由多个有新读数的窗口支持；扣掉最有利的一次，剩余证据仍须过原门限。
+    public var corroborateC1Challenger = false
     /// 挑战者定到的位置离主滤波器超过这么远（cm）才算另一个假设
     public var coldChallengerSeparationCm: Double = 500
     /// 挑战者搜索时的粒子数（nil = 同 `coldStartParticleCount`）
@@ -1033,8 +1036,7 @@ public final class MagneticLocalizer {
         carryMode = .unknown
         lostSuppressRemainingCm = 0
         challenger = nil
-        duelLogRatio = 0
-        duelUpdates = 0
+        duel = ChallengerDuel()
         lastLogEvidence = -.infinity
         lastMappedWeight = 0
         clearWallStall()
@@ -1380,6 +1382,7 @@ public final class MagneticLocalizer {
         // 冷启动时站着不动也要先做一次观测更新：把「全图任何地方」缩小到「磁场长这样的地方」，走起来才有的放矢
         let firstDue = coldStart && !firstUpdateDone && featureCount >= 3
         let due = travelledCm >= config.updateDistanceCm || firstDue
+        let mainWindowFresh = magneticWindowHasFreshEvidence  // 磁更新后窗口会清空
         if due && !magneticWindowHasFreshEvidence { clearClusterEvidence() }
         if due, config.lateralWeight > 0, raycaster != nil, latN > 0 {
             updateLateral()
@@ -1399,7 +1402,8 @@ public final class MagneticLocalizer {
         if due { clearLateral() }
         if config.coldChallenger || challenger != nil {
             runChallenger(delta: stationaryFrozen ? .zero : delta, feature: duelFeature, trust: trust,
-                          mainUpdated: updateCount != updatesBefore, walkingDirection: walkingDirection)
+                          mainUpdated: updateCount != updatesBefore, mainWindowFresh: mainWindowFresh,
+                          walkingDirection: walkingDirection)
         }
         handOffCoastIfReady(hasFreshReading: freshFeature != nil)
         var e = estimate()
@@ -1447,8 +1451,7 @@ public final class MagneticLocalizer {
         clearMagneticWindow()
         challenger?.clearMagneticWindow()
         coastConfirmUpdates = 0
-        duelLogRatio = 0
-        duelUpdates = 0
+        duel = ChallengerDuel()
     }
 
     private func coastSegmentIsClear(from a: Point2, to b: Point2) -> Bool {
@@ -2776,8 +2779,26 @@ public final class MagneticLocalizer {
 
     /// 后台的冷启动搜索（只在打开了 coldChallenger、只靠地磁冷启动定到之后才有）
     private var challenger: MagneticLocalizer?
-    private var duelLogRatio = 0.0
-    private var duelUpdates = 0
+
+    struct ChallengerDuel {
+        private(set) var updates = 0
+        private(set) var logRatio = 0.0
+        private var bestGain = 0.0
+
+        @discardableResult
+        mutating func record(gain: Double, comparable: Bool) -> Bool {
+            guard comparable, gain.isFinite else { self = Self(); return false }
+            logRatio += gain
+            bestGain = max(bestGain, gain)
+            updates += 1
+            return true
+        }
+
+        func supportsRelocation(threshold: Double, corroborate: Bool) -> Bool {
+            return logRatio - (corroborate ? bestGain : 0) >= threshold
+        }
+    }
+    private var duel = ChallengerDuel()
     /// 挑战者的随机种子（不动主滤波器自己的随机数序列：没换过时和不开挑战者的结果一样）
     private var challengerSeed: UInt64 = 0
     /// 换成挑战者的次数 / 比过证据的轮数（诊断、测试）
@@ -2847,24 +2868,21 @@ public final class MagneticLocalizer {
         ch.trustSum = trustSum
         ch.firstUpdateDone = true
         challenger = ch
-        duelLogRatio = 0
-        duelUpdates = 0
+        duel = ChallengerDuel()
     }
 
     /// 主滤波器这一步之后：挑战者走同一步；定到了就在同一段观测上和主滤波器比证据
     private func runChallenger(delta: Point2, feature: MagneticFeature?, trust: Double, mainUpdated: Bool,
-                               walkingDirection: WalkingDirectionMotion?) {
+                               mainWindowFresh: Bool, walkingDirection: WalkingDirectionMotion?) {
         guard challengerEligible else {
             challenger = nil
-            duelLogRatio = 0
-            duelUpdates = 0
+            duel = ChallengerDuel()
             return
         }
         guard let ch = challenger else { spawnChallenger(); return }
         let cu = ch.updateCount
         ch.step(delta: delta, feature: feature, trust: trust, walkingDirection: walkingDirection)
-        guard ch.hasConverged else { duelLogRatio = 0; duelUpdates = 0; return }
-        guard !tryingWallLocally else { duelLogRatio = 0; duelUpdates = 0; return }
+        guard ch.hasConverged, !tryingWallLocally else { duel = ChallengerDuel(); return }
         let candidate = ch.estimate(reportingUncertainty: false).position
         if candidate.distance(to: estimate(reportingUncertainty: false).position) <= config.coldChallengerSeparationCm {
             spawnChallenger()           // 印证了主滤波器：重新从零搜
@@ -2873,26 +2891,20 @@ public final class MagneticLocalizer {
         guard mainUpdated, ch.updateCount != cu else {
             if coastDistanceCm != nil && ch.updateCount != cu {
                 // 主滤波器没图就没有可比证据，不能自动判负；保留挑战者已经搜到的位置。
-                duelLogRatio = 0
-                duelUpdates = 0
+                duel = ChallengerDuel()
             }
             return
         }
-        guard lastMappedWeight > 0, lastLogEvidence.isFinite,
-              ch.lastMappedWeight >= 0.5, ch.lastLogEvidence.isFinite else {
-            duelLogRatio = 0
-            duelUpdates = 0
-            return
-        }
-        if duelUpdates == 0 { challengerDuels += 1 }
-        duelLogRatio += ch.lastLogEvidence - lastLogEvidence
-        duelUpdates += 1
-        if duelLogRatio >= config.coldChallengerLogBayesFactor && !stationaryFrozen {
+        let corroborate = config.corroborateC1Challenger && config.correlatedLikelihood != nil
+        let comparable = lastMappedWeight > 0 && ch.lastMappedWeight >= 0.5 && (!corroborate || mainWindowFresh)
+        guard duel.record(gain: ch.lastLogEvidence - lastLogEvidence, comparable: comparable) else { return }
+        if duel.updates == 1 { challengerDuels += 1 }
+        if duel.supportsRelocation(threshold: config.coldChallengerLogBayesFactor, corroborate: corroborate) && !stationaryFrozen {
             guard hasRelocationCoverage(at: candidate) else { spawnChallenger(); return }
             adopt(ch, candidate: candidate)
             challengerSwaps += 1
             spawnChallenger()
-        } else if duelLogRatio <= -config.coldChallengerLogBayesFactor || duelUpdates >= config.coldChallengerWindowUpdates {
+        } else if duel.logRatio <= -config.coldChallengerLogBayesFactor || duel.updates >= config.coldChallengerWindowUpdates {
             spawnChallenger()
         }
     }
