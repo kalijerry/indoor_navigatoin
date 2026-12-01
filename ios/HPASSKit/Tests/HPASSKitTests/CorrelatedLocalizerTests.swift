@@ -44,12 +44,13 @@ final class CorrelatedLocalizerTests: XCTestCase {
             horizontal = vertical
         }
 
-        mutating func score(after cm: Double, trust: Double = 1) throws -> Double {
+        mutating func score(after cm: Double, trust: Double = 1,
+                            bzResidual: Double = 11, bhResidual: Double = 7) throws -> Double {
             let transition = try XCTUnwrap(parameters.transition(distanceCm: cm))
             vertical.predict(transition)
             horizontal.predict(transition)
-            let v = try XCTUnwrap(vertical.observe(residual: 11, cellSigmaUT: 1, parameters: parameters, trust: trust))
-            let h = try XCTUnwrap(horizontal.observe(residual: 7, cellSigmaUT: 2, parameters: parameters, trust: trust))
+            let v = try XCTUnwrap(vertical.observe(residual: bzResidual, cellSigmaUT: 1, parameters: parameters, trust: trust))
+            let h = try XCTUnwrap(horizontal.observe(residual: bhResidual, cellSigmaUT: 2, parameters: parameters, trust: trust))
             return v + h
         }
     }
@@ -59,9 +60,15 @@ final class CorrelatedLocalizerTests: XCTestCase {
         for (area, small) in areas {
             for odometry in [OdometrySource.pdr, .vio] {
                 let expected = small && odometry == .pdr ? parameters : nil
-                XCTAssertEqual(MagneticConfig.tracking(odometry: odometry, mapAreaM2: area).correlatedLikelihood, expected)
-                XCTAssertEqual(SessionEvaluator.oracleTrackingConfig(odometry: odometry, mapAreaM2: area).correlatedLikelihood, expected)
-                XCTAssertNil(MagneticConfig.liveColdStart(visualOdometry: odometry == .vio, mapAreaM2: area).correlatedLikelihood)
+                let live = MagneticConfig.tracking(odometry: odometry, mapAreaM2: area)
+                let replay = SessionEvaluator.oracleTrackingConfig(odometry: odometry, mapAreaM2: area)
+                XCTAssertEqual(live.correlatedLikelihood, expected)
+                XCTAssertEqual(replay.correlatedLikelihood, expected)
+                XCTAssertEqual(live.temperCorrelatedTracking, small)
+                XCTAssertEqual(replay.temperCorrelatedTracking, small)
+                let cold = MagneticConfig.liveColdStart(visualOdometry: odometry == .vio, mapAreaM2: area)
+                XCTAssertNil(cold.correlatedLikelihood)
+                XCTAssertFalse(cold.temperCorrelatedTracking)
             }
         }
         var off = SessionEvaluator.oracleTrackingConfig(odometry: .pdr, mapAreaM2: 240) { $0.correlatedLikelihood = nil }
@@ -82,11 +89,12 @@ final class CorrelatedLocalizerTests: XCTestCase {
         let pf = MagneticLocalizer(field: field(), config: cfg, seed: 7)
         pf.reset(start: Point2(750, 50), spreadCm: 0)
         var ref = Reference(parameters)
-        let first = try ref.score(after: 0)
+        let weight = cfg.convergedMagWeight
+        let first = try ref.score(after: 0) * weight
         pf.step(delta: .zero, feature: observation)
         XCTAssertEqual(pf.lastLogEvidence, first, accuracy: 1e-10)
         pf.step(delta: .zero, feature: observation)
-        XCTAssertEqual(pf.lastLogEvidence, try ref.score(after: 0), accuracy: 1e-10)
+        XCTAssertEqual(pf.lastLogEvidence, try ref.score(after: 0) * weight, accuracy: 1e-10)
         pf.setOdometry(.vio)
         XCTAssertNil(pf.config.correlatedLikelihood)
         pf.config.updateDistanceCm = 50
@@ -95,6 +103,48 @@ final class CorrelatedLocalizerTests: XCTestCase {
         pf.config.updateDistanceCm = 0
         pf.step(delta: .zero, feature: observation)
         XCTAssertEqual(pf.lastLogEvidence, first, accuracy: 1e-10)
+    }
+
+    func testTrackingPoseWeightPreservesMassInMapHole() throws {
+        let map = MagneticFieldMap(widthCm: 300, heightCm: 100, cellCm: 100,
+                                   cells: [observation, mean, nil], sigmas: [sigma, sigma, nil])
+        var a = Reference(parameters), b = Reference(parameters)
+        let llA = try a.score(after: 0, bzResidual: 0, bhResidual: 0)
+        let llB = try b.score(after: 0)
+        for enabled in [false, true] {
+            var cfg = MagneticConfig.tracking(odometry: .pdr, mapAreaM2: 3)
+            cfg.temperCorrelatedTracking = enabled
+            cfg.particleCount = 20
+            cfg.updateDistanceCm = 0
+            cfg.resampleThreshold = 0
+            let pf = MagneticLocalizer(field: map, config: cfg, seed: 7)
+            pf.reset(start: Point2(50, 50), spreadCm: 0)
+            pf.setParticleCloudForTesting { i in Point2(i < 5 ? 50 : (i < 10 ? 150 : 250), 50) }
+            pf.step(delta: .zero, feature: observation)
+            // The hole keeps its 50% prior mass. Only the odds between mapped poses change.
+            let odds = exp((enabled ? cfg.convergedMagWeight : 1) * (llB - llA))
+            let mappedX = (50 + 150 * odds) / (1 + odds)
+            XCTAssertEqual(pf.particleMean.x, (250 + mappedX) / 2, accuracy: 1e-9)
+        }
+    }
+
+    func testReacquiringTrackingUsesFullC1Evidence() throws {
+        var cfg = MagneticConfig.tracking(odometry: .pdr, mapAreaM2: 16)
+        cfg.particleCount = 20
+        cfg.updateDistanceCm = 0
+        let pf = MagneticLocalizer(field: field(), config: cfg, seed: 7)
+        pf.reset(start: Point2(750, 50), spreadCm: 0)
+        var ref = Reference(parameters)
+        pf.step(delta: .zero, feature: observation)
+        XCTAssertEqual(pf.lastLogEvidence, try ref.score(after: 0) * cfg.convergedMagWeight, accuracy: 1e-10)
+        pf.carryModeChanged(spreadDeg: nil)
+        pf.step(delta: .zero, feature: observation)
+        XCTAssertEqual(pf.lastLogEvidence, try ref.score(after: 0), accuracy: 1e-10)
+        pf.reset(start: Point2(750, 50), spreadCm: 0) // Clear the carry-mode protection before testing loss.
+        pf.declareLost()
+        var fresh = Reference(parameters)
+        pf.step(delta: .zero, feature: observation)
+        XCTAssertEqual(pf.lastLogEvidence, try fresh.score(after: 0), accuracy: 1e-10)
     }
 
     func testEvidenceUsesActualTravelThroughHoleAndUntrustedIntervals() throws {

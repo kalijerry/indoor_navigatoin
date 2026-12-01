@@ -207,6 +207,9 @@ public struct MagneticConfig {
 
     /// 已收敛后地磁似然乘的权重（adaptiveMagWeight 打开时不用这个）。1 = 原有行为。
     public var convergedMagWeight: Double = 1
+    /// In stable PDR tracking, apply convergedMagWeight to C1 pose scores, not to the
+    /// per-particle Bz/Bh bias estimates. Search and carry-mode reacquisition use full evidence.
+    public var temperCorrelatedTracking = false
     /// 已收敛时，地磁似然再乘 g = clamp((有数据粒子的权重占比 − 0.5) / 0.4, 0, 1)：
     /// 粒子大多落在没采过磁场的格子上时，这一段完全靠推算，不让少数「有数据」的粒子把权重抢走。
     public var coverageGatedMagWeight = false
@@ -2257,6 +2260,8 @@ public final class MagneticLocalizer {
         guard f.vertical.isFinite, f.horizontal.isFinite,
               let initialScore = parameters.expectedInitialLogDensity(trust: trust) else { return }
         predictResiduals(parameters)
+        let poseWeight = config.temperCorrelatedTracking && config.trackingOdometry == .pdr
+            && hasConverged && !lostSuppressed ? min(max(config.convergedMagWeight, 0), 1) : 1
         var scores = [Double?](repeating: nil, count: xs.count)
         var maxPrior = -Double.infinity, maxPosterior = -Double.infinity
         for i in xs.indices {
@@ -2267,13 +2272,15 @@ public final class MagneticLocalizer {
                   let h = pair.horizontal.observe(residual: f.horizontal - cell.mean.horizontal,
                         cellSigmaUT: cell.sigma.horizontal, parameters: parameters, trust: trust) else { continue }
             residuals[i] = pair
-            scores[i] = v + h
+            let score = (v + h) * poseWeight
+            scores[i] = score
             maxPrior = max(maxPrior, logw[i])
-            maxPosterior = max(maxPosterior, logw[i] + v + h)
+            maxPosterior = max(maxPosterior, logw[i] + score)
         }
         // A hole has no residual to condition on. Compare log densities on the same scale:
         // use the diffuse prior expectation in search and a neutral mapped score in tracking.
-        var missing = 2 * initialScore
+        let unmapped = (2 * initialScore) * poseWeight
+        var missing = unmapped
         if maxPrior.isFinite && maxPosterior.isFinite && (hasConverged || recoveringLocally || missingDataPenaltyOverride != nil) {
             // Mean likelihood (not mean log likelihood) preserves the prior fraction of mass in holes.
             var prior = 0.0, posterior = 0.0
@@ -2284,7 +2291,7 @@ public final class MagneticLocalizer {
             }
             missing = (maxPosterior - maxPrior) + log(posterior / prior)
         }
-        applyMagneticScores(scores, missing: missing, unmappedEvidence: 2 * initialScore)
+        applyMagneticScores(scores, missing: missing, unmappedEvidence: unmapped)
         finishMagneticUpdate()
     }
 
