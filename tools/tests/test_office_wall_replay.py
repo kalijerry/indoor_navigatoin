@@ -73,6 +73,17 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(stats["heading_spread_samples"], 2)
         self.assertEqual((stats["wall_hits"], stats["wall_trials"]), (0, 30))
 
+    def test_stalls_count_long_plateaus_once_and_do_not_bridge_loss_or_time_gaps(self):
+        def row(odo, shown, ms):
+            return ((odo, 0), None if shown is None else (shown, 0), ms, "")
+
+        rows = [row(0, 0, 0), row(60, 3, 500), row(120, 4, 900), row(240, 4, 1600),
+                row(300, 35, 2000), row(355, 35, 2400), row(440, None, 2900), row(500, 35, 3300),
+                row(600, 35, 6200), row(655, 35, 6500), row(710, 35, 6900)]
+        self.assertEqual(replay.stall_count(rows), 2)
+        self.assertIsNone(replay.stall_count([row(0, 0, None), row(200, 0, None)]))
+        self.assertEqual(replay.stall_count([row(0, 0, 100), row(100, 30, 800)]), 0)
+
     def test_jump_reasons_use_the_landing_tick_and_separate_reporting_gaps(self):
         with tempfile.TemporaryDirectory() as td:
             track = Path(td) / "odo.csv"

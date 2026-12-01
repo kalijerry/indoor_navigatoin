@@ -152,6 +152,34 @@ def published_ui_summary(sessions):
             "jumps_gt_3m": sum(jumps.values()), "jump_reasons": dict(jumps)}
 
 
+def stall_count(rows):
+    """One stall per plateau: >=100 cm PDR with <30 cm reported path.
+
+    Do not bridge an unreported fix or a timestamp gap. Old, untimed exports
+    cannot establish continuity and are unavailable, not zero.
+    """
+    if any(row[2] is None for row in rows):
+        return None
+    stalls = 0
+    pdr_cm = shown_cm = 0.0
+    counted = False
+    for (a, p, t, _), (b, q, u, _) in zip(rows, rows[1:]):
+        if p is None or q is None or not 0 < u - t <= 2500:
+            pdr_cm = shown_cm = 0.0
+            counted = False
+            continue
+        shown_cm += math.dist(p, q)
+        if shown_cm >= 30:
+            pdr_cm = shown_cm = 0.0
+            counted = False
+            continue
+        pdr_cm += math.dist(a, b)
+        if pdr_cm >= 100 and not counted:
+            stalls += 1
+            counted = True
+    return stalls
+
+
 def aggregate(path, expected):
     tracks = {}
     heading_spread = []
@@ -189,7 +217,10 @@ def aggregate(path, expected):
     gap_jumps = reported = ticks = tracks_with_fix = 0
     fused_cm, paired_pdr_cm, all_pdr_cm = 0., 0., 0.
     first_fix_s, first_fix_m = [], []
+    stalls = 0
     for rows in tracks.values():
+        count = stall_count(rows)
+        stalls = None if stalls is None or count is None else stalls + count
         odometry = [row[0] for row in rows]
         points = [(i, p) for i, (_, p, _, _) in enumerate(rows) if p is not None]
         ticks += len(rows)
@@ -217,6 +248,7 @@ def aggregate(path, expected):
             "p90_heading_spread_deg": heading_spread[round(0.9 * (len(heading_spread) - 1))] if heading_spread else None,
             "heading_spread_samples": len(heading_spread),
             "wall_hits": wall_hits if wall_trials else None, "wall_trials": wall_trials if wall_trials else None,
+            "stall_count": stalls,
             "fused_m": round(fused_cm / 100, 2),
             "pdr_matched_m": round(paired_pdr_cm / 100, 2), "pdr_all_m": round(all_pdr_cm / 100, 2),
             "fused_pdr_ratio": round(fused_cm / paired_pdr_cm, 3) if paired_pdr_cm else None,
@@ -275,6 +307,11 @@ def markdown(result):
             hits, trials = m["wall_hits"], m["wall_trials"]
             wall = "unavailable" if trials is None else f"{hits:,} / {trials:,} ({hits / trials:.1%})"
             lines.append(f"| {name.title()} | {heading} | {wall} |")
+        lines.extend(["", "| Revision | Replay stalls (≥1 m PDR, <0.3 m estimate path) |",
+                      "|---|---:|"])
+        for name in ("baseline", "candidate"):
+            count = result[prefix + name].get("stall_count")
+            lines.append(f'| {name.title()} | {"unavailable" if count is None else count} |')
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '
