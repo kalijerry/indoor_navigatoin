@@ -28,7 +28,7 @@ final class SurveyCoverage: ObservableObject {
         }
     }
 
-    // MARK: 涂色（Oriient 式：走过的地方按圆圈涂满通道宽度）
+    // MARK: 涂色（参考友商做法：走过的地方按圆圈涂满通道宽度）
 
     /// 涂色网格；地图尺寸已知时才有
     private(set) var paintGrid: CoveragePaint?

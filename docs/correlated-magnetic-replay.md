@@ -34,7 +34,7 @@ PR #111 的办公室关相机留一回放中，已知起点的 P90 为 6.4 m、�
 
 现有地图采用屏幕坐标，+x 向右、+y 向下。设计稿附录把 +y 写成向上。用已知 90° 左转、右转、180° 掉头，以及保持航向只倾斜手机的序列校验完整变换。只比较 Bz 会漏掉水平镜像或 180° 偏差。实验须记录姿态参考系；磁力计校正过的航向会让同一笔地磁数据同时参与姿态和位置打分。[仓库坐标约定](https://github.com/kalijerry/indoor_navigatoin/blob/5763a5354da4d8c6b6da7af2de86490545710660/ios/HPASSKit/Sources/HPASSKit/Fusion/FusionTypes.swift#L8) · [Apple 参考系说明](https://developer.apple.com/documentation/coremotion/cmattitudereferenceframe/xarbitrarycorrectedzvertical) · [四元数惯性姿态推导](https://arxiv.org/abs/1711.02508)
 
-建图质量可以先用现有手机检查。同一段走廊正向、反向各走一遍，在地图上叠加水平地磁矢量。相邻测线同位置的矢量若系统性反向，先查配准和坐标转换，再比较定位模型。IndoorAtlas 公开了用这样的叠图定位问题测线的方法，并说明仅凭地磁首次定点需要行走积累观测。[IndoorAtlas 地图质量检查](https://indooratlas.freshdesk.com/support/solutions/articles/36000050540-checking-and-improving-map-quality) · [首次定位说明](https://indooratlas.freshdesk.com/support/solutions/articles/36000035917-why-i-have-to-walk-in-order-to-get-the-location-fix-)
+建图质量可以先用现有手机检查。同一段走廊正向、反向各走一遍，在地图上叠加水平地磁矢量。相邻测线同位置的矢量若系统性反向，先查配准和坐标转换，再比较定位模型。友商公开了用这样的叠图定位问题测线的方法，并说明仅凭地磁首次定点需要行走积累观测。资料来源：友商的地图质量检查及首次定位说明。
 
 ## C3 如何控制误报与计算量
 
