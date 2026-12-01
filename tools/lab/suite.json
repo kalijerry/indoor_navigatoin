@@ -63,7 +63,7 @@
   "private": {
     "note": "自采数据（后台的建图 / 测试会话）。站点名只用哈希代号，公开仓库的报告里不出现任何站点信息",
     "protocols": {
-      "walk-once": {"title": "走一遍建图 → 换一天测试（Oriient 的核心指标）", "flags": []},
+      "walk-once": {"title": "走一遍建图 → 换一天测试（对标友商的核心指标）", "flags": []},
       "all-builds": {"title": "全部建图会话融合 → 测试", "flags": []},
       "track": {"title": "全部建图会话融合 → 已知起点跟踪（App 实时定位的跟踪配置档 MagneticConfig.tracking）", "flags": ["--oracle-start"]},
       "leave-one-out": {"title": "留一法：其余建图会话建图 → 留下那次的真实 IMU 计步回放（不用专门走测试）",
@@ -93,6 +93,6 @@
   "ladder": [
     {"name": "可用", "median_cm": 300, "p90_cm": 600, "wrong_fix": 0.20, "coverage": 0.5},
     {"name": "目标", "median_cm": 200, "p90_cm": 400, "wrong_fix": 0.10, "coverage": 0.6},
-    {"name": "对标 Oriient", "median_cm": 150, "p90_cm": 300, "wrong_fix": 0.05, "coverage": 0.7}
+    {"name": "对标友商", "median_cm": 150, "p90_cm": 300, "wrong_fix": 0.05, "coverage": 0.7}
   ]
 }

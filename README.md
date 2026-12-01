@@ -123,7 +123,7 @@ Research and diagnosis reports (Chinese, with data tables):
 Plans and design:
 [generic positioning roadmap](docs/generic-positioning-roadmap.md) ·
 [geomagnetic plan](docs/geomagnetic-plan.md) ·
-[Oriient-level benchmark plan](docs/oriient-benchmark-plan.md) ·
+[Competitor benchmark plan](docs/competitor-benchmark-plan.md) ·
 [roadmap (shelf-aisle site)](docs/roadmap.md) ·
 [universal in-store navigation](docs/universal-store-navigation-design.md) ·
 [carry-independent motion model](docs/carry-motion.md) ·

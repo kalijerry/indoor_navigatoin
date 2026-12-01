@@ -38,7 +38,7 @@ struct MagneticView: View {
     @State private var confirmClearPoints = false
     @State private var confirmClearCal = false
     @State private var confirmDeleteField = false
-    /// 采集进度怎么显示：涂色（Oriient 式，看通道宽度涂没涂满）/ 方向（每 1 m 两个方向走没走）
+    /// 采集进度怎么显示：涂色（参考友商做法，看通道宽度涂没涂满）/ 方向（每 1 m 两个方向走没走）
     @AppStorage("coverageLayer") private var coverageLayer = "paint"
     /// 实验开关：按人实际走的方向推步（走路时转手机轨迹不跟着拐）。默认关，现场测试用；下次「开始」生效
     @AppStorage("walkingDirectionPDR") private var walkingDirectionPDR = false

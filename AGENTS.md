@@ -74,6 +74,7 @@ CI（`.github/workflows/ci.yml`）按改动的目录只跑相关的 job。`lab` 
 ## 7. 命名和保密
 
 - **仓库、文档、提交信息、PR 标题、文件名里不能出现真实商场、超市、品牌名**。测试门店统一叫「门店 A」（英文 Test store）。CI 的 Brand names 检查（`tools/brand_check.py`）会拦截。自己的品牌 HPASS 可以用；iOS、ARKit、GitHub、Cloudflare 这类平台名不受限。
+- **竞品（室内定位友商）的公司名、产品名也不能出现**，一律写「友商」（英文 competitor）；同一篇里要区分几家时用「友商 A / 友商 B」。Lab 档位叫「对标友商」。`tools/brand_check.py` 同样会拦截。
 - 本项目是闭源专有软件（见 [LICENSE](LICENSE)，版权人 Dawei Zhang），之后仓库会转为私有。不要把代码或数据贴到公开的地方，不要引入许可证要求开源的依赖（GPL 等）。
 - 不要引入第三方定位 SDK；算法都按公开文献自己实现。
 

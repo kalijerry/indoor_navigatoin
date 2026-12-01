@@ -17,7 +17,7 @@
 
 这正是商用工具里「单条灰或绿，走第二条有关联的路线后出现黄 / 红」的现象。公开资料能对上的：
 
-- IndoorAtlas 的建图质量视图（[支持文章](https://support.indooratlas.com/support/solutions/articles/36000050540-checking-and-improving-map-quality)、[博客](https://www.indooratlas.com/blog/ensuring-high-quality-indooratlas-maps/)）：
+- 友商的建图质量视图（地图质量检查支持文档、2025 年 11 月技术博客）：
   绿 =「重叠的指纹数据一致」，红 =「附近 / 重叠的指纹数据对不上」，蓝 =「没有重叠数据可分析」（相当于我们的灰）。
   红的地方官方建议：禁用那片的路线、检查起止点 / 途经点有没有点错、重新采。也说「零星的红点正常，大片红要查」。
   它没公开算法，但说明了主要看磁场数据。

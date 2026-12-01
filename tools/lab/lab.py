@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""定位实验室（Lab CI）：每次改动都在固定的数据和协议上回放，量化精度、拦住退步、显示离 Oriient 档还差多少。
+"""定位实验室（Lab CI）：每次改动都在固定的数据和协议上回放，量化精度、拦住退步、显示离「对标友商」档还差多少。
 
 子命令：
   prepare-public --ilc <楼层目录> --work <目录>      把公开数据集转成 suite.json 里要的各个变体
@@ -14,7 +14,7 @@
   fixed_share（定到过的回放比例）。
 
 自采数据的协议：
-  walk-once     每个建图会话单独建图（= 只走一遍），测试会话只用「不是同一天」的；Oriient「走一遍就能用」的对标指标
+  walk-once     每个建图会话单独建图（= 只走一遍），测试会话只用「不是同一天」的；对标友商「走一遍就能用」的核心指标
   all-builds    全部建图会话融合后测试
   track         全部建图会话融合 → 已知起点跟踪
   leave-one-out 留一法：一个地图有 ≥ 3 次能用的建图会话时，每次拿掉一个，用其余的建图，再用拿掉那次的真实 IMU + 磁力计
@@ -712,7 +712,7 @@ def build_report(res: dict, baseline: dict | None, suite: dict) -> tuple[str, bo
     head = "🔴 **有退步**" if regressed else ("🟢 **没有退步**" if baseline else "🆕 **还没有基线**（这次结果可以作为第一版基线）")
     md = [MARKER, f"## 定位实验室（{res['tier']}，每场景 {res['runs']} 个随机种子）", "",
           f"{head}　·　提交 `{(res.get('commit') or 'local')[:7]}`", "",
-          "| 场景 | 中位 | P75 | P90 | 错定 >5 m | 覆盖 | 首次定位 | 档位 / 离「对标 Oriient」还差 · 对比基线 |",
+          "| 场景 | 中位 | P75 | P90 | 错定 >5 m | 覆盖 | 首次定位 | 档位 / 离「对标友商」还差 · 对比基线 |",
           "|---|---|---|---|---|---|---|---|", *rows, ""]
     office_rows = [office_row(r, suite) for r in res["results"] if r.get("office")]
     if office_rows:

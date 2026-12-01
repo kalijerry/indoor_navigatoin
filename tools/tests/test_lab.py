@@ -64,7 +64,7 @@ class MetricsTests(unittest.TestCase):
     def test_ladder(self):
         ladder = SUITE["ladder"]
         self.assertEqual(lab.ladder_level({"median_cm": 120, "p90_cm": 250, "wrong_fix": 0.02, "coverage": 0.9}, ladder),
-                         "对标 Oriient")
+                         "对标友商")
         self.assertEqual(lab.ladder_level({"median_cm": 250, "p90_cm": 500, "wrong_fix": 0.1, "coverage": 0.9}, ladder), "可用")
         # 覆盖太低不算，防止「只在少数点上报位置」刷指标
         self.assertIsNone(lab.ladder_level({"median_cm": 100, "p90_cm": 200, "wrong_fix": 0, "coverage": 0.1}, ladder))
@@ -176,7 +176,7 @@ class ScenarioTargetTests(unittest.TestCase):
         self.assertIn("目标不看", cold)
         self.assertNotIn("未达「可用」", cold)
         track = next(line for line in md.splitlines() if "public/pdr/track-mag" in line)
-        self.assertIn("对标 Oriient", track)
+        self.assertIn("对标友商", track)
         # 结果里没带 target（旧结果文件）时从 suite.json 查
         del res["results"][0]["target"]
         md, _ = lab.build_report(res, base, SUITE)
