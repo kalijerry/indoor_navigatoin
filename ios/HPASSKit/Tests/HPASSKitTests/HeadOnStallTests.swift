@@ -38,6 +38,8 @@ final class HeadOnStallTests: XCTestCase {
     private func engine(heading: Double, enabled: Bool = true, everySample: Bool = false) -> FusionEngine {
         let f = FusionEngine.live(corridors: [], start: .zero, headingRad: heading, compass: false,
                                   carryMotion: true, mapAreaM2: 72)
+        // This synthetic fixture has no horizontal gait signal; it isolates #109.
+        f.config.walkingDirectionPDR = false
         f.config.turnAwarePDR = enabled
         f.config.motion.internalClassifier = false
         if everySample { f.config.outputIntervalMs = 0 }

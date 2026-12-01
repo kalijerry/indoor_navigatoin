@@ -27,6 +27,7 @@ public final class ShadowLocalizer {
     var latestFeatureSampleMs: Int64? { extractor.lastMagneticSampleMs }
     private var lastA: Point2?
     private var accum = Point2.zero
+    private var accumulatedWalkingDirection: WalkingDirectionMotion?
 
     public private(set) var estimate: MagneticEstimate?
     /// 收敛之后、位置一路连续（没跳）走了多远（cm）
@@ -112,6 +113,7 @@ public final class ShadowLocalizer {
         stableCm = 0
         rotFit.reset()
         accum = .zero
+        accumulatedWalkingDirection = nil
         lastA = nil
         latest = nil
         lastSequenceSampleMs = nil
@@ -195,11 +197,17 @@ public final class ShadowLocalizer {
     ///   - tMs: 给了才会用蓝牙
     ///   - a: 这一步结束时运动来源自己坐标系里的位置（ARKit），只给地图朝向拟合 `rotFit` 用；nil = 不拟合
     @discardableResult
-    public func odometryStep(delta d: Point2, tMs: Int64?, a: Point2? = nil) -> MagneticEstimate? {
+    public func odometryStep(delta d: Point2, tMs: Int64?, a: Point2? = nil,
+                             walkingDirection: WalkingDirectionMotion? = nil) -> MagneticEstimate? {
         accum = accum + d
+        if d.length > 0 {
+            accumulatedWalkingDirection = walkingDirection?.merging(accumulatedWalkingDirection)
+        }
         guard accum.length >= stepCm else { return nil }
         let step = accum
+        let direction = accumulatedWalkingDirection
         accum = .zero
+        accumulatedWalkingDirection = nil
         let prev = estimate
         if let t = tMs { bleTick(t) }
         var e: MagneticEstimate
@@ -212,7 +220,7 @@ public final class ShadowLocalizer {
                 stableCm = 0
                 return estimate
             }
-            e = localizer.step(delta: step, feature: latest, trust: 1)
+            e = localizer.step(delta: step, feature: latest, trust: 1, walkingDirection: direction)
             let (mean, spread, headingSpread) = localizer.weightedSpread()
             e.position = mean
             e.uncertaintyCm = spread
@@ -227,7 +235,8 @@ public final class ShadowLocalizer {
             } else {
                 fresh = false
             }
-            e = localizer.step(delta: step, feature: latest, trust: 1, magneticReadingFresh: fresh)
+            e = localizer.step(delta: step, feature: latest, trust: 1, magneticReadingFresh: fresh,
+                               walkingDirection: direction)
             if captureSequenceObservationTimes, fresh, let tMs, let sample = lastSequenceSampleMs {
                 localizer.stampSequenceObservation(motionMs: tMs, magneticMs: sample)
             }

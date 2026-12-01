@@ -810,7 +810,8 @@ final class MagneticEngine: ObservableObject {
         guard let loc = pipe.localizer, f.config.motion.enabled else { f.onCarryEvent = nil; return }
         f.setLearnedStepScales(StepScaleStore.load())
         f.onStepScaleLearned = { m, v in StepScaleStore.save(mode: m, scale: v) }
-        f.onCarryEvent = { [weak loc] ev in _ = loc?.apply(ev) }
+        let preserveHeading = f.config.walkingDirectionPDR
+        f.onCarryEvent = { [weak loc] ev in _ = loc?.apply(ev, preserveHeading: preserveHeading) }
         loc.setCarryMode(f.activeCarryMode, respread: false)
     }
 
@@ -828,11 +829,14 @@ final class MagneticEngine: ObservableObject {
         // 有场地通道时惯导位置被限制在通道里，罗盘按页面开关（冷启动显式指定）
         // 有磁场图时惯导只当增量送粒子滤波：不加通道约束（冷启动的绝对位置 / 航向是随便给的，投影会剪掉增量；粒子滤波自己有墙）
         let relative = usesCompassFreeHeading
-        return FusionEngine.live(corridors: store.field == nil ? store.crosses : [], start: p,
-                                 headingRad: relative ? (heading ?? 0) : heading,
-                                 compass: !relative && (compass ?? useCompassHeading), stepLengthScale: stepScale,
-                                 declinationDeg: declinationDeg ?? store.declinationDeg,
-                                 carryMotion: Self.carryMotionEnabled, mapAreaM2: relative ? Self.mapAreaM2 : nil)
+        let f = FusionEngine.live(corridors: store.field == nil ? store.crosses : [], start: p,
+                                  headingRad: relative ? (heading ?? 0) : heading,
+                                  compass: !relative && (compass ?? useCompassHeading), stepLengthScale: stepScale,
+                                  declinationDeg: declinationDeg ?? store.declinationDeg,
+                                  carryMotion: Self.carryMotionEnabled, mapAreaM2: relative ? Self.mapAreaM2 : nil)
+        // 实验开关（MagneticView「按实际走向推步」）：只在小地图无罗盘的 #109 档上叠加，默认关
+        f.config.walkingDirectionPDR = UserDefaults.standard.bool(forKey: "walkingDirectionPDR") && f.config.turnAwarePDR
+        return f
     }
 
     private func makeLocalizer(field: MagneticFieldMap, start: Point2?, headingUnknown: Bool = false,
@@ -1932,7 +1936,7 @@ final class MagneticEngine: ObservableObject {
                     loc.feedStationary(&pipe.freezeDet, tMs: out.tMs, still: !out.isMoving, stepCount: out.stepCount)
                 }
                 let e = loc.step(delta: delta, feature: feat, trust: pipe.trustNow, lateral: lat,
-                                 magneticReadingFresh: magneticReadingFresh)
+                                 magneticReadingFresh: magneticReadingFresh, walkingDirection: out.walkingDirection)
                 pipe.calibrator.step(deltaCm: delta.length, engine: fusion, localizer: loc)
                 est = e
                 shown = e.position
@@ -1957,7 +1961,7 @@ final class MagneticEngine: ObservableObject {
             bleTick(pipe: pipe, tMs: s.tMs, loc: loc)
             loc.setOdometry(.pdr)
             let est = loc.step(delta: delta, feature: feat, trust: pipe.trustNow,
-                               magneticReadingFresh: magneticReadingFresh)
+                               magneticReadingFresh: magneticReadingFresh, walkingDirection: out.walkingDirection)
             pipe.calibrator.step(deltaCm: delta.length, engine: fusion, localizer: loc)
             pipe.estimate = est
             pipe.lastShown = est.position
