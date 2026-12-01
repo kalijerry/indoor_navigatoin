@@ -13,11 +13,14 @@ public extension FusionConfig {
     ///   - carryMotion: 携带无关的运动模型（携带模式分类、分模式 K / 航向噪声、摆臂 / 口袋步幅平均、自适应计步，
     ///     见 docs/carry-motion.md）。粒子滤波那边要同时打开 `MagneticConfig.carryModeAdaptive` 并把 `onCarryEvent` 接到
     ///     `MagneticLocalizer.apply`
+    ///   - mapAreaM2: 小地图的相对航向 PDR 打开转弯感知；nil 保持旧档。
     static func live(hasCorridors: Bool, compass: Bool, stepLengthScale: Double = 1,
-                     declinationDeg: Double? = nil, carryMotion: Bool = false) -> FusionConfig {
+                     declinationDeg: Double? = nil, carryMotion: Bool = false,
+                     mapAreaM2: Double? = nil) -> FusionConfig {
         var cfg = FusionConfig()
         cfg.useCorridorConstraint = hasCorridors
         cfg.useMagneticHeading = compass
+        cfg.turnAwarePDR = !compass && MagneticConfig.magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
         cfg.stepLengthScale = stepLengthScale
         if let d = declinationDeg { cfg.magneticDeclinationDeg = d }
         cfg.motion.enabled = carryMotion
@@ -29,9 +32,11 @@ public extension FusionEngine {
     /// 按 App 实时定位页的配置建一个惯导引擎，并设好起点（cm）和航向（弧度，0 = 地图 +y；nil = 由罗盘自行初始化）。
     /// 输出只当增量用（送粒子滤波）时 `corridors` 传空（见 `FusionConfig.live` 的 hasCorridors）。
     static func live(corridors: [CrossSegment], start: Point2, headingRad: Double?, compass: Bool,
-                     stepLengthScale: Double = 1, declinationDeg: Double? = nil, carryMotion: Bool = false) -> FusionEngine {
+                     stepLengthScale: Double = 1, declinationDeg: Double? = nil, carryMotion: Bool = false,
+                     mapAreaM2: Double? = nil) -> FusionEngine {
         let cfg = FusionConfig.live(hasCorridors: !corridors.isEmpty, compass: compass,
-                                    stepLengthScale: stepLengthScale, declinationDeg: declinationDeg, carryMotion: carryMotion)
+                                    stepLengthScale: stepLengthScale, declinationDeg: declinationDeg,
+                                    carryMotion: carryMotion, mapAreaM2: mapAreaM2)
         let f = FusionEngine(corridors: corridors, config: cfg)
         f.setInitialPosition(start, headingRad: headingRad)
         return f

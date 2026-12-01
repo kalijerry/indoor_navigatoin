@@ -288,9 +288,10 @@ public enum SessionEvaluator {
 
     /// `.pdrIMU` 回放用的惯导引擎：App 实时定位页同一份配置（`FusionEngine.live`，罗盘关），**不带通道约束**
     /// （输出只当增量送粒子滤波，见 `FusionConfig.live`）。
-    static func replayFusion(start: Point2, headingRad: Double, carryMotion: Bool, stepLengthScale: Double = 1) -> FusionEngine {
+    static func replayFusion(start: Point2, headingRad: Double, carryMotion: Bool, stepLengthScale: Double = 1,
+                             mapAreaM2: Double? = nil) -> FusionEngine {
         FusionEngine.live(corridors: [], start: start, headingRad: headingRad, compass: false, stepLengthScale: stepLengthScale,
-                          carryMotion: carryMotion)
+                          carryMotion: carryMotion, mapAreaM2: mapAreaM2)
     }
 
     /// 视觉里程计标定步长 K 的回放（hpass-eval --carry-k --vio-k）：一个有 ARKit 位姿的会话（测绘，或开着摄像头增强的定位）
@@ -445,7 +446,8 @@ public enum SessionEvaluator {
         var reachedRef = false
         if pdr {
             if let start = warmStart {
-                fusion = Self.replayFusion(start: start, headingRad: 0, carryMotion: carryMotion, stepLengthScale: stepLengthScale)
+                fusion = Self.replayFusion(start: start, headingRad: 0, carryMotion: carryMotion,
+                                           stepLengthScale: stepLengthScale, mapAreaM2: mapAreaM2)
                 var config = oracleTrackingConfig(odometry: .pdr, headingKnown: false, mapAreaM2: mapAreaM2, configure: configure)
                 config.uniformHeadingWhenUnknown = true
                 sh.localizer.config = config
@@ -458,7 +460,9 @@ public enum SessionEvaluator {
                     fusion = FusionEngine.live(corridors: [], start: r0.p, headingRad: h ?? 0, compass: true,
                                                stepLengthScale: stepLengthScale, declinationDeg: decl, carryMotion: carryMotion)
                 } else {
-                    fusion = Self.replayFusion(start: r0.p, headingRad: h ?? 0, carryMotion: carryMotion, stepLengthScale: stepLengthScale)
+                    fusion = Self.replayFusion(start: r0.p, headingRad: h ?? 0, carryMotion: carryMotion,
+                                               stepLengthScale: stepLengthScale,
+                                               mapAreaM2: config.compassFreeHeading ? mapAreaM2 : nil)
                 }
                 seedAt = (r0.p, h)
                 sh.localizer.config = config
@@ -469,7 +473,8 @@ public enum SessionEvaluator {
                 sh.localizer.reset(start: nil, headingUnknown: true, priorFraction: 0.5)
             } else {
                 fusion = Self.replayFusion(start: Point2(map.width / 2, map.height / 2), headingRad: 0, carryMotion: carryMotion,
-                                           stepLengthScale: stepLengthScale)
+                                           stepLengthScale: stepLengthScale,
+                                           mapAreaM2: sh.localizer.config.compassFreeHeading ? mapAreaM2 : nil)
             }
             if carryMotion, let f = fusion {
                 // App 每次开始定位时恢复本机存的分模式 K（StepScaleStore → setLearnedStepScales）；评估默认空 = 第一次用
