@@ -22,7 +22,7 @@ import zipfile
 HEADING = "### Office-v1 paired replay (camera off; report only)"
 PRIVATE_ENV = {"HPASS_URL", "HPASS_KEY"}
 REPLAY_JUMP_REASONS = {"cluster_switch", "challenger_relocation", "recovery_after_lost",
-                       "reacquisition", "coast_reanchor"}
+                       "reacquisition", "coast_reanchor", "wall_stall_reanchor"}
 
 
 class ReplayError(Exception):
@@ -152,7 +152,7 @@ def published_ui_summary(sessions):
             "jumps_gt_3m": sum(jumps.values()), "jump_reasons": dict(jumps)}
 
 
-def stall_count(rows):
+def stall_windows(rows):
     """One stall per plateau: >=100 cm PDR with <30 cm reported path.
 
     Do not bridge an unreported fix or a timestamp gap. Old, untimed exports
@@ -160,35 +160,72 @@ def stall_count(rows):
     """
     if any(row[2] is None for row in rows):
         return None
-    stalls = 0
+    windows = []
     pdr_cm = shown_cm = 0.0
-    counted = False
-    for (a, p, t, _), (b, q, u, _) in zip(rows, rows[1:]):
-        if p is None or q is None or not 0 < u - t <= 2500:
+    start = 1
+    for i, ((a, p, t, _), (b, q, u, _)) in enumerate(zip(rows, rows[1:]), start=1):
+        contiguous = p is not None and q is not None and 0 < u - t <= 2500
+        if contiguous:
+            shown_cm += math.dist(p, q)
+        if not contiguous or shown_cm >= 30:
+            if pdr_cm >= 100:
+                windows.append(range(start, i))
             pdr_cm = shown_cm = 0.0
-            counted = False
-            continue
-        shown_cm += math.dist(p, q)
-        if shown_cm >= 30:
-            pdr_cm = shown_cm = 0.0
-            counted = False
+            start = i + 1
             continue
         pdr_cm += math.dist(a, b)
-        if pdr_cm >= 100 and not counted:
-            stalls += 1
-            counted = True
-    return stalls
+    if pdr_cm >= 100:
+        windows.append(range(start, len(rows)))
+    return windows
+
+
+def stall_count(rows):
+    windows = stall_windows(rows)
+    return None if windows is None else len(windows)
+
+
+def stall_class(rows, window, motion, coast):
+    # A plateau votes once, using the dominant contact by PDR distance.
+    # No contact is not a vote for wall/furniture; missing telemetry is not a negative.
+    contacts = Counter()
+    measured = slide = lateral = below_gate = False
+    states = set()
+    for i in window:
+        distance = math.dist(rows[i - 1][0], rows[i][0])
+        if distance <= 0:
+            continue
+        if coast is not None:
+            states.add(coast[i - 1])
+        if not motion[i]:
+            continue
+        obstacle, approach, tried, shifted, missed = motion[i].split(":")
+        measured = True
+        if obstacle != "none":
+            contacts[obstacle, approach] += distance
+        slide |= tried == "1"
+        lateral |= shifted == "1"
+        below_gate |= missed == "1"
+    obstacle, approach = min(contacts, key=lambda k: (-contacts[k], k)) if contacts else (
+        ("none", "none") if measured else ("unavailable", "unavailable"))
+    state = "mixed" if len(states) == 2 else "coast" if True in states else "tracking" if states else "unavailable"
+
+    def flag(seen):
+        return ("yes" if seen else "no") if measured else "unavailable"
+
+    return obstacle, approach, flag(slide), flag(lateral), flag(below_gate), state
 
 
 def aggregate(path, expected):
     tracks = {}
     coast_states = {}
+    motion_states = {}
     heading_spread = []
     wall_hits = wall_trials = 0
     with path.open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
         has_jump_reasons = "jump_reason" in (reader.fieldnames or ())
         has_coasting = "coasting" in (reader.fieldnames or ())
+        has_wall_motion = "wall_motion" in (reader.fieldnames or ())
         for row in reader:
             if row["ref_x"] or row["ref_y"]:
                 raise ReplayError("Unexpected reference data in no-reference replay.")
@@ -213,6 +250,12 @@ def aggregate(path, expected):
             if reason not in REPLAY_JUMP_REASONS:
                 reason = "unattributed" if has_jump_reasons else "unavailable"
             tracks.setdefault(key, []).append((pdr, shown, int(t) if t else None, reason))
+            if has_wall_motion:
+                sample = row["wall_motion"]
+                if sample and not re.fullmatch(r"(?:wall|furniture|unknown|none):"
+                                               r"(?:head_on|grazing|unknown|none):[01]:[01]:[01]", sample):
+                    raise ReplayError("Invalid replay wall-motion classification.")
+                motion_states.setdefault(key, []).append(sample)
             if has_coasting:
                 state = row["coasting"]
                 if state not in {"0", "1"}:
@@ -225,12 +268,16 @@ def aggregate(path, expected):
     fused_cm, paired_pdr_cm, all_pdr_cm = 0., 0., 0.
     first_fix_s, first_fix_m = [], []
     stalls = 0
+    classes = Counter()
     coast_ms = total_ms = 0
     longest_coast_cm = 0.0
     coast_available = has_coasting
     for key, rows in tracks.items():
-        count = stall_count(rows)
-        stalls = None if stalls is None or count is None else stalls + count
+        windows = stall_windows(rows)
+        stalls = None if stalls is None or windows is None else stalls + len(windows)
+        if windows is not None and has_wall_motion:
+            for window in windows:
+                classes[stall_class(rows, window, motion_states[key], coast_states.get(key))] += 1
         odometry = [row[0] for row in rows]
         if has_coasting:
             # A replay row's state holds until the next row of the same run.
@@ -275,6 +322,11 @@ def aggregate(path, expected):
             "heading_spread_samples": len(heading_spread),
             "wall_hits": wall_hits if wall_trials else None, "wall_trials": wall_trials if wall_trials else None,
             "stall_count": stalls,
+            "stall_classes": [
+                {"obstacle": o, "approach": a, "slide_attempted": s, "lateral_attempted": l,
+                 "below_global_retry_gate": g, "coast": c, "count": n}
+                for (o, a, s, l, g, c), n in sorted(classes.items())
+            ] if has_wall_motion and stalls is not None else None,
             "coast_time_share": round(coast_ms / total_ms, 4) if coast_available and total_ms else None,
             "longest_coast_m": round(longest_coast_cm / 100, 2) if coast_available else None,
             "fused_m": round(fused_cm / 100, 2),
@@ -310,11 +362,12 @@ def markdown(result):
             "|---|---:|---:|---:|---:|"])
         for name in ("baseline", "candidate"):
             m = result[prefix + name]
+            revision = "worktree @ " if name == "candidate" and result.get("candidate_worktree") else ""
             ratio = m["fused_pdr_ratio"]
             path_ratio = "n/a" if ratio is None else f"{ratio:.3f}×"
             ttff = " / ".join("n/a" if m[k] is None else f"{m[k]:.2f}"
                               for k in ("median_first_fix_s", "median_first_fix_m"))
-            lines.append(f'| {name.title()} (`{result[name + "_commit"][:12]}`) | {m["jumps_gt_3m"]} | '
+            lines.append(f'| {name.title()} ({revision}`{result[name + "_commit"][:12]}`) | {m["jumps_gt_3m"]} | '
                          f'{path_ratio} | {m["report_share"]:.1%} | {ttff} |')
         lines.extend(["", "| Revision | Replay jump reasons (> 3 m) | Of those, after a reporting gap |",
                       "|---|---|---:|"])
@@ -340,6 +393,18 @@ def markdown(result):
         for name in ("baseline", "candidate"):
             count = result[prefix + name].get("stall_count")
             lines.append(f'| {name.title()} | {"unavailable" if count is None else count} |')
+        lines.extend(["", "| Revision | Obstacle | Approach | Tangent tried | Lateral tried | Below 90% global gate | Phase | Stalls |",
+                      "|---|---|---|---|---|---|---|---:|"])
+        for name in ("baseline", "candidate"):
+            groups_of_stalls = result[prefix + name].get("stall_classes")
+            if not groups_of_stalls:
+                count = "unavailable" if groups_of_stalls is None else "0"
+                lines.append(f"| {name.title()} | — | — | — | — | — | — | {count} |")
+            else:
+                for group in groups_of_stalls:
+                    fields = ["obstacle", "approach", "slide_attempted", "lateral_attempted",
+                              "below_global_retry_gate", "coast", "count"]
+                    lines.append("| " + " | ".join([name.title()] + [str(group[k]) for k in fields]) + " |")
         lines.extend(["", "| Revision | Replay time coasting | Longest coast (PDR m) |", "|---|---:|---:|"])
         for name in ("baseline", "candidate"):
             m = result[prefix + name]
@@ -358,7 +423,10 @@ def markdown(result):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", default="origin/main", help="Pin the pre-change commit for comparisons.")
-    parser.add_argument("--candidate", default="HEAD")
+    candidate = parser.add_mutually_exclusive_group()
+    candidate.add_argument("--candidate", default="HEAD")
+    candidate.add_argument("--candidate-worktree", action="store_true",
+                           help="Build the uncommitted HPASSKit checkout without creating a commit.")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--format", choices=("json", "markdown"), default="json",
                         help="Markdown reports missing credentials or HTTP 401/403 as a successful skip.")
@@ -398,13 +466,16 @@ def main(argv=None):
             env = {k: v for k, v in os.environ.items() if k not in PRIVATE_ENV}
             env["SWIFT_DETERMINISTIC_HASHING"] = "1"
             result["runs_per_session"] = args.runs
+            if args.candidate_worktree:
+                result["candidate_worktree"] = True
             for name, ref in (("baseline", args.baseline), ("candidate", args.candidate)):
-                # Archive and build each exact revision, including its own evaluator.
+                # Archive exact revisions unless explicitly re-evaluating uncommitted code.
+                use_worktree = name == "candidate" and args.candidate_worktree
                 try:
                     commit = subprocess.check_output(
                         ["git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"],
                         cwd=repo, env=env, stderr=subprocess.DEVNULL, text=True).strip()
-                    package = source_tree(commit, repo, root / name, env)
+                    package = repo / "ios/HPASSKit" if use_worktree else source_tree(commit, repo, root / name, env)
                 except subprocess.CalledProcessError:
                     raise ReplayError(f"Could not archive the {name} HPASSKit revision.") from None
                 result[name + "_commit"] = commit
@@ -412,8 +483,9 @@ def main(argv=None):
                     if not tests:
                         continue
                     track = root / (prefix + name + ".csv")
+                    scratch = ["--scratch-path", str(root / "worktree-build")] if use_worktree else []
                     with (root / (prefix + name + ".log")).open("w", encoding="utf-8") as log:
-                        process = subprocess.run([swift, "run", "-c", "release", "--package-path", str(package),
+                        process = subprocess.run([swift, "run", "-c", "release", "--package-path", str(package), *scratch,
                             "hpass-eval", "--map", str(map_path), "--build", ",".join(map(str, survey)),
                             "--test", ",".join(map(str, tests)), "--map-build", "production", "--motion", "pdr-imu",
                             "--no-reference", "--no-ble", "--rooms", "--carry-motion", "--runs", str(args.runs),

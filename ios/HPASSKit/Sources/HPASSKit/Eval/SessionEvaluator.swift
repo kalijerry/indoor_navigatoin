@@ -261,6 +261,8 @@ public enum SessionEvaluator {
         /// Motion diagnostics for this particle prediction; nil on ticks without one.
         public var wallHits: Int? = nil
         public var wallTrials: Int? = nil
+        /// Categorical motion sample for the aggregate-only office replay.
+        public var wallMotionClass: String? = nil
         public var scaleMedian: Double? = nil
         public var scaleSigma: Double? = nil
         /// 航向偏差的加权直方图（12 格，−180°…180°）
@@ -567,6 +569,15 @@ public enum SessionEvaluator {
                 tp.wallHits = wall.hits
                 tp.wallTrials = wall.trials
                 if tp.headingSpreadDeg == nil { tp.headingSpreadDeg = sh.localizer.weightedSpread().headingSpreadDeg }
+                if let motion = sh.localizer.lastWallMotion {
+                    tp.wallMotionClass = [
+                        motion.contact?.obstacle.rawValue ?? "none",
+                        motion.contact?.approach.rawValue ?? "none",
+                        motion.slideAttempted ? "1" : "0",
+                        motion.lateralAttempted ? "1" : "0",
+                        motion.belowGlobalRetryGate ? "1" : "0",
+                    ].joined(separator: ":")
+                }
             }
             if scaleDiagnostics, odometry != nil {
                 let st = sh.localizer.scaleStatistics()
