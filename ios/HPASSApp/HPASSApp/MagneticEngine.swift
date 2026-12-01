@@ -517,7 +517,9 @@ final class MagneticEngine: ObservableObject {
         lastError = nil
         let store = MagMapStore.shared
         // 先用一个放在地图中心的引擎跑计步，便于在原地踏步检查
-        let warmup = makeFusion(at: Point2(store.widthCm / 2, store.heightCm / 2), heading: nil)
+        liveWalkingDirectionRequested = UserDefaults.standard.bool(forKey: "walkingDirectionPDR")
+        let warmup = makeFusion(at: Point2(store.widthCm / 2, store.heightCm / 2), heading: nil,
+                                walkingDirectionRequested: liveWalkingDirectionRequested)
         let writer = Self.makeTrackWriter()
         trackFileName = writer?.name
         trackStem = writer.map { ($0.name as NSString).deletingPathExtension }
@@ -823,7 +825,8 @@ final class MagneticEngine: ObservableObject {
     }
 
     /// - Parameter compass: nil = 按页面上「用罗盘修正航向」的开关；冷启动时显式指定。
-    private func makeFusion(at p: Point2, heading: Double?, declinationDeg: Double? = nil, compass: Bool? = nil) -> FusionEngine {
+    private func makeFusion(at p: Point2, heading: Double?, declinationDeg: Double? = nil, compass: Bool? = nil,
+                            walkingDirectionRequested: Bool? = nil) -> FusionEngine {
         let store = MagMapStore.shared
         // 和离线评估（SessionEvaluator .pdrIMU、hpass-eval --motion pdr-imu）同一份配置（HPASSKit FusionEngine.live）：
         // 有场地通道时惯导位置被限制在通道里，罗盘按页面开关（冷启动显式指定）
@@ -835,7 +838,9 @@ final class MagneticEngine: ObservableObject {
                                   declinationDeg: declinationDeg ?? store.declinationDeg,
                                   carryMotion: Self.carryMotionEnabled, mapAreaM2: relative ? Self.mapAreaM2 : nil)
         // 实验开关（MagneticView「按实际走向推步」）：只在小地图无罗盘的 #109 档上叠加，默认关
-        f.config.walkingDirectionPDR = UserDefaults.standard.bool(forKey: "walkingDirectionPDR") && f.config.turnAwarePDR
+        let requested = walkingDirectionRequested ?? (phase == .live ? liveWalkingDirectionRequested
+            : UserDefaults.standard.bool(forKey: "walkingDirectionPDR"))
+        f.config.walkingDirectionPDR = requested && f.config.turnAwarePDR
         return f
     }
 
@@ -1272,7 +1277,7 @@ final class MagneticEngine: ObservableObject {
         let rawW = try? CSVWriter(url: d.appendingPathComponent("mag_raw.csv"), header: "t_ms,mx,my,mz")
         let bleW = try? CSVWriter(url: d.appendingPathComponent("ble.csv"), header: "t_ms,point_id,esl_id,rssi,src,mfg_hex")
         uiPositionWriter = try? CSVWriter(url: d.appendingPathComponent("ui.csv"),
-                                         header: "t_ms,x_cm,y_cm,converged,loc_state,unc_cm,jump_reason")
+                                         header: "t_ms,x_cm,y_cm,converged,loc_state,unc_cm,jump_reason,wall_recovery")
         lastLoggedPosition = nil
         liveSignsWriter = try? CSVWriter(url: d.appendingPathComponent("signs.csv"), header: "t_ms,text,shelf_code,confidence")
         liveFilesDir = d
@@ -1285,6 +1290,7 @@ final class MagneticEngine: ObservableObject {
         writeLiveMeta(final: false)
     }
 
+    private var liveWalkingDirectionRequested = false
     private var liveStartMs: Int64 = 0
     private var liveStartBattery: Float = -1
     private var liveStartThermal = 0
@@ -1297,7 +1303,10 @@ final class MagneticEngine: ObservableObject {
         let model = withUnsafePointer(to: &sys.machine) {
             $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
         }
-        let (biasSrc, bias, fitRms) = queue.sync { (pipe.magBias.source.rawValue, pipe.magBias.bias, pipe.magBias.fitRmsUT) }
+        let (biasSrc, bias, fitRms, polluted, fusionConfig, magConfig, depthMode) = queue.sync {
+            (pipe.magBias.source.rawValue, pipe.magBias.bias, pipe.magBias.fitRmsUT,
+             pipe.magBias.polluted, pipe.fusion?.config, pipe.localizer?.config, pipe.lateralMode)
+        }
         // map_id：云端融合按它把实时定位的记录归到同一张地图；survey = false：不当建图会话用
         var meta: [String: Any] = [
             "platform": "ios", "live": true, "survey": false, "start_ms": liveStartMs,
@@ -1314,12 +1323,27 @@ final class MagneticEngine: ObservableObject {
             "background_mode": BackgroundKeeper.enabledSetting,
             // 蓝牙扫描只在前台（没有服务 UUID 过滤，iOS 后台不回报）；锁屏后的冷启动拿不到蓝牙先验
             "ble_background": false,
-            "carry_motion": Self.carryMotionEnabled,
+            "carry_motion": fusionConfig?.motion.enabled ?? Self.carryMotionEnabled,
             "compass_free_heading": usesCompassFreeHeading,
+            "walking_direction_pdr_requested": liveWalkingDirectionRequested,
+            "depth_mode": depthMode.rawValue,
             "room_constraints": MagMapStore.shared.walkableMap()?.rooms != nil,
-            "mag_pollution": queue.sync { pipe.magBias.polluted },
+            "mag_pollution": polluted,
             "battery_start": Double(liveStartBattery), "thermal_start": liveStartThermal,
         ]
+        if let f = fusionConfig {
+            meta["walking_direction_pdr"] = f.walkingDirectionPDR
+            meta["turn_aware_pdr"] = f.turnAwarePDR
+            meta["magnetic_heading"] = f.useMagneticHeading
+        }
+        meta["magnetic_localizer"] = magConfig != nil
+        if let c = magConfig {
+            meta["room_constraints"] = c.roomConstraints
+            meta["wall_tangent_motion"] = c.wallTangentMotion
+            meta["wall_corner_recovery"] = c.wallCornerRecovery
+            meta["inertial_coast"] = c.inertialCoast
+            meta["stationary_freeze"] = c.stationaryFreeze
+        }
         if let b = bias { meta["mag_bias_ut"] = [b.0, b.1, b.2] }
         if let r = fitRms { meta["mag_bias_fit_rms_ut"] = r }
         if final {
@@ -2026,12 +2050,21 @@ final class MagneticEngine: ObservableObject {
             }
             self.searching = false
             self.applyFix(position: shown, uncertainty: unc, heading: heading, steps: steps, feature: feat, estimate: est)
-            self.recordUIPosition(tMs: tMs, converged: true, coasting: est?.inertialCoasting == true, reason: reason)
+            let wallRecovery: String
+            switch est?.positionChange {
+            case .some(.wallStallSidestep), .some(.wallStallReanchor):
+                wallRecovery = reason ?? ""
+            default:
+                wallRecovery = est?.wallProbeActive == true ? "probing" : ""
+            }
+            self.recordUIPosition(tMs: tMs, converged: true, coasting: est?.inertialCoasting == true,
+                                  reason: reason, wallRecovery: wallRecovery)
         }
     }
 
     /// track.csv 是候选，ui.csv 才是蓝点；同一传感器节拍共用 t_ms。手动 / 视觉事件用事件时刻。
-    private func recordUIPosition(tMs: Int64, converged: Bool, coasting: Bool = false, reason: String? = nil) {
+    private func recordUIPosition(tMs: Int64, converged: Bool, coasting: Bool = false,
+                                  reason: String? = nil, wallRecovery: String = "") {
         guard let writer = uiPositionWriter else { return }
         let state: String
         switch locState {
@@ -2045,7 +2078,7 @@ final class MagneticEngine: ObservableObject {
             lastLoggedPosition = p
         }
         writer.append(["\(tMs)", position.map { Fmt.f($0.x, 1) } ?? "", position.map { Fmt.f($0.y, 1) } ?? "",
-                       converged ? "1" : "0", state, position == nil ? "" : Fmt.f(uncertaintyCm, 1), jump]
+                       converged ? "1" : "0", state, position == nil ? "" : Fmt.f(uncertaintyCm, 1), jump, wallRecovery]
             .joined(separator: ","))
     }
 

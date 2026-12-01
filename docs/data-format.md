@@ -186,12 +186,13 @@ t_ms,x_cm,y_cm,unc_cm,conf,pdr_x,pdr_y,heading_deg,steps,b_total,b_vert,b_horiz,
 `ui.csv`（随会话目录导出、上传；旧会话可能没有）：
 
 ```csv
-t_ms,x_cm,y_cm,converged,loc_state,unc_cm,jump_reason
+t_ms,x_cm,y_cm,converged,loc_state,unc_cm,jump_reason,wall_recovery
 ```
 
 - 普通发布和 `track.csv` 共用传感器时间戳，坐标是平滑后实际送去绘制的蓝点，不是候选坐标。开始搜索、手动修正、直接视觉定点等即时事件用事件时刻，未必有对应的 `track.csv` 行。
 - 没有蓝点时坐标和 `unc_cm` 留空；丢失时保留最后画出的点和它的不确定度。距离及不确定度单位均为 cm；`converged` 为 0/1；`loc_state` 为 `searching`、`tracking`、`lost` 或 `coasting`。
 - 只有蓝点比上一次可见位置移动 **>3 m** 时才写 `jump_reason`，中间无点也保留比较基准；首次出现不是跳点。原因码：`cluster_switch`、`challenger_relocation`、`recovery_after_lost`（局部找回或旧版回捕兜底）、`reacquisition`（全局重获）、`manual_fix`、`coast_reanchor`、`visual_fix`、`unknown`。
+- `wall_recovery`（旧会话没有）：`probing` 是局部粒子试探；`wall_stall_sidestep` 是同侧绕墙端的有界重锚，`wall_stall_reanchor` 是磁证据支持的换侧。没有事件或试探时为空；此列不受 3 m 阈值限制。
 - `review.csv` 仍专供视觉真值复核，可能只有表头；缺少 `ui.csv` 不能解读为零跳点。
 
 `acc_raw.csv`（盲测机 / 伴随真值机，对时用）：`t_ms,ax,ay,az`，≈100 Hz 原始加速度计（`CMAccelerometerData`），
@@ -201,7 +202,10 @@ m/s²，Android 约定（含重力，平放 az ≈ +9.81）。
 `route`、`pair_id`（伴随机广播的 8 位十六进制配对编号）、`pair_source`（`ble` / `manual` / 空）、`bumps_ms`（在线检测到的敲击时刻，只作核对，
 离线以 `acc_raw.csv` 互相关为准）、`mode_switches`（`[{t_ms, mode}]`）、`map_id`、`map_version`、`model`、`battery_start/end`、
 `thermal_start/end`、`proximity_monitoring`。所有实时定位会话还写 `carry_motion`（「按携带方式调整」开没开）、`room_constraints`、
-`ble_background: false`（蓝牙只在前台扫）、`mag_pollution`。
+`ble_background: false`（蓝牙只在前台扫）、`mag_pollution`。新会话还写 `walking_direction_pdr_requested`（本次开始时的设置）、
+`walking_direction_pdr`（实际生效）、`turn_aware_pdr`、`magnetic_heading`、`depth_mode`、`magnetic_localizer`。
+装有粒子滤波器时再写 `wall_tangent_motion`、`wall_corner_recovery`、`inertial_coast`、`stationary_freeze`；这些是配置开关，不代表整段都满足运行条件。
+结束时用当前引擎配置更新。旧会话缺字段表示未知，不等于关。
 
 伴随真值机用建图采集的测试会话（`survey: true`、`purpose: "test"`，格式 v3），`meta.json` 另有 `role: "gt_companion"`、
 `pair_id`、`lever_arm_cm`、`bumps_ms`、`mode_switch_marks_ms`；地贴处的长按修正记在 `anchors.csv`（`kind = reanchor`）。

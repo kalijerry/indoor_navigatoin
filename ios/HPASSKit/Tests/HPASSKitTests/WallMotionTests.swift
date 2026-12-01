@@ -14,7 +14,7 @@ final class WallMotionTests: XCTestCase {
     }
 
     private func localizer(_ walk: WalkableMap, at start: Point2, enabled: Bool = true,
-                           oppositeFeature: MagneticFeature? = nil) -> MagneticLocalizer {
+                           oppositeFeature: MagneticFeature? = nil, cornerRecovery: Bool = false) -> MagneticLocalizer {
         let f = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
         let sigma = MagneticFeature(total: 2, vertical: 2, horizontal: 2)
         let cells: [MagneticFeature?] = (0..<480).map { $0 < 240 ? (oppositeFeature ?? f) : f }
@@ -22,6 +22,7 @@ final class WallMotionTests: XCTestCase {
             cells: cells, sigmas: Array(repeating: sigma, count: 480))
         var c = MagneticConfig()
         c.wallTangentMotion = enabled
+        c.wallCornerRecovery = cornerRecovery
         c.wallStallRecovery = enabled
         c.sustainedClusterEvidence = true
         c.roomConstraints = true
@@ -98,12 +99,85 @@ final class WallMotionTests: XCTestCase {
         XCTAssertEqual(l.lostCount, 0)
     }
 
+    func testHeadOnCornerRecoveryShiftsOnTheSameSideThenResumesForward() {
+        // A return leg has the right course but is offset into the wall end.
+        let wall = MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0)
+        let walk = motion(wall: wall)
+        let start = Point2(540, 435)
+        let delta = Point2(0, -60)
+        XCTAssertFalse(walk.wallMotionIsClear(from: start, to: start + delta))
+        let baseline = localizer(walk, at: start)
+        for _ in 0..<3 { XCTAssertEqual(baseline.step(delta: delta, feature: nil).position, start) }
+
+        let l = localizer(walk, at: start, cornerRecovery: true)
+        for _ in 0..<2 {
+            let e = l.step(delta: delta, feature: nil)
+            XCTAssertEqual(e.position, start)
+            XCTAssertNil(e.positionChange)
+        }
+        let corrected = l.step(delta: delta, feature: nil)
+        XCTAssertTrue(corrected.converged)
+        XCTAssertTrue(corrected.wallProbeActive)
+        XCTAssertEqual(corrected.positionChange, .wallStallSidestep)
+        XCTAssertEqual(corrected.position.y, start.y, accuracy: 1e-7)
+        XCTAssertLessThan(corrected.position.x, 475)
+        XCTAssertLessThanOrEqual(corrected.position.distance(to: start), 100)
+        XCTAssertTrue(walk.wallMotionIsClear(from: start, to: corrected.position))
+        XCTAssertTrue(walk.wallMotionIsClear(from: corrected.position, to: corrected.position + delta * 2.5))
+        XCTAssertTrue(l.headingBiasesForTesting().allSatisfy { $0 == 0 })
+        let next = l.step(delta: delta, feature: nil)
+        XCTAssertTrue(next.converged)
+        XCTAssertNil(next.positionChange)
+        XCTAssertLessThan(next.position.y, corrected.position.y - 30)
+        XCTAssertTrue(walk.wallMotionIsClear(from: corrected.position, to: next.position))
+    }
+
+    func testHeadOnCornerRecoveryDoesNotChooseBetweenTwoClearFlanks() {
+        let walk = motion(wall: MapRect(center: center, width: 50, thickness: 10, rotationDeg: 0))
+        let start = center + Point2(0, 35), delta = Point2(0, -60)
+        for dx in [-100.0, 100.0] {
+            let launch = start + Point2(dx, 0)
+            XCTAssertTrue(walk.wallMotionIsClear(from: start, to: launch))
+            XCTAssertTrue(walk.wallMotionIsClear(from: launch, to: launch + delta * 2.5))
+        }
+        let l = localizer(walk, at: start, cornerRecovery: true)
+        for _ in 0..<2 { _ = l.step(delta: delta, feature: nil) }
+        let e = l.step(delta: delta, feature: nil)
+        XCTAssertEqual(e.position, start)
+        XCTAssertNil(e.positionChange)
+        XCTAssertTrue(e.wallProbeActive)
+    }
+
+    func testHeadOnCornerRecoveryDoesNotGoAroundFurnitureOrThroughUnconnectedUnit() {
+        let start = Point2(540, 435), delta = Point2(0, -60)
+        let furniture = ShelfRect(code: "fixture", x: 850, y: 400, width: 700, height: 10, rotation: 0)
+        let room1 = MapUnit(id: "left", category: "room", polygon: [
+            Point2(0, 0), Point2(500, 0), Point2(500, 800), Point2(0, 800)])
+        let room2 = MapUnit(id: "right", category: "room", polygon: [
+            Point2(500, 0), Point2(1500, 0), Point2(1500, 800), Point2(500, 800)])
+        var cfg = RoomGraph.Config()
+        cfg.openSeams = false
+        let split = WalkableMap(units: [room1, room2], doors: [],
+            walls: [MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0)],
+            obstacles: [], widthCm: 1500, heightCm: 800, config: cfg)
+        for walk in [motion(furniture: [furniture]), split] {
+            XCTAssertFalse(walk.wallMotionIsClear(from: start, to: start + delta))
+            let l = localizer(walk, at: start, cornerRecovery: true)
+            for _ in 0..<2 { _ = l.step(delta: delta, feature: nil) }
+            let e = l.step(delta: delta, feature: nil)
+            XCTAssertEqual(e.position, start)
+            XCTAssertNil(e.positionChange)
+            XCTAssertTrue(e.wallProbeActive)
+        }
+        XCTAssertFalse(split.wallMotionIsClear(from: start, to: Point2(465, 435)))
+    }
+
     func testWallProbeCanYieldToLostAfterFiveMoreMetersWithoutProgress() throws {
         let walk = motion(wall: MapRect(center: center, width: 1150, thickness: 10, rotationDeg: 0))
         // Find the first walkable point on this side so reseeding cannot gain 30 cm
         // toward the wall, independent of raster thickness and inflation.
         let start = try XCTUnwrap((400..<460).map { Point2(725, Double($0)) }.first(where: { walk.isWalkable($0) }))
-        let l = localizer(walk, at: start)
+        let l = localizer(walk, at: start, cornerRecovery: true)
         for _ in 0..<3 { XCTAssertTrue(l.step(delta: Point2(0, -60), feature: nil).converged) }
         for _ in 0..<8 { XCTAssertTrue(l.step(delta: Point2(0, -60), feature: nil).converged) }
         XCTAssertFalse(l.step(delta: Point2(0, -60), feature: nil).converged)
@@ -202,6 +276,12 @@ final class WallMotionTests: XCTestCase {
 
     func testFlagOnlyOnSmallMapPDRProfiles() {
         XCTAssertFalse(MagneticConfig().wallTangentMotion)
+        XCTAssertFalse(MagneticConfig().wallCornerRecovery)
+        XCTAssertTrue(MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 250).wallCornerRecovery)
+        XCTAssertTrue(MagneticConfig.tracking(odometry: .pdr, mapAreaM2: 250).wallCornerRecovery)
+        XCTAssertFalse(MagneticConfig.liveColdStart(visualOdometry: true, mapAreaM2: 250).wallCornerRecovery)
+        XCTAssertFalse(MagneticConfig.tracking(odometry: .vio, mapAreaM2: 250).wallCornerRecovery)
+        XCTAssertFalse(MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 4000).wallCornerRecovery)
         XCTAssertTrue(MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 250).wallTangentMotion)
         XCTAssertTrue(MagneticConfig.tracking(odometry: .pdr, mapAreaM2: 250).wallTangentMotion)
         XCTAssertFalse(MagneticConfig.liveColdStart(visualOdometry: true, mapAreaM2: 250).wallTangentMotion)
