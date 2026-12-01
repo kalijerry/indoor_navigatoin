@@ -67,7 +67,7 @@ final class CorrelatedLocalizerTests: XCTestCase {
                 XCTAssertEqual(live.temperCorrelatedTracking, small)
                 XCTAssertEqual(replay.temperCorrelatedTracking, small)
                 let cold = MagneticConfig.liveColdStart(visualOdometry: odometry == .vio, mapAreaM2: area)
-                XCTAssertNil(cold.correlatedLikelihood)
+                XCTAssertEqual(cold.correlatedLikelihood, expected)
                 XCTAssertFalse(cold.temperCorrelatedTracking)
             }
         }
@@ -80,6 +80,21 @@ final class CorrelatedLocalizerTests: XCTestCase {
         on.correlatedLikelihood = parameters
         on.applyTrackingOdometry(.vio)
         XCTAssertEqual(on.correlatedLikelihood, parameters)
+    }
+
+    func testSmallMapColdReplayUsesC1UnlessExplicitlyDisabled() throws {
+        var reference = Reference(parameters)
+        let c1 = try reference.score(after: 0, bzResidual: 0, bhResidual: 0)
+        for disableC1 in [false, true] {
+            let pf = ShadowLocalizer(field: field(), walkable: nil, useRawMag: false, configure: { cfg in
+                cfg.coldStartParticleCount = 20
+                if disableC1 { cfg.correlatedLikelihood = nil } // --no-correlated-likelihood
+            }, seed: 7, visualOdometry: false, mapAreaM2: 16).localizer
+            // No start or motion prior. Three identical readings trigger the first cold update.
+            for _ in 0..<3 { pf.step(delta: .zero, feature: mean) }
+            // A zero residual has log score 0 in the legacy kernel; C1 includes the log variance.
+            XCTAssertEqual(pf.lastLogEvidence, disableC1 ? 0 : c1, accuracy: 1e-10)
+        }
     }
 
     func testTrackingProfileRestartsC1EvidenceAfterVIO() throws {

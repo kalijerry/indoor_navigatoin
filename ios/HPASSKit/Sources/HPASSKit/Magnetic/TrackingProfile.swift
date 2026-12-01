@@ -231,6 +231,8 @@ public extension MagneticConfig {
         c.wallTangentMotion = smallMap && !visualOdometry
         c.wallCornerRecovery = c.wallTangentMotion
         if smallMap {
+            // PDR 冷启动从全图搜索到首锁后都用同一套 C1 似然，主滤波器与后台挑战者的证据可直接比较。
+            c.correlatedLikelihood = visualOdometry ? nil : .exploratory
             c.sustainedClusterEvidence = true
             c.coldStartParticleCount = SmallMapColdStart.particleCount
             c.coldChallenger = true
