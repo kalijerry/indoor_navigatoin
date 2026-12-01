@@ -13,10 +13,12 @@ final class InertialCoastTests: XCTestCase {
     }
 
     private func room(hole: ClosedRange<Double> = 1000...2600, category: String = "kitchen",
-                      openEntry: Bool = true) -> (MagneticFieldMap, WalkableMap) {
+                      openEntry: Bool = true,
+                      magneticFeature: ((Point2) -> MagneticFeature)? = nil) -> (MagneticFieldMap, WalkableMap) {
         let cells: [MagneticFeature?] = (0..<1440).map { i in
             let x = (Double(i % 120) + 0.5) * 50
-            return hole.contains(x) ? nil : feature(x)
+            let y = (Double(i / 120) + 0.5) * 50
+            return hole.contains(x) ? nil : (magneticFeature?(Point2(x, y)) ?? feature(x))
         }
         let sigma = MagneticFeature(total: 0.5, vertical: 0.5, horizontal: 0.5)
         let map = MagneticFieldMap(widthCm: 6000, heightCm: 600, cellCm: 50, cells: cells,
@@ -231,6 +233,108 @@ final class InertialCoastTests: XCTestCase {
         e = loc.step(delta: Point2(50, 0), feature: feature(3100))
         XCTAssertFalse(e.inertialCoasting)
         XCTAssertEqual(e.position.x, 3100, accuracy: 0.001)
+    }
+
+    func testCoveredReturnHandsOffWithOneMeterLateralDrift() throws {
+        let (field, walkable) = room(magneticFeature: { p in
+            let v = -50 + (p.y - 300) / 10
+            return MagneticFeature(total: (v * v + 576).squareRoot(), vertical: v, horizontal: 24)
+        })
+        var c = fixedMotion()
+        c.sustainedClusterEvidence = true
+        c.wallTangentMotion = true
+        c.resampleThreshold = 0
+        c.lostConfidence = 0.1
+        let loc = MagneticLocalizer(field: field, walkable: walkable, config: c, seed: 7)
+        loc.reset(start: Point2(2800, 300), spreadCm: 0)
+        var e = loc.estimate()
+        for _ in 0..<16 { e = loc.step(delta: Point2(-25, 0), feature: nil) }
+        XCTAssertTrue(e.inertialCoasting)
+        // True path stays at y=300; insert a 1 m lateral odometry error inside the room.
+        for _ in 0..<4 { e = loc.step(delta: Point2(0, 25), feature: nil) }
+        for _ in 0..<8 { e = loc.step(delta: Point2(25, 0), feature: nil) }
+        XCTAssertTrue(e.inertialCoasting)
+        let coveredStart = e.position
+        XCTAssertEqual(coveredStart.y, 400, accuracy: 0.001)
+        let reading = try XCTUnwrap(field.sample(at: Point2(coveredStart.x, 300))).mean
+        // A magnetically indistinguishable remote hypothesis keeps the local mass below
+        // the old 60% gate; ordinary tracking can still correct the nearby posterior.
+        loc.setParticleCloudForTesting { i in
+            if i < 200 { return Point2(coveredStart.x, 300) }
+            if i < 400 { return coveredStart }
+            return Point2(coveredStart.x + 700, 300)
+        }
+        for i in 1...4 {
+            let previous = e.position
+            e = loc.step(delta: Point2(26, 0), feature: reading)
+            XCTAssertEqual(e.inertialCoasting, i < 4)
+            XCTAssertEqual(e.position.y, coveredStart.y, accuracy: 0.001, "coverage alone must not move the dot")
+            XCTAssertTrue(walkable.wallMotionIsClear(from: previous, to: e.position))
+        }
+        XCTAssertNil(e.positionChange, "coverage handoff is not a relocation")
+        XCTAssertEqual(e.position.x - coveredStart.x, 104, accuracy: 0.001)
+        let handoffUpdates = e.updates
+        for _ in 0..<4 {
+            let previous = e.position
+            e = loc.step(delta: Point2(25, 0), feature: reading)
+            XCTAssertTrue(e.converged)
+            XCTAssertFalse(e.inertialCoasting)
+            XCTAssertTrue(walkable.wallMotionIsClear(from: previous, to: e.position))
+            XCTAssertLessThan(e.position.distance(to: previous), 150)
+        }
+        XCTAssertGreaterThan(e.updates, handoffUpdates)
+        XCTAssertLessThan(abs(e.position.y - 300), 50)
+        XCTAssertEqual(loc.lostCount, 0)
+    }
+
+    func testCoveredReportCanResumeBeforeParticlesHaveAnyMapSupport() throws {
+        let (field, walkable) = room()
+        let loc = MagneticLocalizer(field: field, walkable: walkable, config: fixedMotion(), seed: 7)
+        loc.reset(start: Point2(2400, 300), spreadCm: 0)
+        var e = loc.estimate()
+        for _ in 0..<8 { e = loc.step(delta: Point2(25, 0), feature: nil) }
+        XCTAssertTrue(e.inertialCoasting)
+        let start = e.position
+        XCTAssertNotNil(field.sample(at: start))
+        loc.setParticleCloudForTesting { _ in Point2(1400, 300) }
+        for i in 1...6 {
+            let p = start + Point2(Double(i) * 26, 0)
+            let reading = try XCTUnwrap(field.sample(at: p)).mean
+            e = loc.step(delta: Point2(26, 0), feature: reading)
+            XCTAssertEqual(e.inertialCoasting, i < 4)
+            XCTAssertEqual(e.position.x, p.x, accuracy: 0.001)
+            if i <= 4 { XCTAssertEqual(e.updates, 0, "no mapped particle has contributed yet") }
+        }
+        XCTAssertGreaterThan(e.updates, 0, "normal observation updates have resumed")
+    }
+
+    func testWithoutFreshReadingsCoastIsBoundedOutsideRoom() {
+        let (field, walkable) = room()
+        let loc = MagneticLocalizer(field: field, walkable: walkable, config: fixedMotion(), seed: 7)
+        loc.reset(start: Point2(2401, 300), spreadCm: 0)
+        var e = loc.estimate()
+        for _ in 0..<7 { e = loc.step(delta: Point2(25, 0), feature: nil) }
+        XCTAssertTrue(e.inertialCoasting)
+        for i in 1...20 {
+            e = loc.step(delta: Point2(25, 0), feature: feature(e.position.x + 25), magneticReadingFresh: false)
+            XCTAssertEqual(e.inertialCoasting, i < 20)
+        }
+        XCTAssertEqual(e.position.x, 3076, accuracy: 0.001)
+        XCTAssertEqual(e.updates, 0)
+        XCTAssertNil(e.positionChange)
+    }
+
+    func testCoastTotalDistanceLimitDoesNotImmediatelyReenterSameRoom() {
+        let (field, walkable) = room()
+        let loc = MagneticLocalizer(field: field, walkable: walkable, config: fixedMotion(), seed: 7)
+        loc.reset(start: Point2(1500, 300), spreadCm: 0)
+        var e = loc.estimate()
+        for i in 0..<32 {
+            e = loc.step(delta: Point2(i.isMultiple(of: 2) ? 100 : -100, 0), feature: nil)
+            XCTAssertEqual(e.inertialCoasting, i < 29)
+        }
+        XCTAssertEqual(e.position.x, 1500, accuracy: 0.001)
+        XCTAssertTrue(e.converged)
     }
 
     func testExplicitWrongLockCanBreakCoast() {

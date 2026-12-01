@@ -2180,7 +2180,8 @@ final class MagneticEngine: ObservableObject {
         feature = f
         // 显示平滑：小步移动取一半，蓝点连续滑动而不是一跳一跳；大跳（滤波切到别的簇、手动修正）直接到位
         let shown: Point2
-        if let prev = position, prev.distance(to: p) < 300 {
+        // 已做逐段几何校验的计步轨迹不再二次插值：显示点落后时，跨两段的弦可能切过墙角。
+        if est?.wallMotionConstrained != true, let prev = position, prev.distance(to: p) < 300 {
             shown = prev + (p - prev) * 0.5
         } else {
             shown = p

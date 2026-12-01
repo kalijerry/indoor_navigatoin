@@ -54,6 +54,29 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(stats["report_share"], 0.25)
         self.assertIsNone(stats["median_heading_spread_deg"])
         self.assertIsNone(stats["wall_hits"])
+        self.assertIsNone(stats["coast_time_share"])
+        self.assertIsNone(stats["longest_coast_m"])
+
+    def test_coast_aggregates_use_elapsed_time_and_break_at_tracking_or_run_boundary(self):
+        with tempfile.TemporaryDirectory() as td:
+            track = Path(td) / "odo.csv"
+            header = "session,run,t_ms,ref_x,ref_y,odo_x,odo_y,est_x,est_y,converged,coasting\n"
+            track.write_text(
+                header + "a,1,1000,,,0,0,0,0,1,0\n"
+                "a,1,1250,,,30,0,30,0,1,1\n"
+                "a,1,1500,,,60,0,60,0,1,1\n"
+                "a,1,2000,,,60,40,60,40,1,0\n"
+                "a,1,2500,,,90,40,90,40,1,1\n"
+                "a,2,1000,,,0,0,0,0,1,1\n"
+                "a,2,1250,,,45,0,45,0,1,0\n", encoding="utf-8")
+            stats = replay.aggregate(track, {("a", 1), ("a", 2)})
+            track.write_text(header + "a,1,1000,,,0,0,0,0,1,0\n"
+                             "a,1,1500,,,100,0,100,0,1,0\n", encoding="utf-8")
+            no_coast = replay.aggregate(track, {("a", 1)})
+        self.assertEqual(stats["coast_time_share"], 0.5714)
+        self.assertEqual(stats["longest_coast_m"], 0.7)
+        self.assertEqual(no_coast["coast_time_share"], 0)
+        self.assertEqual(no_coast["longest_coast_m"], 0)
 
     def test_motion_aggregates_distinguish_no_predictions_and_zero_hits(self):
         with tempfile.TemporaryDirectory() as td:
@@ -72,6 +95,17 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(stats["p90_heading_spread_deg"], 85)
         self.assertEqual(stats["heading_spread_samples"], 2)
         self.assertEqual((stats["wall_hits"], stats["wall_trials"]), (0, 30))
+
+    def test_stalls_count_long_plateaus_once_and_do_not_bridge_loss_or_time_gaps(self):
+        def row(odo, shown, ms):
+            return ((odo, 0), None if shown is None else (shown, 0), ms, "")
+
+        rows = [row(0, 0, 0), row(60, 3, 500), row(120, 4, 900), row(240, 4, 1600),
+                row(300, 35, 2000), row(355, 35, 2400), row(440, None, 2900), row(500, 35, 3300),
+                row(600, 35, 6200), row(655, 35, 6500), row(710, 35, 6900)]
+        self.assertEqual(replay.stall_count(rows), 2)
+        self.assertIsNone(replay.stall_count([row(0, 0, None), row(200, 0, None)]))
+        self.assertEqual(replay.stall_count([row(0, 0, 100), row(100, 30, 800)]), 0)
 
     def test_jump_reasons_use_the_landing_tick_and_separate_reporting_gaps(self):
         with tempfile.TemporaryDirectory() as td:
@@ -160,12 +194,12 @@ class OfficeWallReplayTests(unittest.TestCase):
             has_reasons = commit == head
             distance = 400 if commit == base or session == "fixture-private-extra" else 100
             with track.open("w", encoding="utf-8") as out:
-                out.write("session,run,ref_x,ref_y,odo_x,odo_y,est_x,est_y,converged"
-                          + (",jump_reason,heading_spread_deg,wall_hits,wall_trials\n" if has_reasons else "\n"))
+                out.write("session,run,t_ms,ref_x,ref_y,odo_x,odo_y,est_x,est_y,converged"
+                          + (",jump_reason,heading_spread_deg,wall_hits,wall_trials,coasting\n" if has_reasons else "\n"))
                 for run in range(1, 4):
-                    out.write(f"{session},{run},,,0,0,0,0,1" + (",,,,\n" if has_reasons else "\n"))
-                    out.write(f"{session},{run},,,100,0,{distance},0,1"
-                              + (f",challenger_relocation,{10 * run},2,10\n" if has_reasons else "\n"))
+                    out.write(f"{session},{run},1000,,,0,0,0,0,1" + (",,,,,1\n" if has_reasons else "\n"))
+                    out.write(f"{session},{run},1500,,,100,0,{distance},0,1"
+                              + (f",challenger_relocation,{10 * run},2,10,0\n" if has_reasons else "\n"))
             print("private Swift diagnostics", file=kwargs["stdout"])
             return subprocess.CompletedProcess(argv, 0)
 
@@ -190,6 +224,7 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertIn("| Candidate | `challenger_relocation`: 3 | 0 |", report)
         self.assertIn("| Baseline | unavailable | unavailable |", report)
         self.assertIn("| Candidate | 20.0 / 30.0 (n=3) | 6 / 30 (20.0%) |", report)
+        self.assertIn("| Candidate | 100.0% | 1.00 |", report)
         for private in ("fixture-private-live", "fixture-private-extra", "fixture-survey",
                         "fixture-secret", "private Swift diagnostics"):
             self.assertNotIn(private, report)

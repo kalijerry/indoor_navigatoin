@@ -44,6 +44,7 @@ public final class RoomGraph {
     public private(set) var doorRooms: [[Int]] = []
     public let doors: [MapRect]
     let walls: [MapRect]
+    let wallMotionFaces: WallMotionFaces
 
     private var label: [Int32]       // 房间编号，-1 = 不在任何房间里（墙缝、地图外、不可走单元）
     private var door: [Int32]        // 门编号，-1 = 不是门洞
@@ -66,6 +67,9 @@ public final class RoomGraph {
         rooms = walkUnits
         self.doors = doors
         self.walls = walls
+        wallMotionFaces = WallMotionFaces(floor: walkUnits.map(\.polygon), walls: walls, furniture: obstacles,
+            obstaclePolygons: units.filter { !$0.isWalkable }.map(\.polygon) + obstaclePolygons,
+            wallMargin: config.wallMarginCm, furnitureMargin: config.furnitureMarginCm)
 
         // 1. 房间：格心在多边形里（重叠时先到先得）
         for (r, u) in walkUnits.enumerated() {

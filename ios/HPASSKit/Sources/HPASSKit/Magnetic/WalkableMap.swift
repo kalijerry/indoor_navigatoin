@@ -20,6 +20,7 @@ public struct WalkableMap {
     private var walkableIndices: [Int] = []
     /// 房间约束（办公室地图：单元 + 门 + 墙建出来的）。通道地图、普通房间地面为 nil
     public private(set) var rooms: RoomGraph?
+    var wallMotionFaces: WallMotionFaces?
 
     /// - Parameters:
     ///   - marginCm: 在通道宽度之外再放宽多少，容忍地图中心线与真实通道的偏差。
@@ -80,6 +81,7 @@ public struct WalkableMap {
         rows = Int((heightCm / cellCm).rounded(.up))
         state = [UInt8](repeating: 0, count: cols * rows)
         axis = [Float](repeating: 0, count: cols * rows)
+        wallMotionFaces = WallMotionFaces(floor: floor, furniture: obstacles, furnitureMargin: marginCm)
         // 每个多边形 / 家具只在自己的外包框里栅格化（地面多边形可能上千个，逐格对全部多边形测太慢）；结果与逐格测相同
         for poly in floor where poly.count >= 3 {
             guard let (i0, i1, j0, j1) = cellRange(minX: poly.map(\.x).min()!, maxX: poly.map(\.x).max()!,
@@ -125,6 +127,7 @@ public struct WalkableMap {
         state = (0..<(g.cols * g.rows)).map { g.isOpen(index: $0) ? 1 : 0 }
         axis = [Float](repeating: 0, count: g.cols * g.rows)
         rooms = g
+        wallMotionFaces = g.wallMotionFaces
         for k in 0..<state.count where state[k] != 0 { walkableIndices.append(k) }
     }
 
