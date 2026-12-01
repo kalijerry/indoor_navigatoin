@@ -515,7 +515,12 @@ public final class MagneticLocalizer {
     private var bias: [Double] = []     // 航向偏差，弧度
     // Separate from the long-lived inertial-to-map bias. Each particle carries a
     // standardized phone-to-walk residual (maps/likelihood select its ancestry).
-    private var walkingOffsets: [Double] = []
+    private struct WalkingDraw {
+        let quantile: Double
+        let priorNormal: Double
+        var turnNormal: Double
+    }
+    private var walkingOffsets: [WalkingDraw] = []
     private var walkingOffsetStep: Int?
     private var scale: [Double] = []    // 步长比例
     private var logw: [Double] = []
@@ -748,7 +753,7 @@ public final class MagneticLocalizer {
     }
 
     /// 吃 FusionEngine 的携带模式事件：initial 只切参数；changed 按新模式先验重撒；handled 在原偏差附近撒开。
-    /// 步态 PDR 传入 `preserveHeading`：只切参数，手机姿态不再重新设定行走方向。
+    /// 混合 PDR 传入 `preserveHeading`：携带夹角由独立的方向先验处理，不重撒地图对齐偏差。
     /// `config.carryModeAdaptive` 关着或运动来源是视觉里程计时什么都不做。返回是否重撒了。
     @discardableResult
     public func apply(_ ev: CarryMotionEvent, preserveHeading: Bool = false) -> Bool {
@@ -894,7 +899,7 @@ public final class MagneticLocalizer {
     }
 
     private func forgetWalkingOffset(at index: Int) {
-        if index < walkingOffsets.count { walkingOffsets[index] = rng.normal() }
+        if index < walkingOffsets.count { walkingOffsets[index] = drawWalkingOffset() }
     }
 
     private func randomPosition() -> Point2 { randomPositionWithAnchor().point }
@@ -1847,16 +1852,19 @@ public final class MagneticLocalizer {
     /// 房间约束打开且可走区域带房间图时的房间图
     private var roomGraph: RoomGraph? { config.roomConstraints ? walkable?.rooms : nil }
 
-    private func updateWalkingOffsets(_ motion: WalkingDirectionMotion) -> Double {
+    private func drawWalkingOffset() -> WalkingDraw {
+        WalkingDraw(quantile: rng.uniform(), priorNormal: rng.normal(), turnNormal: rng.normal())
+    }
+
+    private func updateWalkingOffsets(_ motion: WalkingDirectionMotion) {
         if walkingOffsets.count != xs.count || (walkingOffsetStep.map { motion.stepCount < $0 } ?? false) {
-            walkingOffsets = xs.map { _ in rng.normal() }
-        } else if motion.stepCount != walkingOffsetStep {
+            walkingOffsets = xs.map { _ in drawWalkingOffset() }
+        } else if motion.sigmaRad > 0, motion.stepCount != walkingOffsetStep {
             for i in walkingOffsets.indices {
-                walkingOffsets[i] = 0.6 * walkingOffsets[i] + 0.8 * rng.normal()
+                walkingOffsets[i].turnNormal = 0.6 * walkingOffsets[i].turnNormal + 0.8 * rng.normal()
             }
         }
         walkingOffsetStep = motion.stepCount
-        return motion.sigmaRad
     }
 
     private func predict(delta: Point2, dist: Double, walkingDirection: WalkingDirectionMotion?) {
@@ -1870,12 +1878,16 @@ public final class MagneticLocalizer {
         let biasWalk = config.headingBiasWalkDegPerM * Double.pi / 180 * distM.squareRoot()
         let scaleWalk = config.scaleWalkPerM * distM.squareRoot()
         let hs = config.corridorHeadingSigmaDeg * Double.pi / 180
-        let walkSigma = walkingDirection.map { updateWalkingOffsets($0) } ?? 0
-        if walkingDirection == nil, walkingOffsetStep != nil {
+        let walkSigma = walkingDirection?.sigmaRad ?? 0
+        let walkPrior = walkingDirection?.prior
+        let hasWalkUncertainty = walkSigma > 0 || walkPrior != nil
+        if hasWalkUncertainty, let motion = walkingDirection {
+            updateWalkingOffsets(motion)
+        } else if walkingOffsetStep != nil {
             walkingOffsets.removeAll()
             walkingOffsetStep = nil
         }
-        let confidentDirection = walkSigma <= FusionMath.radians(35)
+        let confidentDirection = walkSigma <= FusionMath.radians(35) && walkPrior == nil
         let useHeading = confidentDirection && config.corridorHeadingWeight > 0 && dist >= 10
         let corridor = coastDistanceCm == nil && config.trackingOdometry != .vio ? corridorHeadingMap : nil
         let useCorridor = confidentDirection && corridor != nil && straightHeadingMotion.observe(delta, distance: dist)
@@ -1901,7 +1913,12 @@ public final class MagneticLocalizer {
             scale[i] = min(max(scale[i] + rng.normal() * scaleWalk, config.scaleRange.lowerBound), config.scaleRange.upperBound)
             let old = Point2(xs[i], ys[i])
             // WalkingDirection uses atan2(dx,dy); Particle xy rotation has the opposite sign.
-            let walkRotation = walkSigma > 0 ? -walkingOffsets[i] * walkSigma : 0
+            var walkRotation = 0.0
+            if hasWalkUncertainty {
+                let draw = walkingOffsets[i]
+                walkRotation = -(draw.turnNormal * walkSigma
+                                 + (walkPrior?.residual(quantile: draw.quantile, normal: draw.priorNormal) ?? 0))
+            }
             if useCorridor, let corridor, let w = walkable, let rooms = w.rooms,
                let axis = corridor.axis(at: old, rooms: rooms) {
                 // PF bias rotates the xy vector counterclockwise, so add (axis − course).
@@ -1918,7 +1935,7 @@ public final class MagneticLocalizer {
                     }
                 }
             }
-            let angle = walkSigma > 0 ? bias[i] + walkRotation : bias[i]
+            let angle = bias[i] + walkRotation
             let c = cos(angle), s = sin(angle)
             let dx = (delta.x * c - delta.y * s) * scale[i]
             let dy = (delta.x * s + delta.y * c) * scale[i]
@@ -2975,7 +2992,7 @@ public final class MagneticLocalizer {
         }
         if !walkingOffsets.isEmpty {
             let old = walkingOffsets
-            walkingOffsets = src.map { $0 >= 0 ? old[$0] : rng.normal() }
+            walkingOffsets = src.map { $0 >= 0 ? old[$0] : drawWalkingOffset() }
         }
         xs = nx; ys = ny; bias = nb; scale = ns
         ema0 = e0; ema1 = e1; ema2 = e2

@@ -66,7 +66,7 @@ class Attitude:
 
 
 class StepDetector:
-    """Event-only port of the adaptive/default carry path (no step length)."""
+    """Port of the adaptive/default step detector and its smoothed step length."""
 
     def __init__(self):
         self.fast = self.slow = None
@@ -217,8 +217,8 @@ class LegacyCourse:
         return self.theta
 
 
-class WalkingCourse:
-    """Python counterpart of WalkingDirectionEstimator (angles in radians)."""
+class PureGaitCourse:
+    """Frozen WIP estimator, kept as the offline regression comparator."""
 
     def __init__(self):
         self.north = self.yaw = self.offset = self.course = self.seed = None
@@ -349,6 +349,123 @@ class WalkingCourse:
         return now, mean, (t-prev)/1000
 
 
+class HybridCourse:
+    """Port of WalkingDirectionEstimator; particles/position fixes are not scored."""
+
+    def __init__(self):
+        self.north = self.last_step = self.before = self.rotation = self.heading = self.last_yaw = None
+        self.samples = deque(maxlen=256)
+        self.anchor = self.trim = self.offset = self.uncertainty = 0.
+        self.confirmed = 0
+
+    @staticmethod
+    def axis_delta(angle, ref):
+        return .5 * wrap(2 * (angle-ref))
+
+    def observe(self, t):
+        start = self.last_step
+        if start is None or not 280 <= t-start <= 1200:
+            return None
+        rows = np.array([r for r in self.samples if start < r[0] <= t])
+        if len(rows) < 9 or max(np.diff(rows[:, 0], prepend=start)) > 100:
+            return None
+        phase = 2*PI*(rows[:, 0]-start)/(t-start)
+        a = rows[:, 1:]
+        mean = a.mean(axis=0)
+        c, s = (np.cos(phase) @ (a-mean))*2/len(a), (np.sin(phase) @ (a-mean))*2/len(a)
+        xx, yy, xy = c[0]**2+s[0]**2, c[1]**2+s[1]**2, c[0]*c[1]+s[0]*s[1]
+        power = xx+yy
+        quality = math.hypot(yy-xx, 2*xy)/power if power >= .16 else 0
+        axis = .5*math.atan2(2*xy, yy-xx) if quality >= .35 else None
+        return (t, t-start, axis, quality, mean)
+
+    def update(self, t, dt, a, up, w, forward, raw_yaw, yaw, mode, step):
+        rad = math.radians
+        previous_yaw = yaw if self.last_yaw is None else self.last_yaw
+        self.last_yaw = yaw
+        if self.samples and t-self.samples[-1][0] > 100:
+            self.rotation = self.before = self.last_step = self.north = None
+            self.samples.clear()
+        rate = w @ up
+        can_observe = self.last_step is not None and t-self.last_step <= 1200
+        if not can_observe:
+            self.rotation = None
+        if self.rotation is None and can_observe and abs(rate) >= 1.30:
+            pre = self.before
+            if (pre is None or t-pre[0] > 750 or pre[3] < .70
+                    or abs(self.axis_delta(pre[2], previous_yaw+self.anchor+self.trim)) > rad(15)):
+                pre = None
+            self.rotation = dict(start=t, yaw=previous_yaw,
+                                 pre=pre, sign=math.copysign(1, rate), last=t,
+                                 angle=0., confirmed=False, body=False)
+        r = self.rotation
+        if r is not None:
+            if r["sign"]*rate >= .35:
+                r["angle"] += rate*dt
+                r["last"] = t
+            elif r["sign"]*rate <= -.35:
+                self.rotation = r = None
+
+        if self.north is None:
+            f = unit(forward - (forward @ up)*up)
+            self.north = f*math.cos(raw_yaw) - np.cross(up, f)*math.sin(raw_yaw)
+        else:
+            speed = np.linalg.norm(w)
+            if speed > 1e-8:
+                axis, turn = w/speed, -speed*dt
+                n = self.north
+                self.north = n*math.cos(turn) + np.cross(axis, n)*math.sin(turn) + axis*(axis @ n)*(1-math.cos(turn))
+            self.north = unit(self.north - (self.north @ up)*up)
+        self.samples.append((t, a @ np.cross(up, self.north), a @ self.north))
+        while t-self.samples[0][0] > 1300:
+            self.samples.popleft()
+
+        if step:
+            now = self.observe(t)
+            self.last_step = t
+            if now is not None and self.before is not None and min(now[3], self.before[3]) >= .55:
+                _, duration, axis, quality, mean = now
+                consistency = max(0., 1-abs(self.axis_delta(axis, self.before[2]))/rad(15))
+                innovation = self.axis_delta(axis, yaw+self.anchor+self.trim)
+                if r is None and abs(innovation) <= rad(25):
+                    correction = min(rad(.25), .015*consistency*min(quality, self.before[3])
+                                     * max(0., abs(innovation)-rad(3)))
+                    limit = rad(1 if mode in ("texting", "upright", "unknown") else 5)
+                    self.trim = float(np.clip(self.trim+math.copysign(correction, innovation), -limit, limit))
+                if r is not None and r["pre"] is not None and t-r["start"] >= 180:
+                    pre = r["pre"]
+                    change = abs(self.axis_delta(axis, pre[2]))
+                    midpoint = r["yaw"] + self.anchor + self.trim + .5*wrap(yaw-r["yaw"])
+                    inward = r["sign"] * (mean[0]*math.cos(midpoint) - mean[1]*math.sin(midpoint))
+                    timing = abs(duration-pre[1])/pre[1]
+                    if change >= rad(18) or inward >= .30 or timing >= .25:
+                        r["body"] = True
+                    if (not r["body"] and abs(r["angle"]) >= rad(22) and quality >= .70
+                            and change <= rad(9) and inward < .18 and timing <= .15):
+                        r["confirmed"] = True
+            self.before = now
+
+        self.offset = self.anchor + self.trim
+        self.uncertainty = 0.
+        if r is not None:
+            change = wrap(yaw-r["yaw"])
+            finished = t-r["last"] >= 320 or t-r["start"] >= 1400
+            if r["confirmed"] and not r["body"]:
+                self.offset -= change
+                if finished:
+                    self.anchor = wrap(self.anchor-change)
+                    self.confirmed += 1
+            elif not r["body"] and not finished and abs(r["angle"]) >= rad(12):
+                half = 0 if r["pre"] is None else .5*change
+                self.uncertainty = min(rad(100), max(rad(40), abs(change-half)))
+                self.heading = wrap(yaw+self.offset-half)
+                return self.heading
+            if finished:
+                self.rotation = None
+        self.heading = wrap(yaw+self.offset)
+        return self.heading
+
+
 def camera_axis(q, axis):
     # Quaternion is ARKit camera -> world (x, y, z, w), not the IMU quaternion.
     v = q[:3]
@@ -381,7 +498,7 @@ def score(survey):
     print("Camera device +y:", top.tolist(), "gravity mismatch:", f"{gravity_mismatch(top):.3f}")
     seed = int(valid[0])
     seed_t = pt[seed]
-    det, att, carry_state, new = StepDetector(), Attitude(), Carry(), WalkingCourse()
+    det, att, carry_state, pure, hybrid = StepDetector(), Attitude(), Carry(), PureGaitCourse(), HybridCourse()
     last = None
     old = None
     last_step = None
@@ -406,7 +523,8 @@ def score(survey):
             old = LegacyCourse(att.theta)
             first_t = t
         old_h = old.update(att.theta, rate, dt, step_period if mode in ("pocket", "swinging") else None)
-        new_h = new.update(t, dt, a, u, w, axis, att.theta, step)
+        pure_h = pure.update(t, dt, a, u, w, axis, att.theta, step)
+        hybrid_h = hybrid.update(t, dt, a, u, w, axis, att.theta, old_h, mode, step)
         if not step:
             continue
         if last_step is not None:
@@ -429,28 +547,33 @@ def score(survey):
         current_axis = top if axis[1] else np.array([0, 0, -1])
         phone = course(camera_axis(unit(pose[mid, 4:8]), current_axis))
         labels[mode] += 1
-        results.append(np.degrees(np.abs([wrap(phone-truth), wrap(old_h-truth), wrap(new_h-truth)]))
-                       .tolist() + [math.degrees(new.uncertainty)])
+        results.append(np.degrees(np.abs([wrap(h-truth) for h in (phone, old_h, pure_h, hybrid_h)])))
     print("Legacy carry labels:", dict(sorted(labels.items())))
     if not results:
         raise ValueError("No comparable moving steps")
     r = np.array(results)
-    for label, pts in (("all", r), ("phone offset >=20 deg", r[r[:, 0] >= 20]),
+    normal_walk = r[r[:, 0] < 20]
+    for label, pts in (("all", r), ("normal (<20 deg)", normal_walk), ("phone offset >=20 deg", r[r[:, 0] >= 20]),
                        ("phone offset >=30 deg", r[r[:, 0] >= 30]),
-                       ("phone offset >=60 deg", r[r[:, 0] >= 60]),
-                       ("new uncertainty <=30 deg", r[r[:, 3] <= 30])):
+                       ("phone offset >=60 deg", r[r[:, 0] >= 60])):
         print(f"{label}: n={len(pts)}", end="")
         if len(pts):
-            qp = np.percentile(pts[:, :3], [50, 90], axis=0)
-            for name, (p50, p90) in zip(("phone", "legacy", "new"), qp.T):
+            qp = np.percentile(pts, [50, 90], axis=0)
+            for name, (p50, p90) in zip(("phone", "legacy", "pure-gait", "hybrid"), qp.T):
                 print(f"; {name}={p50:.1f}/{p90:.1f} deg", end="")
         print()
+    print(f"Confirmed phone-only rotations: {hybrid.confirmed}")
+    gate = all(len(rows) > 0 and np.all(np.percentile(rows[:, 3], [50, 90])
+                                       <= np.percentile(rows[:, 1], [50, 90]) + 1)
+               for rows in (normal_walk, r))
+    print("Normal-walking gate (both median/P90, +1 deg max):", "PASS" if gate else "FAIL")
+    return gate
 
 
-def synthetic(scenario, enabled):
+def synthetic(scenario, model):
     """Same input as WalkingDirectionTests, with a port of step interpolation."""
     angle = PI/2 if scenario == "sideways" else 0
-    att, legacy, walk, det = Attitude(), LegacyCourse(angle), WalkingCourse(), StepDetector()
+    att, legacy, pure, hybrid, det = Attitude(), LegacyCourse(angle), PureGaitCourse(), HybridCourse(), StepDetector()
     att.theta = angle
     pos = np.zeros(2)
     pos_at = {}
@@ -464,6 +587,10 @@ def synthetic(scenario, enabled):
         rate = PI/1.6 if 5.2 <= t <= 6.0 else 0
         body = turn if scenario == "turn-body" else 0
         phone = PI/2 if scenario == "sideways" else turn
+        if scenario == "sway":
+            omega, amp = 2*PI/.9, math.radians(10)
+            phone = amp*math.sin(omega*t)
+            rate = (phone-amp*math.sin(omega*(t-.02)))/.02 if i else 0
         phase = 2*PI*t/.60
         forward = -1.6 * math.sin(phase)
         inward = 1.1*rate if scenario == "turn-body" else 0
@@ -478,10 +605,14 @@ def synthetic(scenario, enabled):
         gyro = np.array([0, sn*rate, cs*rate]) if scenario != "sideways" else np.zeros(3)
         u, f, w, omega = att.update(a, gyro, np.array([0, sn*G, cs*G]), .02)
         event = det.update(i*20, a, .02, adaptive=False)
-        h = (walk.update(i*20, .02, a, u, w, f, att.theta, event) if enabled
-             else legacy.update(att.theta, omega, .02, None))
+        h = legacy.update(att.theta, omega, .02, None)
+        if model == "pure-gait":
+            h = pure.update(i*20, .02, a, u, w, f, att.theta, event)
+        elif model == "hybrid":
+            h = hybrid.update(i*20, .02, a, u, w, f, att.theta, h, "unknown", event)
         direction = np.array([math.sin(h), math.cos(h)])
-        if 5.2 < t < 6.1 and enabled and walk.uncertainty >= math.radians(40):
+        walk = hybrid if model == "hybrid" else pure
+        if model != "legacy" and 5.2 < t < 6.1 and walk.uncertainty >= math.radians(40):
             widened = True
         if previous_step is not None and t-previous_step <= 2 and np.var(det.motion) > .2:
             advance = max(0., min(length/period*.02, .95*length-carried))
@@ -497,35 +628,48 @@ def synthetic(scenario, enabled):
             previous_step = t
         if i in (150, 225, 375):
             pos_at[i] = pos.copy()
-    pivot = {"rotate-phone": 225, "sideways": 150, "turn-body": 375}[scenario]
+    pivot = {"rotate-phone": 225, "sideways": 150, "turn-body": 375, "sway": 150}[scenario]
     x, y = pos - pos_at[pivot]
-    return x, y, n, widened
+    return x, y, n, widened, hybrid.confirmed, hybrid.offset
 
 
 def run_synthetic():
-    for scenario in ("rotate-phone", "sideways", "turn-body"):
-        x, y, n, widened = synthetic(scenario, True)
-        print(f"{scenario}: dx={x:.1f} cm; dy={y:.1f} cm; steps={n}; spread_widened={widened}")
-        assert n >= 12
+    ok = True
+    for scenario in ("rotate-phone", "sideways", "turn-body", "sway"):
+        results = {}
+        for model in ("legacy", "pure-gait", "hybrid"):
+            x, y, n, widened, rotations, offset = synthetic(scenario, model)
+            results[model] = x, y, n, widened, rotations, offset
+            print(f"{scenario} ({model}): dx={x:.1f} cm; dy={y:.1f} cm; steps={n}; "
+                  f"spread_widened={widened}"
+                  + (f"; confirmed={rotations}; final_offset={math.degrees(offset):.1f} deg"
+                     if model == "hybrid" else ""))
+        old_x, old_y, *_ = results["legacy"]
+        x, y, n, widened, rotations, offset = results["hybrid"]
         if scenario == "rotate-phone":
-            assert y > 450 and abs(x) < 30 and widened
+            passed = old_x > 750 and abs(x) <= 25 and y > 900 and widened and rotations == 1
         elif scenario == "sideways":
-            assert y > 550 and abs(x) < 30
+            # Kept unchanged for comparison; exactly ±90° is indistinguishable
+            # without a carry/map prior. This is not a sideways accuracy pass.
+            passed = abs(x - old_x) < 1 and abs(y - old_y) < 1 and rotations == 0
+        elif scenario == "turn-body":
+            passed = abs(x - old_x) < 30 and abs(y - old_y) < 30 and rotations == 0
         else:
-            assert x > 350 and abs(y) < 80
-    x, y, n, _ = synthetic("rotate-phone", False)
-    print(f"rotate-phone (legacy): dx={x:.1f} cm; dy={y:.1f} cm; steps={n}")
-    assert x > 350
+            passed = abs(x) < 10 and abs(x - old_x) < 8 and y > 900 and not widened and rotations == 0
+        passed = passed and n >= 12
+        print(f"{scenario} check: {'PASS' if passed else 'FAIL'}"
+              + (" (no arbitrary sign; sideways tracking not recovered)" if scenario == "sideways" else ""))
+        ok &= passed
+    return ok
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("survey", type=Path, nargs="?", help="External survey directory containing v4 IMU and ARKit CSVs")
-    parser.add_argument("--synthetic", action="store_true", help="Run the three synthetic IMU cases")
+    parser.add_argument("--synthetic", action="store_true", help="Run four synthetic IMU cases")
     args = parser.parse_args()
-    if args.synthetic:
-        run_synthetic()
-    if args.survey:
-        score(args.survey)
+    synthetic_ok = not args.synthetic or run_synthetic()
+    survey_ok = args.survey is None or score(args.survey)
     if not args.synthetic and args.survey is None:
         parser.error("provide an external survey directory or --synthetic")
+    raise SystemExit(0 if synthetic_ok and survey_ok else 1)

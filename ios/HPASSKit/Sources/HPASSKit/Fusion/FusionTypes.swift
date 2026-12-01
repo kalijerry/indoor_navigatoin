@@ -109,7 +109,7 @@ public struct FusionConfig {
     public var useMagneticHeading: Bool = true
     /// 相对航向 PDR：步间按当前 IMU 时刻推进；摆臂/口袋用连续滤波，检测到转弯时缩短航向时间常数。
     public var turnAwarePDR = false
-    /// 用重力系步态估计行进方向，而不是把手机航向当作推步方向。
+    /// #109 手机航向 + IMU 估计的手机—行走夹角；转动含糊时仅临时扩大方向分布。
     public var walkingDirectionPDR = false
     /// 步长整体缩放（默认 1）。用计步器的距离校正步长时，由调用方调整。
     public var stepLengthScale: Double = 1

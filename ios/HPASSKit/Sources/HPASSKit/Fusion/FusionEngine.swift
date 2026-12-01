@@ -28,7 +28,7 @@ import Foundation
 /// ## 携带与推步方向
 /// 旧路径报**手机前向轴**（+y，竖持时 −z）的方位角；粒子航向偏差同时吸收地图对齐误差和手机-行走夹角。
 /// `FusionConfig.motion.enabled` 打开时发送携带事件，旧路径可按模式重撒偏差，摆臂 / 口袋会平滑推步航向。
-/// `FusionConfig.walkingDirectionPDR` 打开时由 IMU 步态估计推步方向，携带模式不提供航向先验。
+/// `FusionConfig.walkingDirectionPDR` 打开时以 #109 手机航向为主，用 IMU 估计缓变的手机—行走夹角。
 /// 步长 K、步内航向噪声按模式表（`CarryMotionTable`，占位值）取；K 还可以由粒子滤波学到的步长比例在线回写。
 ///
 /// ## 线程约定
@@ -340,7 +340,7 @@ public final class FusionEngine {
                             declinationRad: FusionMath.radians(config.magneticDeclinationDeg),
                             fallbackHeading: initialHeadingHint,
                             useMagnetic: config.useMagneticHeading,
-                            useSampleGravity: config.walkingDirectionPDR || (motionOn && config.motion.useSampleGravity))
+                            useSampleGravity: motionOn && config.motion.useSampleGravity)
         }
 
         // --- 携带模式（可选）---
@@ -370,14 +370,16 @@ public final class FusionEngine {
 
         guard isInitialized else { return nil }
 
-        if config.turnAwarePDR && dt > 0 {
+        if (config.turnAwarePDR || config.walkingDirectionPDR) && dt > 0 {
             pdrHeading.update(theta: attitude.theta, yawRate: attitude.omegaUp, dt: dt,
                               strideS: motionOn && useStrideAverage ? stepPeriodS : nil)
         }
         if config.walkingDirectionPDR && dt > 0 {
             let gyro = FusionVec3(s.gx, s.gy, s.gz) - attitude.gyroBias
-            walkingDirection.update(sample: s, up: attitude.up, forward: attitude.forwardAxis,
-                                    gyro: gyro, seedHeading: attitude.theta, dt: dt, step: event != nil)
+            walkingDirection.update(sample: s, up: s.upFromSample ?? attitude.up, forward: attitude.forwardAxis,
+                                    gyro: gyro, rawYaw: attitude.theta, phoneYaw: pdrHeading.angle ?? attitude.theta,
+                                    mode: activeCarry, parameters: config.motion.table[activeCarry],
+                                    dt: dt, step: event != nil)
         }
 
         if !headingSeeded {
@@ -408,8 +410,8 @@ public final class FusionEngine {
             ekf.propagateStep(lengthApplied: remaining,
                               lengthForNoise: event.lengthM,
                               sigmaLenRel: FusionEngine.stepLenSigmaRel,
-                              sigmaHeadStep: config.walkingDirectionPDR ? walkingDirection.uncertaintyRad
-                                  : (motionOn ? stepHeadSigmaCurrent : FusionEngine.stepHeadSigma))
+                              sigmaHeadStep: max(motionOn ? stepHeadSigmaCurrent : FusionEngine.stepHeadSigma,
+                                                 config.walkingDirectionPDR ? walkingDirection.uncertaintyRad : 0))
             carriedM = 0
             if hasStep {
                 stepPeriodS = FusionMath.clamp(Double(event.tMs - lastStepTMs) / 1000.0,
@@ -487,7 +489,8 @@ public final class FusionEngine {
                                isMoving: stepper.isMoving,
                                carryMode: motionOn ? carryModeValue : .unknown,
                                walkingDirection: config.walkingDirectionPDR
-                                   ? WalkingDirectionMotion(sigmaRad: walkingDirection.uncertaintyRad, stepCount: stepCountValue)
+                                   ? WalkingDirectionMotion(sigmaRad: walkingDirection.uncertaintyRad,
+                                                            stepCount: stepCountValue, prior: walkingDirection.prior)
                                    : nil)
         pendingStep = false
         lastOutputValue = out
@@ -537,9 +540,9 @@ public final class FusionEngine {
 
     // MARK: - 内部
 
-    /// 推步用的航向：步态估计；或旧版 #109 连续滤波 / 携带模式平均 / 瞬时姿态。
+    /// 推步用的航向：#109 连续滤波 + 手机—行走夹角；或未启用混合估计的旧路径。
     private func headingSource() -> Double {
-        if config.walkingDirectionPDR { return walkingDirection.heading ?? attitude.theta }
+        if config.walkingDirectionPDR { return walkingDirection.heading ?? pdrHeading.angle ?? attitude.theta }
         if config.turnAwarePDR { return pdrHeading.angle ?? attitude.theta }
         guard useStrideAverage, let last = headingHist.last else { return attitude.theta }
         let win = Int64(FusionMath.clamp(2 * stepPeriodS, 0.6, 2.4) * 1000)

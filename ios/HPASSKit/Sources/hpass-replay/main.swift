@@ -90,14 +90,13 @@ let sessionMeta = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(
 let carryMotion = liveProfile && (sessionMeta?["carry_motion"] as? Bool ?? true)
 let declination = package?.meta.mapUpBearingDeg.map { ($0 + 180).truncatingRemainder(dividingBy: 360) }
 let legacyColdCompass = liveProfile && cold && !headingCorrection && declination != nil
-let gaitProfile = headingCorrection && !CommandLine.arguments.contains("--no-walking-direction")
-
 // 和 App 实时定位页、hpass-eval --motion pdr-imu 同一份惯导配置（FusionEngine.live），罗盘关。
 // 有磁场图时惯导只当增量送粒子滤波：通道约束关（冷启动的绝对位置 / 航向是随便给的，投影到通道会剪掉增量）
 let fusion = FusionEngine.live(corridors: field == nil ? storeMap.crosses : [], start: cold ? Point2(storeMap.width / 2, storeMap.height / 2) : start,
                                headingRad: cold ? (legacyColdCompass ? nil : 0) : (headingCorrection ? (heading ?? 0) : heading),
                                compass: legacyColdCompass, declinationDeg: declination, carryMotion: carryMotion,
-                               mapAreaM2: gaitProfile ? storeMap.width * storeMap.height / 10_000 : nil)
+                               mapAreaM2: headingCorrection ? storeMap.width * storeMap.height / 10_000 : nil)
+if CommandLine.arguments.contains("--no-walking-direction") { fusion.config.walkingDirectionPDR = false }
 
 let extractor = MagneticFeatureExtractor()
 // 磁场可信度：与 App 一样用原始磁力计发现系统重新校准（没有 mag_raw.csv 时只看精度）

@@ -367,7 +367,7 @@ do {
     let trackCompass = cli.contains("--track-compass")
     SessionEvaluator.oracleStartSpreadCm = arg("--start-spread").flatMap(Double.init)
     if motion == .pdrIMU, compassFreeProfile {
-        print("航向：小场地无罗盘产品档（" + (walkingDirectionEnabled ? "步态行进方向" : "IMU 手机相对航向") + "）")
+        print("航向：小场地无罗盘产品档（" + (walkingDirectionEnabled ? "手机航向 + 行进夹角" : "#109 手机相对航向") + "）")
     } else if !blindTrack, motion == .pdrIMU, map.crosses.isEmpty, trackCompass || !oracleStart, !cli.contains("--no-cold-compass") {
         var ests: [(deg: Double, devDeg: Double, n: Int)] = []
         for d in build {
