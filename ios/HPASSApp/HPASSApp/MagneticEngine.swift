@@ -810,7 +810,8 @@ final class MagneticEngine: ObservableObject {
         guard let loc = pipe.localizer, f.config.motion.enabled else { f.onCarryEvent = nil; return }
         f.setLearnedStepScales(StepScaleStore.load())
         f.onStepScaleLearned = { m, v in StepScaleStore.save(mode: m, scale: v) }
-        f.onCarryEvent = { [weak loc] ev in _ = loc?.apply(ev) }
+        let preserveHeading = f.config.walkingDirectionPDR
+        f.onCarryEvent = { [weak loc] ev in _ = loc?.apply(ev, preserveHeading: preserveHeading) }
         loc.setCarryMode(f.activeCarryMode, respread: false)
     }
 
@@ -1932,7 +1933,7 @@ final class MagneticEngine: ObservableObject {
                     loc.feedStationary(&pipe.freezeDet, tMs: out.tMs, still: !out.isMoving, stepCount: out.stepCount)
                 }
                 let e = loc.step(delta: delta, feature: feat, trust: pipe.trustNow, lateral: lat,
-                                 magneticReadingFresh: magneticReadingFresh)
+                                 magneticReadingFresh: magneticReadingFresh, walkingDirection: out.walkingDirection)
                 pipe.calibrator.step(deltaCm: delta.length, engine: fusion, localizer: loc)
                 est = e
                 shown = e.position
@@ -1957,7 +1958,7 @@ final class MagneticEngine: ObservableObject {
             bleTick(pipe: pipe, tMs: s.tMs, loc: loc)
             loc.setOdometry(.pdr)
             let est = loc.step(delta: delta, feature: feat, trust: pipe.trustNow,
-                               magneticReadingFresh: magneticReadingFresh)
+                               magneticReadingFresh: magneticReadingFresh, walkingDirection: out.walkingDirection)
             pipe.calibrator.step(deltaCm: delta.length, engine: fusion, localizer: loc)
             pipe.estimate = est
             pipe.lastShown = est.position

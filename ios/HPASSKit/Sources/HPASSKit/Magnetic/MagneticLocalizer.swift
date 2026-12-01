@@ -513,6 +513,10 @@ public final class MagneticLocalizer {
     private var xs: [Double] = []
     private var ys: [Double] = []
     private var bias: [Double] = []     // 航向偏差，弧度
+    // Separate from the long-lived inertial-to-map bias. Each particle carries a
+    // standardized phone-to-walk residual (maps/likelihood select its ancestry).
+    private var walkingOffsets: [Double] = []
+    private var walkingOffsetStep: Int?
     private var scale: [Double] = []    // 步长比例
     private var logw: [Double] = []
     private struct ResidualPair {
@@ -744,10 +748,17 @@ public final class MagneticLocalizer {
     }
 
     /// 吃 FusionEngine 的携带模式事件：initial 只切参数；changed 按新模式先验重撒；handled 在原偏差附近撒开。
+    /// 步态 PDR 传入 `preserveHeading`：只切参数，手机姿态不再重新设定行走方向。
     /// `config.carryModeAdaptive` 关着或运动来源是视觉里程计时什么都不做。返回是否重撒了。
     @discardableResult
-    public func apply(_ ev: CarryMotionEvent) -> Bool {
+    public func apply(_ ev: CarryMotionEvent, preserveHeading: Bool = false) -> Bool {
         guard config.carryModeAdaptive, config.trackingOdometry != .vio else { return false }
+        if preserveHeading {
+            // Keep mode-dependent magnetic weights and step tuning, but never
+            // re-seed map heading from a phone posture on the gait-based path.
+            if ev.kind != .handled { _ = setCarryMode(ev.to, respread: false) }
+            return false
+        }
         challenger.map { _ = $0.apply(ev) }
         switch ev.kind {
         case .initial:
@@ -882,6 +893,10 @@ public final class MagneticLocalizer {
         residuals[index] = ResidualPair(parameters)
     }
 
+    private func forgetWalkingOffset(at index: Int) {
+        if index < walkingOffsets.count { walkingOffsets[index] = rng.normal() }
+    }
+
     private func randomPosition() -> Point2 { randomPositionWithAnchor().point }
 
     /// 随机位置，外加一个保证可走的「锚点」（选中的有数据格子中心；没有时为 nil）。
@@ -938,6 +953,8 @@ public final class MagneticLocalizer {
         xs = [Double](repeating: 0, count: n)
         ys = xs
         bias = xs
+        walkingOffsets.removeAll()
+        walkingOffsetStep = nil
         scale = [Double](repeating: 1, count: n)
         resetMagneticHistory()
         let initialLogWeight = config.correlatedLikelihood == nil ? 0 : -log(Double(n))
@@ -1093,6 +1110,7 @@ public final class MagneticLocalizer {
                 xs[k] = min(max(p.x, 0), field.widthCm)
                 ys[k] = min(max(p.y, 0), field.heightCm)
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
+                forgetWalkingOffset(at: k)
                 scale[k] = 1 + rng.normal() * config.initialScaleSigma
                 logw[k] = floorW - 2          // 新粒子先给一个中等偏低的权重，靠后面的地磁观测说话
                 forgetResidual(at: k)
@@ -1184,6 +1202,7 @@ public final class MagneticLocalizer {
                 xs[k] = min(max(p.x, 0), field.widthCm)
                 ys[k] = min(max(p.y, 0), field.heightCm)
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
+                forgetWalkingOffset(at: k)
                 scale[k] = 1 + rng.normal() * config.initialScaleSigma
                 logw[k] = floorW - 2
                 forgetResidual(at: k)
@@ -1225,6 +1244,7 @@ public final class MagneticLocalizer {
                 xs[k] = min(max(p.x, 0), field.widthCm)
                 ys[k] = min(max(p.y, 0), field.heightCm)
                 bias[k] = headingUnknown ? (rng.uniform() * 2 - 1) * Double.pi : rng.normal() * config.initialHeadingBiasSigmaDeg * Double.pi / 180
+                forgetWalkingOffset(at: k)
                 scale[k] = 1 + rng.normal() * config.initialScaleSigma
                 logw[k] = top - 1
                 forgetResidual(at: k)
@@ -1242,7 +1262,8 @@ public final class MagneticLocalizer {
     ///   可信度低时观测更新的权重按比例缩小，为 0 时这段读数完全不参与；位置预测不受影响。
     @discardableResult
     public func step(delta: Point2, feature: MagneticFeature?, trust: Double = 1,
-                     lateral: LateralObservation? = nil, magneticReadingFresh: Bool = true) -> MagneticEstimate {
+                     lateral: LateralObservation? = nil, magneticReadingFresh: Bool = true,
+                     walkingDirection: WalkingDirectionMotion? = nil) -> MagneticEstimate {
         positionChange = nil
         lastWallHits = nil
         lastWallMotion = nil
@@ -1250,7 +1271,7 @@ public final class MagneticLocalizer {
         wallAnchorBlockedThisStep = false
         if externalPriorApplied, wallProbe != nil { clearReportedWallStall() }
         if stationaryFrozen {
-            frozenBuffer.append((stationaryClockMs, delta))
+            frozenBuffer.append((stationaryClockMs, delta, walkingDirection))
             if frozenBuffer.count > 600 { frozenBuffer.removeFirst(frozenBuffer.count - 600) }
         }
         let dist = stationaryFrozen ? 0 : delta.length
@@ -1261,7 +1282,7 @@ public final class MagneticLocalizer {
             latHeadingSin += sin(l.headingRad); latHeadingCos += cos(l.headingRad); latN += 1
         }
         if dist > 0 {
-            predict(delta: delta, dist: dist)
+            predict(delta: delta, dist: dist, walkingDirection: walkingDirection)
         }
         advanceInertialCoast(dist: dist)
         if dist > 0 && coastDistanceCm != nil { normalize() }
@@ -1347,7 +1368,8 @@ public final class MagneticLocalizer {
         }
         if due { clearLateral() }
         if config.coldChallenger || challenger != nil {
-            runChallenger(delta: stationaryFrozen ? .zero : delta, feature: duelFeature, trust: trust, mainUpdated: updateCount != updatesBefore)
+            runChallenger(delta: stationaryFrozen ? .zero : delta, feature: duelFeature, trust: trust,
+                          mainUpdated: updateCount != updatesBefore, walkingDirection: walkingDirection)
         }
         handOffCoastIfReady(hasFreshReading: freshFeature != nil)
         var e = estimate()
@@ -1713,6 +1735,7 @@ public final class MagneticLocalizer {
             }
             xs[i] = point.x; ys[i] = point.y
             bias[i] = bias[donor]; scale[i] = scale[donor]
+            if i < walkingOffsets.count { walkingOffsets[i] = walkingOffsets[donor] }
             logw[i] = -log(Double(xs.count))
             forgetResidual(at: i)
             if i < ema0.count { ema0[i] = .nan; ema1[i] = .nan; ema2[i] = .nan }
@@ -1824,7 +1847,19 @@ public final class MagneticLocalizer {
     /// 房间约束打开且可走区域带房间图时的房间图
     private var roomGraph: RoomGraph? { config.roomConstraints ? walkable?.rooms : nil }
 
-    private func predict(delta: Point2, dist: Double) {
+    private func updateWalkingOffsets(_ motion: WalkingDirectionMotion) -> Double {
+        if walkingOffsets.count != xs.count || (walkingOffsetStep.map { motion.stepCount < $0 } ?? false) {
+            walkingOffsets = xs.map { _ in rng.normal() }
+        } else if motion.stepCount != walkingOffsetStep {
+            for i in walkingOffsets.indices {
+                walkingOffsets[i] = 0.6 * walkingOffsets[i] + 0.8 * rng.normal()
+            }
+        }
+        walkingOffsetStep = motion.stepCount
+        return motion.sigmaRad
+    }
+
+    private func predict(delta: Point2, dist: Double, walkingDirection: WalkingDirectionMotion?) {
         pathSinceResetCm += dist
         if !hasConverged { searchPathCm += dist }
         if lostSuppressRemainingCm > 0 { lostSuppressRemainingCm = max(0, lostSuppressRemainingCm - dist) }
@@ -1835,10 +1870,16 @@ public final class MagneticLocalizer {
         let biasWalk = config.headingBiasWalkDegPerM * Double.pi / 180 * distM.squareRoot()
         let scaleWalk = config.scaleWalkPerM * distM.squareRoot()
         let hs = config.corridorHeadingSigmaDeg * Double.pi / 180
-        let useHeading = config.corridorHeadingWeight > 0 && dist >= 10
+        let walkSigma = walkingDirection.map { updateWalkingOffsets($0) } ?? 0
+        if walkingDirection == nil, walkingOffsetStep != nil {
+            walkingOffsets.removeAll()
+            walkingOffsetStep = nil
+        }
+        let confidentDirection = walkSigma <= FusionMath.radians(35)
+        let useHeading = confidentDirection && config.corridorHeadingWeight > 0 && dist >= 10
         let corridor = coastDistanceCm == nil && config.trackingOdometry != .vio ? corridorHeadingMap : nil
-        let useCorridor = corridor != nil && straightHeadingMotion.observe(delta, distance: dist)
-        if corridor == nil { straightHeadingMotion = StraightHeadingMotion() }
+        let useCorridor = confidentDirection && corridor != nil && straightHeadingMotion.observe(delta, distance: dist)
+        if corridor == nil || !confidentDirection { straightHeadingMotion = StraightHeadingMotion() }
         let rawAngle = useCorridor ? atan2(delta.y, delta.x) : 0
         let wallMotion = activeWallMotionMap
         let monitorWall = (config.wallStallRecovery || wallMotion != nil) && hasConverged && !externalPriorApplied && walkable != nil
@@ -1859,13 +1900,15 @@ public final class MagneticLocalizer {
             bias[i] += rng.normal() * biasWalk
             scale[i] = min(max(scale[i] + rng.normal() * scaleWalk, config.scaleRange.lowerBound), config.scaleRange.upperBound)
             let old = Point2(xs[i], ys[i])
+            // WalkingDirection uses atan2(dx,dy); Particle xy rotation has the opposite sign.
+            let walkRotation = walkSigma > 0 ? -walkingOffsets[i] * walkSigma : 0
             if useCorridor, let corridor, let w = walkable, let rooms = w.rooms,
                let axis = corridor.axis(at: old, rooms: rooms) {
                 // PF bias rotates the xy vector counterclockwise, so add (axis − course).
                 let error = CorridorHeadingMap.axisDifference(axis - rawAngle - bias[i])
                 if abs(error) <= .pi / 4 {
                     let change = error * min(0.55 * distM, 0.30)
-                    let angle = rawAngle + bias[i] + change
+                    let angle = rawAngle + bias[i] + walkRotation + change
                     let end = old + Point2(cos(angle), sin(angle)) * (dist * scale[i])
                     if let endAxis = corridor.axis(at: end, rooms: rooms),
                        abs(CorridorHeadingMap.axisDifference(endAxis - axis)) < 10 * .pi / 180,
@@ -1875,7 +1918,8 @@ public final class MagneticLocalizer {
                     }
                 }
             }
-            let c = cos(bias[i]), s = sin(bias[i])
+            let angle = walkSigma > 0 ? bias[i] + walkRotation : bias[i]
+            let c = cos(angle), s = sin(angle)
             let dx = (delta.x * c - delta.y * s) * scale[i]
             let dy = (delta.x * s + delta.y * c) * scale[i]
             let nearAnchor = anchor.map { old.distance(to: $0) <= 150 } ?? false
@@ -2242,6 +2286,7 @@ public final class MagneticLocalizer {
             xs[index] = point.x
             ys[index] = point.y
             bias[index] = proposal.candidate.headingRad + rng.normal() * Double.pi / 24
+            forgetWalkingOffset(at: index)
             scale[index] = min(max(proposal.candidate.scale + rng.normal() * 0.05, config.scaleRange.lowerBound),
                                config.scaleRange.upperBound)
             logw[index] = -log(Double(xs.count))
@@ -2689,7 +2734,8 @@ public final class MagneticLocalizer {
     }
 
     /// 主滤波器这一步之后：挑战者走同一步；定到了就在同一段观测上和主滤波器比证据
-    private func runChallenger(delta: Point2, feature: MagneticFeature?, trust: Double, mainUpdated: Bool) {
+    private func runChallenger(delta: Point2, feature: MagneticFeature?, trust: Double, mainUpdated: Bool,
+                               walkingDirection: WalkingDirectionMotion?) {
         guard challengerEligible else {
             challenger = nil
             duelLogRatio = 0
@@ -2698,7 +2744,7 @@ public final class MagneticLocalizer {
         }
         guard let ch = challenger else { spawnChallenger(); return }
         let cu = ch.updateCount
-        ch.step(delta: delta, feature: feature, trust: trust)
+        ch.step(delta: delta, feature: feature, trust: trust, walkingDirection: walkingDirection)
         guard ch.hasConverged else { duelLogRatio = 0; duelUpdates = 0; return }
         guard !tryingWallLocally else { duelLogRatio = 0; duelUpdates = 0; return }
         let candidate = ch.estimate(reportingUncertainty: false).position
@@ -2740,6 +2786,7 @@ public final class MagneticLocalizer {
         clearClusterEvidence()
         positionChange = .challengerRelocation
         xs = o.xs; ys = o.ys; bias = o.bias; scale = o.scale; logw = o.logw
+        walkingOffsets = o.walkingOffsets; walkingOffsetStep = o.walkingOffsetStep
         ema0 = o.ema0; ema1 = o.ema1; ema2 = o.ema2
         off0 = o.off0; off1 = o.off1; off2 = o.off2
         offP = o.offP
@@ -2925,6 +2972,10 @@ public final class MagneticLocalizer {
             if inject > 0 { predictResiduals(parameters) }
             let fresh = ResidualPair(parameters)
             residuals = src.map { $0 >= 0 ? residuals[$0] : fresh }
+        }
+        if !walkingOffsets.isEmpty {
+            let old = walkingOffsets
+            walkingOffsets = src.map { $0 >= 0 ? old[$0] : rng.normal() }
         }
         xs = nx; ys = ny; bias = nb; scale = ns
         ema0 = e0; ema1 = e1; ema2 = e2
@@ -3113,7 +3164,7 @@ public final class MagneticLocalizer {
     /// 正在静止冻结（`freezeStationary` 之后、`releaseStationaryFreeze` 之前）：step 不推粒子
     public private(set) var stationaryFrozen = false
     /// 冻结期间收到的位移（时刻取最近一次 `noteStationaryTime`），解冻时按需补推
-    private var frozenBuffer: [(t: Int64, d: Point2)] = []
+    private var frozenBuffer: [(t: Int64, d: Point2, walkingDirection: WalkingDirectionMotion?)] = []
     private var stationaryClockMs: Int64 = 0
 
     /// 静止够久（在房间里坐着 / 站着不动）：粒子向**各自房间**的加权中心收拢，加权散布不超过 `stationaryFreezeSpreadCm`，
@@ -3146,8 +3197,12 @@ public final class MagneticLocalizer {
         let buf = frozenBuffer
         frozenBuffer.removeAll()
         if let since = replaySinceMs {
-            let d = buf.filter { $0.t >= since }.reduce(Point2.zero) { $0 + $1.d }
-            if d.length > 0 { step(delta: d, feature: nil) }
+            let recent = buf.filter { $0.t >= since }
+            let d = recent.reduce(Point2.zero) { $0 + $1.d }
+            let motion = recent.reduce(nil as WalkingDirectionMotion?) { accumulated, item in
+                item.walkingDirection?.merging(accumulated) ?? accumulated
+            }
+            if d.length > 0 { step(delta: d, feature: nil, walkingDirection: motion) }
         }
     }
 

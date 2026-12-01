@@ -18,6 +18,7 @@ import HPASSKit
 //   --sequence-offset-audit-in windows.json --sequence-offset-audit-out scores.json  离线固定整图位姿的偏移先验对照
 //   --magnetic-waypoint-in timestamps.json --magnetic-waypoint-out features.json  只回放传感器与地磁特征
 //   --carry-motion                pdr-imu 时打开携带无关的运动模型 + 粒子按携带模式重撒 + 步长 K 在线标定（App 同一套接法）
+//   --no-walking-direction        小地图无罗盘 PDR 保留 #109 的手机航向运动模型（A/B）
 //   --stationary-freeze           pdr-imu 时打开静止冻结（惯导说没在动就算静止；办公室坐着不动用，配合 --rooms）
 //   --dr-dump dr.csv              诊断：只对 --test 跑纯计步推算（起点 / 朝向取参考轨迹），逐拍写 CSV，给 tools/bench/dr_decompose.py 拆误差
 //   --residuals res.csv           只导出测试会话「实测特征 vs 地图在参考位置」的残差（含参考坐标），不跑定位；
@@ -359,13 +360,14 @@ do {
     guard let startHeading = SessionEvaluator.StartHeading(rawValue: shArg) else { print("--start-heading 只能是 truth 或 unknown"); exit(2) }
     // 只有旧档才从建图会话估罗盘方位；--no-cold-compass 可单独禁止旧档的罗盘。
     let disableCompassFreeHeading = cli.contains("--no-compass-free-heading")
+    let walkingDirectionEnabled = !cli.contains("--no-walking-direction")
     let oracleStart = cli.contains("--oracle-start")
     let compassFreeProfile = !disableCompassFreeHeading && (!useWiFi || oracleStart)
         && MagneticConfig.magOnlyColdStartAllowed(mapAreaM2: map.width * map.height / 10_000)
     let trackCompass = cli.contains("--track-compass")
     SessionEvaluator.oracleStartSpreadCm = arg("--start-spread").flatMap(Double.init)
     if motion == .pdrIMU, compassFreeProfile {
-        print("航向：小场地无罗盘产品档（IMU 陀螺相对航向）")
+        print("航向：小场地无罗盘产品档（" + (walkingDirectionEnabled ? "步态行进方向" : "IMU 手机相对航向") + "）")
     } else if !blindTrack, motion == .pdrIMU, map.crosses.isEmpty, trackCompass || !oracleStart, !cli.contains("--no-cold-compass") {
         var ests: [(deg: Double, devDeg: Double, n: Int)] = []
         for d in build {
@@ -507,6 +509,7 @@ do {
                                                   coldStartGate: CommandLine.arguments.contains("--cold-gate"),
                                                   wifi: useWiFi ? built.wifi : nil, motion: motion, startHeading: startHeading,
                                                   carryMotion: carryMotion, stationaryFreeze: stationaryFreeze,
+                                                  walkingDirectionEnabled: walkingDirectionEnabled,
                                                   stepLengthScale: fixedStepScale, learnedStepScales: kIn,
                                                   scaleDiagnostics: odoOut != nil,
                                                   motionDiagnostics: odoOut != nil,

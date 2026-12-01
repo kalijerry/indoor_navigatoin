@@ -109,6 +109,8 @@ public struct FusionConfig {
     public var useMagneticHeading: Bool = true
     /// 相对航向 PDR：步间按当前 IMU 时刻推进；摆臂/口袋用连续滤波，检测到转弯时缩短航向时间常数。
     public var turnAwarePDR = false
+    /// 用重力系步态估计行进方向，而不是把手机航向当作推步方向。
+    public var walkingDirectionPDR = false
     /// 步长整体缩放（默认 1）。用计步器的距离校正步长时，由调用方调整。
     public var stepLengthScale: Double = 1
     /// 是否启用通道约束。
@@ -197,7 +199,7 @@ public struct FusionOutput {
     public var tMs: Int64
     /// 位置，单位 **厘米**，地图系。
     public var position: Point2
-    /// 航向，弧度，地图系，0 = +y 轴（详见本文件顶部的约定说明）。范围 [0, 2π)。
+    /// 推步航向，弧度，0 = +y；无罗盘时为相对坐标系。范围 [0, 2π)。
     public var headingRad: Double
     /// 同上，单位度，范围 [0, 360)。
     public var headingDeg: Double
@@ -215,11 +217,13 @@ public struct FusionOutput {
     public var isMoving: Bool
     /// 当前携带模式（`FusionConfig.motion.enabled` 时才有，否则 `.unknown`）。
     public var carryMode: CarryMode
+    /// nil = 使用旧的运动模型，不增加行进方向残差。
+    public var walkingDirection: WalkingDirectionMotion?
 
     public init(tMs: Int64, position: Point2, headingRad: Double, headingDeg: Double,
                 stepDetected: Bool, stepLengthM: Double, stepCount: Int,
                 uncertaintyCm: Double, wasConstrained: Bool, isMoving: Bool,
-                carryMode: CarryMode = .unknown) {
+                carryMode: CarryMode = .unknown, walkingDirection: WalkingDirectionMotion? = nil) {
         self.tMs = tMs
         self.position = position
         self.headingRad = headingRad
@@ -231,6 +235,7 @@ public struct FusionOutput {
         self.wasConstrained = wasConstrained
         self.isMoving = isMoving
         self.carryMode = carryMode
+        self.walkingDirection = walkingDirection
     }
 }
 

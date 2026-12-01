@@ -13,7 +13,7 @@ public extension FusionConfig {
     ///   - carryMotion: 携带无关的运动模型（携带模式分类、分模式 K / 航向噪声、摆臂 / 口袋步幅平均、自适应计步，
     ///     见 docs/carry-motion.md）。粒子滤波那边要同时打开 `MagneticConfig.carryModeAdaptive` 并把 `onCarryEvent` 接到
     ///     `MagneticLocalizer.apply`
-    ///   - mapAreaM2: 小地图的相对航向 PDR 打开转弯感知；nil 保持旧档。
+    ///   - mapAreaM2: 小地图的无罗盘 PDR 打开步态行进方向与转弯感知；nil 保持旧档。
     static func live(hasCorridors: Bool, compass: Bool, stepLengthScale: Double = 1,
                      declinationDeg: Double? = nil, carryMotion: Bool = false,
                      mapAreaM2: Double? = nil) -> FusionConfig {
@@ -21,6 +21,7 @@ public extension FusionConfig {
         cfg.useCorridorConstraint = hasCorridors
         cfg.useMagneticHeading = compass
         cfg.turnAwarePDR = !compass && MagneticConfig.magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
+        cfg.walkingDirectionPDR = cfg.turnAwarePDR
         cfg.stepLengthScale = stepLengthScale
         if let d = declinationDeg { cfg.magneticDeclinationDeg = d }
         cfg.motion.enabled = carryMotion

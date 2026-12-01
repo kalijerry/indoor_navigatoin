@@ -372,6 +372,7 @@ public enum SessionEvaluator {
                                 wifi: WiFiFingerprintMap? = nil, motion: MotionSource = .poses,
                                 startHeading: StartHeading = .truth,
                                 carryMotion: Bool = false, stationaryFreeze: Bool = false,
+                                walkingDirectionEnabled: Bool = true,
                                 stepLengthScale: Double = 1, learnedStepScales: [CarryMode: Double] = [:],
                                 scaleDiagnostics: Bool = false, motionDiagnostics: Bool = false, posteriorStepScale: Bool = false,
                                 noReference: Bool = false, blindTrack: Bool = false, resetAtMs: Int64? = nil, recoveryWarmStart: Bool = false,
@@ -476,11 +477,15 @@ public enum SessionEvaluator {
                                            stepLengthScale: stepLengthScale,
                                            mapAreaM2: sh.localizer.config.compassFreeHeading ? mapAreaM2 : nil)
             }
+            if !walkingDirectionEnabled { fusion?.config.walkingDirectionPDR = false }
             if carryMotion, let f = fusion {
                 // App 每次开始定位时恢复本机存的分模式 K（StepScaleStore → setLearnedStepScales）；评估默认空 = 第一次用
                 if !learnedStepScales.isEmpty { f.setLearnedStepScales(learnedStepScales) }
                 // 参考轨迹开始之前的事件不重撒（已知起点的先验是在第一个参考点给的），到第一个参考点时补告知当前模式
-                f.onCarryEvent = { ev in if reachedRef { _ = sh.localizer.apply(ev) } }
+                let preserveHeading = f.config.walkingDirectionPDR
+                f.onCarryEvent = { ev in
+                    if reachedRef { _ = sh.localizer.apply(ev, preserveHeading: preserveHeading) }
+                }
             }
         }
         // 已知起点 + 已知朝向的「跟踪」模式（基准用，不含冷启动）：
@@ -635,7 +640,7 @@ public enum SessionEvaluator {
                 if stationaryFreeze {
                     sh.localizer.feedStationary(&freezeDet, tMs: out.tMs, still: !out.isMoving, stepCount: out.stepCount)
                 }
-                let est = sh.odometryStep(delta: d, tMs: out.tMs)
+                let est = sh.odometryStep(delta: d, tMs: out.tMs, walkingDirection: out.walkingDirection)
                 if let est, let r = refAt(out.tMs) { score(est, r) }
                 if carryMotion { calibrator.step(deltaCm: d.length, engine: f, localizer: sh.localizer) }
                 track(out.tMs, odometry: out.position, positionChange: est?.positionChange, didUpdateLocalizer: est != nil)
