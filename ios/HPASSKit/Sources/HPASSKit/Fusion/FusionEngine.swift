@@ -167,6 +167,7 @@ public final class FusionEngine {
     private var headingHist: [(t: Int64, th: Double)] = []
     private var pdrHeading = TurnAwarePDRHeading()
     private var walkingDirection = WalkingDirectionEstimator()
+    public var walkingDirectionDiagnostics: WalkingDirectionDiagnostics { walkingDirection.diagnostics }
     /// 携带模式事件回调（`MagneticLocalizer.apply(_:)` 直接吃）。在引擎的串行队列上同步调用。
     public var onCarryEvent: ((CarryMotionEvent) -> Void)?
     /// 最近的携带模式事件（诊断 / 测试）。
@@ -250,7 +251,7 @@ public final class FusionEngine {
             ekf.setHeading(h, sigmaRad: FusionEngine.initHeadSigmaHint)
             headingHist.removeAll()
             pdrHeading = TurnAwarePDRHeading()
-            walkingDirection = WalkingDirectionEstimator()
+            walkingDirection.resetHeading()
             attitudeRef = attitude.theta
             headingSeeded = true
         }
@@ -271,7 +272,7 @@ public final class FusionEngine {
         ekf.setHeading(hh, sigmaRad: FusionEngine.initHeadSigmaHint)
         headingHist.removeAll()
         pdrHeading = TurnAwarePDRHeading()
-        walkingDirection = WalkingDirectionEstimator()
+        walkingDirection.resetHeading()
         attitudeRef = attitude.theta
         headingSeeded = true
     }

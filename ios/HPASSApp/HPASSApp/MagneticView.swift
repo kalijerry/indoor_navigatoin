@@ -40,6 +40,8 @@ struct MagneticView: View {
     @State private var confirmDeleteField = false
     /// 采集进度怎么显示：涂色（Oriient 式，看通道宽度涂没涂满）/ 方向（每 1 m 两个方向走没走）
     @AppStorage("coverageLayer") private var coverageLayer = "paint"
+    /// 实验开关：按人实际走的方向推步（走路时转手机轨迹不跟着拐）。默认关，现场测试用；下次「开始」生效
+    @AppStorage("walkingDirectionPDR") private var walkingDirectionPDR = false
     @ObservedObject private var mode = AppMode.shared
     private var paintMode: Bool { coverageLayer == "paint" }
     @State private var confirmResetCoverage = false
@@ -982,6 +984,7 @@ struct MagneticView: View {
                     Toggle("视觉增强（竖持时用摄像头认房间，只当位置观测）", isOn: $engine.visualEnhancement)
                     Toggle("地磁纠偏（需要已有磁场数据）", isOn: $engine.useMagCorrection)
                         .disabled(store.field == nil)
+                    Toggle("实验：按实际走向推步（转手机不拐，下次开始生效）", isOn: $walkingDirectionPDR)
                     Picker("激光雷达测障碍物距离", selection: $engine.depthMode) {
                         ForEach(DepthMode.allCases) { Text($0.title).tag($0) }
                     }

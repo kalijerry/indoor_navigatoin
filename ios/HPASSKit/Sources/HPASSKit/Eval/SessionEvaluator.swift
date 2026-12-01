@@ -38,6 +38,8 @@ public struct EvalReport: Codable {
     public var estPathCm: Double = 0
     public var refPathFixCm: Double = 0
     public var bigJumps: Int = 0
+    /// IMU 回放的全程汇总；不含事件时间或原始样本。未使用 IMU 的报告不带此字段。
+    public var walkingDirectionDiagnostics: WalkingDirectionDiagnostics?
 
     public var line: String {
         func f(_ v: Double?) -> String { v.map { String(format: "%.0f", $0) } ?? "—" }
@@ -372,7 +374,7 @@ public enum SessionEvaluator {
                                 wifi: WiFiFingerprintMap? = nil, motion: MotionSource = .poses,
                                 startHeading: StartHeading = .truth,
                                 carryMotion: Bool = false, stationaryFreeze: Bool = false,
-                                walkingDirectionEnabled: Bool = true,
+                                walkingDirectionEnabled: Bool = false,
                                 stepLengthScale: Double = 1, learnedStepScales: [CarryMode: Double] = [:],
                                 scaleDiagnostics: Bool = false, motionDiagnostics: Bool = false, posteriorStepScale: Bool = false,
                                 noReference: Bool = false, blindTrack: Bool = false, resetAtMs: Int64? = nil, recoveryWarmStart: Bool = false,
@@ -477,7 +479,7 @@ public enum SessionEvaluator {
                                            stepLengthScale: stepLengthScale,
                                            mapAreaM2: sh.localizer.config.compassFreeHeading ? mapAreaM2 : nil)
             }
-            if !walkingDirectionEnabled { fusion?.config.walkingDirectionPDR = false }
+            if let f = fusion { f.config.walkingDirectionPDR = walkingDirectionEnabled && f.config.turnAwarePDR }
             if carryMotion, let f = fusion {
                 // App 每次开始定位时恢复本机存的分模式 K（StepScaleStore → setLearnedStepScales）；评估默认空 = 第一次用
                 if !learnedStepScales.isEmpty { f.setLearnedStepScales(learnedStepScales) }
@@ -672,6 +674,7 @@ public enum SessionEvaluator {
         rep.estPathCm = ev.estPathCm
         rep.refPathFixCm = ev.refPathFixCm
         rep.bigJumps = ev.bigJumps
+        rep.walkingDirectionDiagnostics = fusion?.walkingDirectionDiagnostics
         if carryMotion, let f = fusion {
             rep.learnedStepScales = Dictionary(uniqueKeysWithValues: f.learnedStepScales.map { ($0.key.rawValue, $0.value) })
             rep.stepScaleAbsorbed = calibrator.absorbed

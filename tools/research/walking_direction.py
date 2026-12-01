@@ -6,6 +6,7 @@ scoring only; neither IMU pipeline gets pose, pose velocity, nor compass updates
 
 import argparse
 import csv
+import json
 import math
 from collections import Counter, deque
 from pathlib import Path
@@ -349,14 +350,17 @@ class PureGaitCourse:
         return now, mean, (t-prev)/1000
 
 
-class HybridCourse:
-    """Port of WalkingDirectionEstimator; particles/position fixes are not scored."""
+class LegacyHybridCourse:
+    """Port of PR #110's original detector, without particle carry priors."""
 
     def __init__(self):
         self.north = self.last_step = self.before = self.rotation = self.heading = self.last_yaw = None
         self.samples = deque(maxlen=256)
         self.anchor = self.trim = self.offset = self.uncertainty = 0.
         self.confirmed = 0
+        self.detections = 0
+        self.widenings = self.widenings_without_pre = 0
+        self.widened_angles, self.detected_angles, self.applied_offsets, self.nudges = [], [], [], []
 
     @staticmethod
     def axis_delta(angle, ref):
@@ -379,6 +383,21 @@ class HybridCourse:
         axis = .5*math.atan2(2*xy, yy-xx) if quality >= .35 else None
         return (t, t-start, axis, quality, mean)
 
+    def record(self, t, dt, a, up, w, forward, raw_yaw):
+        if self.north is None:
+            f = unit(forward - (forward @ up)*up)
+            self.north = f*math.cos(raw_yaw) - np.cross(up, f)*math.sin(raw_yaw)
+        else:
+            speed = np.linalg.norm(w)
+            if speed > 1e-8:
+                axis, turn = w/speed, -speed*dt
+                n = self.north
+                self.north = n*math.cos(turn) + np.cross(axis, n)*math.sin(turn) + axis*(axis @ n)*(1-math.cos(turn))
+            self.north = unit(self.north - (self.north @ up)*up)
+        self.samples.append((t, a @ np.cross(up, self.north), a @ self.north))
+        while t-self.samples[0][0] > 1300:
+            self.samples.popleft()
+
     def update(self, t, dt, a, up, w, forward, raw_yaw, yaw, mode, step):
         rad = math.radians
         previous_yaw = yaw if self.last_yaw is None else self.last_yaw
@@ -397,7 +416,7 @@ class HybridCourse:
                 pre = None
             self.rotation = dict(start=t, yaw=previous_yaw,
                                  pre=pre, sign=math.copysign(1, rate), last=t,
-                                 angle=0., confirmed=False, body=False)
+                                 angle=0., confirmed=False, body=False, widened=False)
         r = self.rotation
         if r is not None:
             if r["sign"]*rate >= .35:
@@ -406,19 +425,7 @@ class HybridCourse:
             elif r["sign"]*rate <= -.35:
                 self.rotation = r = None
 
-        if self.north is None:
-            f = unit(forward - (forward @ up)*up)
-            self.north = f*math.cos(raw_yaw) - np.cross(up, f)*math.sin(raw_yaw)
-        else:
-            speed = np.linalg.norm(w)
-            if speed > 1e-8:
-                axis, turn = w/speed, -speed*dt
-                n = self.north
-                self.north = n*math.cos(turn) + np.cross(axis, n)*math.sin(turn) + axis*(axis @ n)*(1-math.cos(turn))
-            self.north = unit(self.north - (self.north @ up)*up)
-        self.samples.append((t, a @ np.cross(up, self.north), a @ self.north))
-        while t-self.samples[0][0] > 1300:
-            self.samples.popleft()
+        self.record(t, dt, a, up, w, forward, raw_yaw)
 
         if step:
             now = self.observe(t)
@@ -431,7 +438,10 @@ class HybridCourse:
                     correction = min(rad(.25), .015*consistency*min(quality, self.before[3])
                                      * max(0., abs(innovation)-rad(3)))
                     limit = rad(1 if mode in ("texting", "upright", "unknown") else 5)
+                    old_trim = self.trim
                     self.trim = float(np.clip(self.trim+math.copysign(correction, innovation), -limit, limit))
+                    if self.trim != old_trim:
+                        self.nudges.append(abs(self.trim-old_trim))
                 if r is not None and r["pre"] is not None and t-r["start"] >= 180:
                     pre = r["pre"]
                     change = abs(self.axis_delta(axis, pre[2]))
@@ -442,6 +452,9 @@ class HybridCourse:
                         r["body"] = True
                     if (not r["body"] and abs(r["angle"]) >= rad(22) and quality >= .70
                             and change <= rad(9) and inward < .18 and timing <= .15):
+                        if not r["confirmed"]:
+                            self.detections += 1
+                            self.detected_angles.append(abs(r["angle"]))
                         r["confirmed"] = True
             self.before = now
 
@@ -455,7 +468,13 @@ class HybridCourse:
                 if finished:
                     self.anchor = wrap(self.anchor-change)
                     self.confirmed += 1
+                    self.applied_offsets.append(abs(change))
             elif not r["body"] and not finished and abs(r["angle"]) >= rad(12):
+                if not r["widened"]:
+                    self.widenings += 1
+                    self.widenings_without_pre += r["pre"] is None
+                    self.widened_angles.append(abs(r["angle"]))
+                    r["widened"] = True
                 half = 0 if r["pre"] is None else .5*change
                 self.uncertainty = min(rad(100), max(rad(40), abs(change-half)))
                 self.heading = wrap(yaw+self.offset-half)
@@ -463,6 +482,125 @@ class HybridCourse:
             if finished:
                 self.rotation = None
         self.heading = wrap(yaw+self.offset)
+        return self.heading
+
+
+class HybridCourse(LegacyHybridCourse):
+    """Conservative Swift detector port; no carry offsets or particle scoring."""
+
+    def __init__(self):
+        super().__init__()
+        self.recent = deque(maxlen=4)
+        self.last_fast = None
+        self.fast_starts = self.candidates = 0
+        self.vetoes = Counter()
+
+    def stable(self, rows, ref):
+        return len(rows) == 4 and all(
+            q >= .70 and axis is not None and abs(self.axis_delta(axis, ref)) <= math.radians(9)
+            and abs(self.axis_delta(axis, rows[0][2])) <= math.radians(9) for _, _, axis, q, _ in rows)
+
+    def update(self, t, dt, a, up, w, forward, raw_yaw, yaw, mode, step):
+        rad = math.radians
+        py = yaw if self.last_yaw is None else self.last_yaw
+        self.last_yaw = yaw
+        if self.samples and t-self.samples[-1][0] > 100:
+            self.rotation = self.last_step = self.north = None
+            self.samples.clear()
+            self.recent.clear()
+        rate = w @ up
+        can_observe = self.last_step is not None and t-self.last_step <= 1200
+        if not can_observe:
+            self.rotation = None
+        course = py+self.anchor+self.trim
+        if self.rotation is None and can_observe and abs(rate) >= 1.30:
+            # Count rising edges rather than every above-threshold sample.
+            if self.last_fast is None or t-self.last_fast > 100:
+                self.fast_starts += 1
+            if self.recent:
+                end, _, axis, _, _ = self.recent[-1]
+                start = self.recent[0][0]-self.recent[0][1]
+                if ((self.last_fast is None or self.last_fast <= start) and t-end <= 750
+                        and axis is not None and abs(self.axis_delta(axis, course)) <= rad(15)
+                        and self.stable(self.recent, axis)):
+                    duration = sum(row[1] for row in self.recent)/len(self.recent)
+                    self.rotation = dict(start=t, last=t, yaw=py, course=course, axis=axis,
+                                         duration=duration, sign=math.copysign(1, rate), angle=0., post=[], settled=False)
+                    self.candidates += 1
+        if abs(rate) >= 1.30:
+            self.last_fast = t
+        r = self.rotation
+        veto = None
+        if r is not None:
+            if r["settled"]:
+                if abs(rate) >= 1.30 or t-r["last"] > 4800:
+                    veto = "second turn or timeout"
+            elif r["sign"]*rate >= .35 and t-r["start"] <= 1000:
+                r["angle"] += rate*dt
+                r["last"] = t
+                if abs(r["angle"]) > rad(135):
+                    veto = "over 135 deg"
+            elif abs(rate) >= .35:
+                veto = "reversal or too slow"
+            elif t-r["last"] >= 160:
+                if abs(r["angle"]) >= rad(45):
+                    r["settled"] = True
+                else:
+                    veto = "under 45 deg"
+        if veto is not None:
+            self.vetoes[veto] += 1
+            self.rotation = r = None
+
+        self.record(t, dt, a, up, w, forward, raw_yaw)
+        if step:
+            now = self.observe(t)
+            self.last_step = t
+            if r is None and mode == "pocket" and now and self.recent:
+                prev = self.recent[-1]
+                if min(now[3], prev[3]) >= .55:
+                    consistency = max(0., 1-abs(self.axis_delta(now[2], prev[2]))/rad(15))
+                    innovation = self.axis_delta(now[2], yaw+self.anchor+self.trim)
+                    if abs(innovation) <= rad(25):
+                        correction = min(rad(.25), .015*consistency*min(now[3], prev[3])
+                                         * max(0., abs(innovation)-rad(3)))
+                        old_trim = self.trim
+                        self.trim = float(np.clip(self.trim+math.copysign(correction, innovation), -rad(5), rad(5)))
+                        if self.trim != old_trim:
+                            self.nudges.append(abs(self.trim-old_trim))
+            if r is not None and t > r["start"]:
+                if now is None:
+                    veto = "invalid interval"
+                else:
+                    _, duration, axis, q, (mx, my) = now
+                    if abs(mx*math.cos(r["course"])-my*math.sin(r["course"])) >= .18:
+                        veto = "lateral acceleration"
+                    elif r["settled"] and t-duration >= r["last"]:
+                        timing = abs(duration-r["duration"])/r["duration"]
+                        if axis is None or q < .70 or timing > .15 or abs(self.axis_delta(axis, r["axis"])) > rad(9):
+                            veto = "unstable post-gait"
+                        else:
+                            r["post"].append(now)
+                            if len(r["post"]) == 4:
+                                change = wrap(yaw-r["yaw"])
+                                if (self.stable(r["post"], r["axis"]) and r["sign"]*change >= rad(45)
+                                        and abs(change-r["angle"]) <= rad(15)):
+                                    self.anchor = wrap(self.anchor-change)
+                                    self.detections += 1
+                                    self.detected_angles.append(abs(r["angle"]))
+                                    self.confirmed += 1
+                                    self.applied_offsets.append(abs(change))
+                                    self.rotation = None
+                                else:
+                                    veto = "post-gait or yaw mismatch"
+                if veto is not None:
+                    self.vetoes[veto] += 1
+                    self.rotation = None
+            if now is None:
+                self.recent.clear()
+            else:
+                self.recent.append(now)
+        self.offset = self.anchor+self.trim
+        self.heading = yaw if self.offset == 0 else wrap(yaw+self.offset)
         return self.heading
 
 
@@ -570,6 +708,62 @@ def score(survey):
     return gate
 
 
+def session_totals(detector):
+    return dict(
+        phone_only_rotations=detector.detections,
+        committed_rotations=detector.confirmed,
+        total_offset_change_deg=round(math.degrees(sum(detector.applied_offsets)+sum(detector.nudges)), 3),
+        ambiguity_widenings=detector.widenings,
+        widenings_without_pre_axis=detector.widenings_without_pre,
+        widenings_started_below_45_deg=sum(bool(a < math.radians(45)) for a in detector.widened_angles),
+        detection_angles_deg=[round(math.degrees(a), 1) for a in detector.detected_angles],
+        pca_nudges=len(detector.nudges),
+        mean_pca_nudge_deg=round(math.degrees(sum(detector.nudges)/len(detector.nudges)), 3) if detector.nudges else 0,
+    )
+
+
+def replay_sessions(roots):
+    """IMU-only comparisons on exported navigation sessions; never use the map or UI tracks."""
+    for root in roots:
+        paths = sorted(root.glob("mag*_files/**/imu.csv"))
+        if not paths:
+            raise ValueError(f"No extracted navigation IMU files under {root}")
+        for ordinal, path in enumerate(paths, 1):
+            meta = json.loads(path.with_name("meta.json").read_text(encoding="utf-8-sig"))
+            carry_enabled = meta.get("carry_motion", True)
+            imu = read(path, "t_ms ax ay az gx gy gz gvx gvy gvz".split())
+            att, det, carry = Attitude(), StepDetector(), Carry()
+            legacy, before, after = LegacyCourse(0), LegacyHybridCourse(), HybridCourse()
+            last = last_step = None
+            period, max_error = .6, 0.
+            steps = Counter()
+            for t, *xyz in imu:
+                a, g, gr = np.array(xyz).reshape(3, 3)
+                dt = .02 if last is None else min(.2, max(0, (t-last)/1000))
+                last = t
+                if dt <= 0:
+                    continue
+                u, f, w, rate = att.update(a, g, gr if carry_enabled else np.zeros(3), dt)
+                mode = carry.update(t, a, gr, u, g) if carry_enabled else "unknown"
+                step = det.update(t, a, dt, adaptive=carry_enabled)
+                h = legacy.update(att.theta, rate, dt, period if mode in ("pocket", "swinging") else None)
+                detector_up = unit(gr) if 5 < np.linalg.norm(gr) < 15 else u
+                before.update(t, dt, a, detector_up, w, f, att.theta, h, mode, step)
+                new = after.update(t, dt, a, detector_up, w, f, att.theta, h, mode, step)
+                max_error = max(max_error, abs(wrap(new-h)))
+                if step:
+                    steps[mode] += 1
+                    if last_step is not None:
+                        period = min(1.2, max(.3, (t-last_step)/1000))
+                    last_step = t
+            print(json.dumps(dict(
+                cohort=root.name, session=ordinal, duration_s=round((imu[-1, 0]-imu[0, 0])/1000, 1),
+                step_modes=dict(steps), original=session_totals(before), revised=session_totals(after),
+                fast_starts=after.fast_starts, candidates=after.candidates, vetoes=dict(after.vetoes),
+                revised_max_delta_from_109_deg=round(math.degrees(max_error), 3),
+            ), sort_keys=True))
+
+
 def synthetic(scenario, model):
     """Same input as WalkingDirectionTests, with a port of step interpolation."""
     angle = PI/2 if scenario == "sideways" else 0
@@ -583,8 +777,10 @@ def synthetic(scenario, model):
     n = 0
     for i in range(651):
         t = i*.02
-        turn = PI/2 * min(1, max(0, (t-5.2)/.8))
-        rate = PI/1.6 if 5.2 <= t <= 6.0 else 0
+        turn_duration = .25 if scenario == "small-turn" else .8
+        turn_angle = math.radians(30) if scenario == "small-turn" else PI/2
+        turn = turn_angle * min(1, max(0, (t-5.2)/turn_duration))
+        rate = turn_angle/turn_duration if 5.2 <= t <= 5.2+turn_duration else 0
         body = turn if scenario == "turn-body" else 0
         phone = PI/2 if scenario == "sideways" else turn
         if scenario == "sway":
@@ -592,8 +788,8 @@ def synthetic(scenario, model):
             phone = amp*math.sin(omega*t)
             rate = (phone-amp*math.sin(omega*(t-.02)))/.02 if i else 0
         phase = 2*PI*t/.60
-        forward = -1.6 * math.sin(phase)
-        inward = 1.1*rate if scenario == "turn-body" else 0
+        forward = (-.03 if scenario == "ambiguous" else -1.6) * math.sin(phase)
+        inward = 1.1*rate if scenario in ("turn-body", "lateral-turn") else 0
         wx = -math.sin(body)*forward-math.cos(body)*inward
         wy = math.cos(body)*forward-math.sin(body)*inward
         wz = G + 2.5*math.cos(phase)
@@ -626,36 +822,39 @@ def synthetic(scenario, model):
             if previous_step is not None:
                 period = min(1.2, max(.3, t-previous_step))
             previous_step = t
-        if i in (150, 225, 375):
+        if i in (150, 225, 375, 460):
             pos_at[i] = pos.copy()
-    pivot = {"rotate-phone": 225, "sideways": 150, "turn-body": 375, "sway": 150}[scenario]
+    pivot = {"sideways": 150, "turn-body": 375, "sway": 150}.get(scenario, 225)
     x, y = pos - pos_at[pivot]
-    return x, y, n, widened, hybrid.confirmed, hybrid.offset
+    late_x, late_y = pos-pos_at[460]
+    return x, y, n, widened, hybrid.confirmed, hybrid.offset, late_x, late_y
 
 
 def run_synthetic():
     ok = True
-    for scenario in ("rotate-phone", "sideways", "turn-body", "sway"):
+    for scenario in ("rotate-phone", "sideways", "turn-body", "sway", "small-turn", "ambiguous", "lateral-turn"):
         results = {}
         for model in ("legacy", "pure-gait", "hybrid"):
-            x, y, n, widened, rotations, offset = synthetic(scenario, model)
-            results[model] = x, y, n, widened, rotations, offset
+            x, y, n, widened, rotations, offset, late_x, late_y = synthetic(scenario, model)
+            results[model] = x, y, n, widened, rotations, offset, late_x, late_y
             print(f"{scenario} ({model}): dx={x:.1f} cm; dy={y:.1f} cm; steps={n}; "
                   f"spread_widened={widened}"
-                  + (f"; confirmed={rotations}; final_offset={math.degrees(offset):.1f} deg"
+                  + (f"; confirmed={rotations}; final_offset={math.degrees(offset):.1f} deg; "
+                     f"after 9.2s dx={late_x:.1f} cm; dy={late_y:.1f} cm"
                      if model == "hybrid" else ""))
         old_x, old_y, *_ = results["legacy"]
-        x, y, n, widened, rotations, offset = results["hybrid"]
+        x, y, n, widened, rotations, offset, late_x, late_y = results["hybrid"]
         if scenario == "rotate-phone":
-            passed = old_x > 750 and abs(x) <= 25 and y > 900 and widened and rotations == 1
+            # Do not guess while waiting for two complete post-gesture strides.
+            passed = old_x > 750 and abs(x) < old_x / 2 and abs(late_x) < 25 and late_y > 350 and not widened and rotations == 1
         elif scenario == "sideways":
             # Kept unchanged for comparison; exactly ±90° is indistinguishable
             # without a carry/map prior. This is not a sideways accuracy pass.
             passed = abs(x - old_x) < 1 and abs(y - old_y) < 1 and rotations == 0
-        elif scenario == "turn-body":
-            passed = abs(x - old_x) < 30 and abs(y - old_y) < 30 and rotations == 0
+        elif scenario == "sway":
+            passed = x == old_x and y == old_y and y > 900 and not widened and rotations == 0
         else:
-            passed = abs(x) < 10 and abs(x - old_x) < 8 and y > 900 and not widened and rotations == 0
+            passed = x == old_x and y == old_y and not widened and rotations == 0
         passed = passed and n >= 12
         print(f"{scenario} check: {'PASS' if passed else 'FAIL'}"
               + (" (no arbitrary sign; sideways tracking not recovered)" if scenario == "sideways" else ""))
@@ -666,10 +865,12 @@ def run_synthetic():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("survey", type=Path, nargs="?", help="External survey directory containing v4 IMU and ARKit CSVs")
-    parser.add_argument("--synthetic", action="store_true", help="Run four synthetic IMU cases")
+    parser.add_argument("--synthetic", action="store_true", help="Run the synthetic IMU regression cases")
+    parser.add_argument("--sessions", type=Path, nargs="+", default=[], help="Roots of extracted IMU navigation sessions (aggregate-only JSONL)")
     args = parser.parse_args()
     synthetic_ok = not args.synthetic or run_synthetic()
     survey_ok = args.survey is None or score(args.survey)
-    if not args.synthetic and args.survey is None:
-        parser.error("provide an external survey directory or --synthetic")
+    replay_sessions(args.sessions)
+    if not args.synthetic and args.survey is None and not args.sessions:
+        parser.error("provide an external survey directory, --sessions, or --synthetic")
     raise SystemExit(0 if synthetic_ok and survey_ok else 1)

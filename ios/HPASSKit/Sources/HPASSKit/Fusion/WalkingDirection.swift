@@ -7,9 +7,25 @@ struct WalkingDirectionPrior: Equatable {
     let spread: Double?
 
     func residual(quantile: Double, normal: Double) -> Double {
-        guard let spread else { return (2 * quantile - 1) * .pi }
+        guard let spread else { return (2 * quantile - 1) * Double.pi }
         let index = min(Int(quantile * Double(centers.count)), centers.count - 1)
         return centers[index] + normal * spread
+    }
+}
+
+/// Session totals only, with no event timestamps or IMU samples.
+public struct WalkingDirectionDiagnostics: Codable, Equatable {
+    public fileprivate(set) var phoneOnlyRotations = 0
+    /// Sum of absolute applied rotation and PCA corrections; excludes carry-mode seeding.
+    public fileprivate(set) var totalOffsetChangeDeg = 0.0
+    /// Ambiguous candidates currently never widen the spread.
+    public fileprivate(set) var ambiguityWidenings = 0
+    /// Mean magnitude over nonzero, applied PCA nudges (0 if none).
+    public fileprivate(set) var meanPCANudgeDeg = 0.0
+
+    public var line: String {
+        String(format: "walking_direction: phone_only_rotations=%d total_offset_change_deg=%.3f ambiguity_widenings=%d mean_pca_nudge_deg=%.3f",
+               phoneOnlyRotations, totalOffsetChangeDeg, ambiguityWidenings, meanPCANudgeDeg)
     }
 }
 
@@ -51,18 +67,25 @@ struct WalkingDirectionEstimator {
     private struct Rotation {
         let start: Int64
         let yaw: Double
-        let pre: Stride?
+        let course: Double
+        let preAxis: Double
+        let preDuration: Double
         let sign: Double
         var lastTurning: Int64
-        var angle = 0.0
-        var confirmed = false
-        var bodyTurn = false
+        var angle: Double = 0
+        var settled = false
+        var post: [Stride] = []
     }
 
+    // A complete gait stride (left-to-left or right-to-right) spans two step intervals.
+    private static let intervalsPerSide = 4
+    private static let minimumTurn = FusionMath.radians(45)
+    private static let maximumTurn = FusionMath.radians(135)  // reject the undirected axis's U-turn alias
     private var north: FusionVec3?
     private var samples: [Sample] = []
     private var lastStep: Int64?
-    private var before: Stride?
+    private var lastFastYaw: Int64?
+    private var recent: [Stride] = []
     private var rotation: Rotation?
     private var anchor = 0.0
     private var trim = 0.0
@@ -71,10 +94,19 @@ struct WalkingDirectionEstimator {
     private var initialCenter = 0.0
     private var priorMode: CarryMode?
     private var learnedRotation = false
+    private var nudgeCount = 0
+    private(set) var diagnostics = WalkingDirectionDiagnostics()
     private(set) var heading: Double?
-    private(set) var uncertaintyRad = 0.0
+    let uncertaintyRad: Double = 0  // don't perturb #109 for unconfirmed candidates
     private(set) var prior: WalkingDirectionPrior?
     private(set) var offset = 0.0
+
+    mutating func resetHeading() {
+        let saved = diagnostics, count = nudgeCount
+        self = Self()
+        diagnostics = saved
+        nudgeCount = count
+    }
 
     mutating func update(sample: IMUSample, up: FusionVec3, forward: FusionVec3,
                          gyro: FusionVec3, rawYaw: Double, phoneYaw: Double,
@@ -108,7 +140,7 @@ struct WalkingDirectionEstimator {
         // A gap cannot be part of a continuous yaw gesture or stride.
         if let last = samples.last, t - last.t > 100 {
             rotation = nil
-            before = nil
+            recent.removeAll(keepingCapacity: true)
             lastStep = nil
             samples.removeAll(keepingCapacity: true)
             north = nil
@@ -116,23 +148,31 @@ struct WalkingDirectionEstimator {
         let rate = w.dot(up)
         let canObserve = lastStep.map { t - $0 <= 1200 } ?? false
         if !canObserve { rotation = nil }
-        if rotation == nil, canObserve, abs(rate) >= 1.30 {
-            let course = previousYaw + anchor + trim
-            let pre = before.flatMap { stride -> Stride? in
-                guard t - stride.end <= 750, stride.quality >= 0.70, let axis = stride.axis,
-                      abs(Self.axisDelta(axis, course)) <= FusionMath.radians(15) else { return nil }
-                return stride
-            }
-            rotation = Rotation(start: t, yaw: previousYaw,
-                                pre: pre, sign: rate > 0 ? 1 : -1, lastTurning: t)
+        let course = previousYaw + anchor + trim
+        if rotation == nil, canObserve, abs(rate) >= 1.30,
+           let first = recent.first, lastFastYaw.map({ $0 <= first.start }) ?? true,
+           let pre = recent.last, t - pre.end <= 750, let axis = pre.axis,
+           abs(Self.axisDelta(axis, course)) <= FusionMath.radians(15),
+           Self.stable(recent, reference: axis) {
+            let duration = Double(recent.reduce(Int64(0)) { $0 + $1.duration }) / Double(recent.count)
+            rotation = Rotation(start: t, yaw: previousYaw, course: course, preAxis: axis,
+                                preDuration: duration, sign: rate > 0 ? 1 : -1, lastTurning: t)
         }
+        if abs(rate) >= 1.30 { lastFastYaw = t }
         if var r = rotation {
-            if r.sign * rate >= 0.35 {
+            let signedRate = r.sign * rate
+            if r.settled {
+                if abs(rate) >= 1.30 || t - r.lastTurning > 4_800 { rotation = nil }
+            } else if signedRate >= 0.35 && t - r.start <= 1_000 {
                 r.angle += rate * dt
                 r.lastTurning = t
-            } else if r.sign * rate <= -0.35 {
-                // Reversal before settling looks like hand sway, not a grip change.
+                if abs(r.angle) > Self.maximumTurn { rotation = nil }
+            } else if abs(rate) >= 0.35 {
+                // Reversal or a drawn-out turn isn't a clean grip change.
                 rotation = nil
+            } else if t - r.lastTurning >= 160 {
+                if abs(r.angle) >= Self.minimumTurn { r.settled = true }
+                else { rotation = nil }
             }
             if rotation != nil { rotation = r }
         }
@@ -141,65 +181,83 @@ struct WalkingDirectionEstimator {
         if step {
             let now = stride(endingAt: t)
             lastStep = t
-            if let now, let previous = before, let axis = now.axis, let oldAxis = previous.axis,
+            if let now, let previous = recent.last, let axis = now.axis, let oldAxis = previous.axis,
                now.quality >= 0.55, previous.quality >= 0.55 {
-                let consistency = max(0, 1 - abs(Self.axisDelta(axis, oldAxis)) / FusionMath.radians(15))
+                let consistency = max(0.0, 1 - abs(Self.axisDelta(axis, oldAxis)) / FusionMath.radians(15))
                 let innovation = Self.axisDelta(axis, phoneYaw + anchor + trim)
-                if rotation == nil, abs(innovation) <= FusionMath.radians(25) {
+                // The classifier can call normal handheld walking .bag; only pocket gets a nudge.
+                if rotation == nil, mode == .pocket, abs(innovation) <= FusionMath.radians(25) {
                     // Unsigned PCA cannot pick a front/back branch. Tether its
                     // small correction to the carry/last-confirmed-turn anchor.
-                    let excess = max(0, abs(innovation) - FusionMath.radians(3))
+                    let excess = max(0.0, abs(innovation) - FusionMath.radians(3))
                     let correction = min(FusionMath.radians(0.25), 0.015 * consistency
                                          * min(now.quality, previous.quality) * excess)
-                    let limit = FusionMath.radians(mode.hasGeometricHeading || mode == .unknown ? 1 : 5)
+                    let oldTrim = trim
+                    let limit = FusionMath.radians(5)
                     trim = FusionMath.clamp(trim + (innovation < 0 ? -correction : correction), -limit, limit)
-                }
-                if var r = rotation, let pre = r.pre, let preAxis = pre.axis,
-                   now.end - r.start >= 180 {
-                    let change = abs(Self.axisDelta(axis, preAxis))
-                    let course = r.yaw + anchor + trim + 0.5 * FusionMath.wrapPi(phoneYaw - r.yaw)
-                    let inward = r.sign * (now.mean.x * cos(course) - now.mean.y * sin(course))
-                    let timing = abs(Double(now.duration - pre.duration)) / Double(pre.duration)
-                    if change >= FusionMath.radians(18) || inward >= 0.30 || timing >= 0.25 {
-                        r.bodyTurn = true   // a veto, never overwrite the normal yaw with the gait axis
+                    let applied = FusionMath.degrees(abs(trim - oldTrim))
+                    if applied > 0 {
+                        diagnostics.totalOffsetChangeDeg += applied
+                        nudgeCount += 1
+                        diagnostics.meanPCANudgeDeg += (applied - diagnostics.meanPCANudgeDeg) / Double(nudgeCount)
                     }
-                    if !r.bodyTurn, abs(r.angle) >= FusionMath.radians(22), now.quality >= 0.70,
-                       change <= FusionMath.radians(9), inward < 0.18, timing <= 0.15 {
-                        r.confirmed = true
-                    }
-                    rotation = r
                 }
             }
-            before = now
+            if var r = rotation, t > r.start {
+                if let now {
+                    // Check every overlapping step, including those that straddle the gesture.
+                    let lateral = now.mean.x * cos(r.course) - now.mean.y * sin(r.course)
+                    if abs(lateral) >= 0.18 {
+                        rotation = nil
+                    } else if r.settled && now.start >= r.lastTurning {
+                        let timing = abs(Double(now.duration) - r.preDuration) / r.preDuration
+                        if let axis = now.axis, now.quality >= 0.70, timing <= 0.15,
+                           abs(Self.axisDelta(axis, r.preAxis)) <= FusionMath.radians(9) {
+                            r.post.append(now)
+                            rotation = r
+                            if r.post.count == Self.intervalsPerSide {
+                                let change = FusionMath.wrapPi(phoneYaw - r.yaw)
+                                if Self.stable(r.post, reference: r.preAxis),
+                                   r.sign * change >= Self.minimumTurn,
+                                   abs(change - r.angle) <= FusionMath.radians(15) {
+                                    anchor = FusionMath.wrapPi(anchor - change)
+                                    learnedRotation = true
+                                    diagnostics.phoneOnlyRotations += 1
+                                    diagnostics.totalOffsetChangeDeg += FusionMath.degrees(abs(change))
+                                }
+                                rotation = nil
+                            }
+                        } else {
+                            rotation = nil
+                        }
+                    }
+                } else {
+                    rotation = nil
+                }
+            }
+            appendInterval(now)
         }
+        setHeading(phoneYaw)
+    }
 
-        let nominal = anchor + trim
-        offset = nominal
-        uncertaintyRad = 0
-        if let r = rotation {
-            let change = FusionMath.wrapPi(phoneYaw - r.yaw)
-            let finished = t - r.lastTurning >= 320 || t - r.start >= 1400
-            if r.confirmed && !r.bodyTurn {
-                // Cancel in the filtered-yaw frame, including its settling tail.
-                offset = nominal - change
-                if finished {
-                    anchor = FusionMath.wrapPi(anchor - change)
-                    learnedRotation = true
-                }
-            } else if !r.bodyTurn, !finished, abs(r.angle) >= FusionMath.radians(12) {
-                // Transient midpoint only; the offset state is not changed.
-                // Cover both interpretations with the same particle spread that
-                // is already consumed by the wall/magnetic likelihood path.
-                // Without a trustworthy pre-turn axis, retain #109 as the
-                // center and widen enough to also cover the held-course case.
-                let half = r.pre == nil ? 0 : 0.5 * change
-                heading = FusionMath.wrapTwoPi(phoneYaw + offset - half)
-                uncertaintyRad = min(FusionMath.radians(100), max(FusionMath.radians(40), abs(change - half)))
-                return
-            }
-            if finished { rotation = nil }
+    private mutating func appendInterval(_ interval: Stride?) {
+        guard let interval else { recent.removeAll(keepingCapacity: true); return }
+        recent.append(interval)
+        if recent.count > Self.intervalsPerSide { recent.removeFirst() }
+    }
+
+    private mutating func setHeading(_ phoneYaw: Double) {
+        offset = anchor + trim
+        heading = offset == 0 ? phoneYaw : FusionMath.wrapTwoPi(phoneYaw + offset)
+    }
+
+    private static func stable(_ strides: [Stride], reference: Double) -> Bool {
+        guard strides.count == intervalsPerSide, let first = strides.first, let axis = first.axis else { return false }
+        return strides.allSatisfy { stride in
+            guard stride.quality >= 0.70, let observed = stride.axis else { return false }
+            return abs(axisDelta(observed, reference)) <= FusionMath.radians(9)
+                && abs(axisDelta(observed, axis)) <= FusionMath.radians(9)
         }
-        heading = FusionMath.wrapTwoPi(phoneYaw + offset)
     }
 
     /// Shortest angle to an axis (modulo π), relative to the existing offset.
