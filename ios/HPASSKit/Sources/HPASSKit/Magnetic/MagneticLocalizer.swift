@@ -10,8 +10,23 @@ import Foundation
 // 冷启动：  没有起点时在可走区域均匀撒粒子，收敛后缩到较少的粒子数。
 
 public struct MagneticConfig {
-    /// Experimental two-component sequence likelihood. Nil keeps the existing magnetic model.
-    public var correlatedLikelihood: CorrelatedResidualModel.Parameters?
+    enum CorrelatedLikelihoodPolicy {
+        case fixed(CorrelatedResidualModel.Parameters?)
+        case pdrTracking
+    }
+    var correlatedLikelihoodPolicy: CorrelatedLikelihoodPolicy = .fixed(nil)
+
+    /// Resolved Bz/Bh likelihood. An explicit assignment (including nil for the legacy
+    /// model) overrides the profile and survives odometry changes.
+    public var correlatedLikelihood: CorrelatedResidualModel.Parameters? {
+        get {
+            switch correlatedLikelihoodPolicy {
+            case .fixed(let parameters): return parameters
+            case .pdrTracking: return trackingOdometry == .pdr ? .exploratory : nil
+            }
+        }
+        set { correlatedLikelihoodPolicy = .fixed(newValue) }
+    }
 
     /// 按场景调地磁权重（见 MagneticLocalizer.magneticWeight）：磁场图稀、走得还短、磁场平、和标签对不上时，
     /// 地磁似然打折，交给标签 / 通道 / 运动去定，免得地磁把位置带偏（公开数据集上「只用地磁比纯推算还差」）
@@ -487,6 +502,7 @@ public final class MagneticLocalizer {
             }
             if oldValue.sustainedClusterEvidence != config.sustainedClusterEvidence { clearClusterEvidence() }
             if oldValue.correlatedLikelihood != config.correlatedLikelihood {
+                clearMagneticWindow() // Don't feed a partial old-model window into a fresh residual prior.
                 resetMagneticHistory()
                 normalize()
                 challenger = nil

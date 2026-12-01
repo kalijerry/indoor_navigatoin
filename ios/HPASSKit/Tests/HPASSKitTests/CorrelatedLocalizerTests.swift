@@ -7,10 +7,13 @@ final class CorrelatedLocalizerTests: XCTestCase {
     private let observation = MagneticFeature(total: 42, vertical: 31, horizontal: 37)
     private let sigma = MagneticFeature(total: 1, vertical: 1, horizontal: 2)
 
-    private func localizer(holes: Set<Int> = [], resample: Bool = false) -> MagneticLocalizer {
+    private func field(holes: Set<Int> = []) -> MagneticFieldMap {
         let means: [MagneticFeature?] = (0..<16).map { holes.contains($0) ? nil : mean }
-        let field = MagneticFieldMap(widthCm: 1600, heightCm: 100, cellCm: 100,
-                                     cells: means, sigmas: Array(repeating: sigma, count: means.count))
+        return MagneticFieldMap(widthCm: 1600, heightCm: 100, cellCm: 100,
+                                cells: means, sigmas: Array(repeating: sigma, count: means.count))
+    }
+
+    private func localizer(holes: Set<Int> = [], resample: Bool = false) -> MagneticLocalizer {
         var cfg = MagneticConfig()
         cfg.correlatedLikelihood = parameters
         cfg.particleCount = 20
@@ -25,7 +28,7 @@ final class CorrelatedLocalizerTests: XCTestCase {
         cfg.scaleWalkPerM = 0
         cfg.positionNoiseFraction = 0
         cfg.positionNoiseFloorCm = 0
-        let pf = MagneticLocalizer(field: field, config: cfg)
+        let pf = MagneticLocalizer(field: field(holes: holes), config: cfg)
         pf.reset(start: Point2(50, 50), spreadCm: 0)
         return pf
     }
@@ -49,6 +52,49 @@ final class CorrelatedLocalizerTests: XCTestCase {
             let h = try XCTUnwrap(horizontal.observe(residual: 7, cellSigmaUT: 2, parameters: parameters, trust: trust))
             return v + h
         }
+    }
+
+    func testC1ProfileScopeAndExplicitOverrides() {
+        let areas: [(Double?, Bool)] = [(nil, false), (0, false), (240, true), (1000, true), (1001, false)]
+        for (area, small) in areas {
+            for odometry in [OdometrySource.pdr, .vio] {
+                let expected = small && odometry == .pdr ? parameters : nil
+                XCTAssertEqual(MagneticConfig.tracking(odometry: odometry, mapAreaM2: area).correlatedLikelihood, expected)
+                XCTAssertEqual(SessionEvaluator.oracleTrackingConfig(odometry: odometry, mapAreaM2: area).correlatedLikelihood, expected)
+                XCTAssertNil(MagneticConfig.liveColdStart(visualOdometry: odometry == .vio, mapAreaM2: area).correlatedLikelihood)
+            }
+        }
+        var off = SessionEvaluator.oracleTrackingConfig(odometry: .pdr, mapAreaM2: 240) { $0.correlatedLikelihood = nil }
+        XCTAssertNil(off.correlatedLikelihood)
+        off.applyTrackingOdometry(.vio)
+        off.applyTrackingOdometry(.pdr)
+        XCTAssertNil(off.correlatedLikelihood)
+        var on = off
+        on.correlatedLikelihood = parameters
+        on.applyTrackingOdometry(.vio)
+        XCTAssertEqual(on.correlatedLikelihood, parameters)
+    }
+
+    func testTrackingProfileRestartsC1EvidenceAfterVIO() throws {
+        var cfg = MagneticConfig.tracking(odometry: .pdr, mapAreaM2: 16)
+        cfg.particleCount = 20
+        cfg.updateDistanceCm = 0
+        let pf = MagneticLocalizer(field: field(), config: cfg, seed: 7)
+        pf.reset(start: Point2(750, 50), spreadCm: 0)
+        var ref = Reference(parameters)
+        let first = try ref.score(after: 0)
+        pf.step(delta: .zero, feature: observation)
+        XCTAssertEqual(pf.lastLogEvidence, first, accuracy: 1e-10)
+        pf.step(delta: .zero, feature: observation)
+        XCTAssertEqual(pf.lastLogEvidence, try ref.score(after: 0), accuracy: 1e-10)
+        pf.setOdometry(.vio)
+        XCTAssertNil(pf.config.correlatedLikelihood)
+        pf.config.updateDistanceCm = 50
+        pf.step(delta: .zero, feature: mean) // Partial VIO window must not dilute the next PDR observation.
+        pf.setOdometry(.pdr)
+        pf.config.updateDistanceCm = 0
+        pf.step(delta: .zero, feature: observation)
+        XCTAssertEqual(pf.lastLogEvidence, first, accuracy: 1e-10)
     }
 
     func testEvidenceUsesActualTravelThroughHoleAndUntrustedIntervals() throws {

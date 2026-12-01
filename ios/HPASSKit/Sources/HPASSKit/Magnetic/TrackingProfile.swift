@@ -22,7 +22,8 @@ public enum OdometrySource: String, CaseIterable {
 ///   新粒子只撒在圆里，不罚没数据的粒子；走了 `localRecoveryGlobalAfterCm` 还没找回就改回全图找。
 ///   外部判定定错（区域观测 declareLost）直接全图找，不围着被否定的位置找；
 /// - 运动来源中途变了（视觉里程计没对齐 / 跟丢时计步顶上），调用方用 `MagneticLocalizer.setOdometry` 换参数；
-/// - 定到之后地磁只占一部分（`convergedMagWeight`），并按粒子落在有数据格子上的权重比例再打折
+/// - 小地图 PDR 跟踪用 C1 的 Bz、Bh 相关残差似然；其他跟踪档沿用下列地磁标定。
+///   原似然定到之后地磁只占一部分（`convergedMagWeight`），并按粒子落在有数据格子上的权重比例再打折
 ///   （`coverageGatedMagWeight`）：一段没采过的路上完全靠推算；
 /// - 地磁似然按实测残差标定（`TrackingProfile.observationSigmaFloorUT` / `magneticCorrelationCm`），
 ///   整体偏移不用单次读数估，攒够一段再取中位数（`offsetWarmupUpdates`）；
@@ -93,7 +94,9 @@ public extension MagneticConfig {
     static func tracking(odometry: OdometrySource, headingKnown: Bool = true, mapAreaM2: Double? = nil) -> MagneticConfig {
         var c = MagneticConfig()
         c.trackingHeadingKnown = headingKnown
-        c.compassFreeHeading = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
+        let smallMap = magOnlyColdStartAllowed(mapAreaM2: mapAreaM2)
+        c.compassFreeHeading = smallMap
+        if smallMap { c.correlatedLikelihoodPolicy = .pdrTracking }
         c.wallTangentMotion = odometry == .pdr && c.compassFreeHeading
         c.wallCornerRecovery = c.wallTangentMotion
         // 混合偏移：没定到按起伏找，定到后估出整体偏移再按绝对值比（每次读数的整体水平会差 10～16 µT）
