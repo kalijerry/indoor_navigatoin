@@ -22,7 +22,7 @@ import zipfile
 HEADING = "### Office-v1 paired replay (camera off; report only)"
 PRIVATE_ENV = {"HPASS_URL", "HPASS_KEY"}
 REPLAY_JUMP_REASONS = {"cluster_switch", "challenger_relocation", "recovery_after_lost",
-                       "reacquisition", "coast_reanchor", "wall_stall_reanchor"}
+                       "reacquisition", "coast_reanchor", "wall_stall_reanchor", "wall_stall_sidestep"}
 
 
 class ReplayError(Exception):
