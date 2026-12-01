@@ -182,11 +182,13 @@ def stall_count(rows):
 
 def aggregate(path, expected):
     tracks = {}
+    coast_states = {}
     heading_spread = []
     wall_hits = wall_trials = 0
     with path.open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
         has_jump_reasons = "jump_reason" in (reader.fieldnames or ())
+        has_coasting = "coasting" in (reader.fieldnames or ())
         for row in reader:
             if row["ref_x"] or row["ref_y"]:
                 raise ReplayError("Unexpected reference data in no-reference replay.")
@@ -211,6 +213,11 @@ def aggregate(path, expected):
             if reason not in REPLAY_JUMP_REASONS:
                 reason = "unattributed" if has_jump_reasons else "unavailable"
             tracks.setdefault(key, []).append((pdr, shown, int(t) if t else None, reason))
+            if has_coasting:
+                state = row["coasting"]
+                if state not in {"0", "1"}:
+                    raise ReplayError("Invalid replay coast state.")
+                coast_states.setdefault(key, []).append(state == "1")
     if tracks.keys() != expected:
         raise ReplayError(f"Incomplete replay: got {len(tracks)} tracks, expected {len(expected)}.")
     jumps = Counter()
@@ -218,10 +225,29 @@ def aggregate(path, expected):
     fused_cm, paired_pdr_cm, all_pdr_cm = 0., 0., 0.
     first_fix_s, first_fix_m = [], []
     stalls = 0
-    for rows in tracks.values():
+    coast_ms = total_ms = 0
+    longest_coast_cm = 0.0
+    coast_available = has_coasting
+    for key, rows in tracks.items():
         count = stall_count(rows)
         stalls = None if stalls is None or count is None else stalls + count
         odometry = [row[0] for row in rows]
+        if has_coasting:
+            # A replay row's state holds until the next row of the same run.
+            # No interval is extrapolated after the last tick.
+            continuous_cm = 0.0
+            for coasting, a, b in zip(coast_states[key], rows, rows[1:]):
+                if a[2] is None or b[2] is None or b[2] < a[2]:
+                    coast_available = False
+                    break
+                elapsed_ms = b[2] - a[2]
+                total_ms += elapsed_ms
+                if coasting:
+                    coast_ms += elapsed_ms
+                    continuous_cm += math.dist(a[0], b[0])
+                    longest_coast_cm = max(longest_coast_cm, continuous_cm)
+                else:
+                    continuous_cm = 0.0
         points = [(i, p) for i, (_, p, _, _) in enumerate(rows) if p is not None]
         ticks += len(rows)
         reported += len(points)
@@ -249,6 +275,8 @@ def aggregate(path, expected):
             "heading_spread_samples": len(heading_spread),
             "wall_hits": wall_hits if wall_trials else None, "wall_trials": wall_trials if wall_trials else None,
             "stall_count": stalls,
+            "coast_time_share": round(coast_ms / total_ms, 4) if coast_available and total_ms else None,
+            "longest_coast_m": round(longest_coast_cm / 100, 2) if coast_available else None,
             "fused_m": round(fused_cm / 100, 2),
             "pdr_matched_m": round(paired_pdr_cm / 100, 2), "pdr_all_m": round(all_pdr_cm / 100, 2),
             "fused_pdr_ratio": round(fused_cm / paired_pdr_cm, 3) if paired_pdr_cm else None,
@@ -312,6 +340,13 @@ def markdown(result):
         for name in ("baseline", "candidate"):
             count = result[prefix + name].get("stall_count")
             lines.append(f'| {name.title()} | {"unavailable" if count is None else count} |')
+        lines.extend(["", "| Revision | Replay time coasting | Longest coast (PDR m) |", "|---|---:|---:|"])
+        for name in ("baseline", "candidate"):
+            m = result[prefix + name]
+            share, distance = m.get("coast_time_share"), m.get("longest_coast_m")
+            share_text = "unavailable" if share is None else f"{share:.1%}"
+            distance_text = "unavailable" if distance is None else f"{distance:.2f}"
+            lines.append(f"| {name.title()} | {share_text} | {distance_text} |")
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '

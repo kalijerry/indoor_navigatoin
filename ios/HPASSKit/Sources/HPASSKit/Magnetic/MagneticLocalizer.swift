@@ -630,9 +630,19 @@ public final class MagneticLocalizer {
     private var lastTrackedPosition: Point2?
     private var unsurveyedCoastRooms: Set<Int>?
     private static let coastMaxMappedShare = 0.02
+    private static let coastReturnCm = 100.0
+    private static let coastOutsideRoomLimitCm = 500.0
+    private static let coastTotalLimitCm = 3000.0
     private var coastDistanceCm: Double?
     private var coastHasCoverage = false
     private var coastConfirmUpdates = 0
+    private var coastReportCovered = false
+    private var coastCoveredCm = 0.0
+    private var coastFreshAtCm: Double?
+    private var coastOutsideRoomCm = 0.0
+    private var coastEntryBlocked = false
+    /// 交回跟踪后，在下一次有新鲜、有图的观测更新前，维持推算锚点和不确定度下限。
+    private var coastHandoffSigmaCm: Double?
     private var switchStreak = 0
     /// 收敛判定要求「簇的移动和实际走的一致」：上次更新时的簇中心，以及之后累计的平均位移。
     private var lastCenter: Point2?
@@ -1300,23 +1310,18 @@ public final class MagneticLocalizer {
         if config.correlatedLikelihood != nil { residualDistanceCm += dist }
         sinceFixCm += dist
         // 两个滤波器在续航期间也用同样的新鲜读数和距离窗口。没图时主滤波器只跳过打分。
-        let duelFeature: MagneticFeature?
-        if coastDistanceCm == nil {
-            duelFeature = feature
-        } else if let f = feature, magneticReadingFresh, trust.isFinite, trust >= 0.5,
-                  f.total.isFinite, f.vertical.isFinite, f.horizontal.isFinite {
-            duelFeature = f
-        } else {
-            duelFeature = nil
+        let freshFeature: MagneticFeature? = feature.flatMap { f in
+            magneticReadingFresh && trust.isFinite && trust >= 0.5
+                && f.total.isFinite && f.vertical.isFinite && f.horizontal.isFinite ? f : nil
         }
+        let duelFeature = coastDistanceCm == nil ? feature : freshFeature
         if let f = duelFeature,
            config.correlatedLikelihood == nil || (f.vertical.isFinite && f.horizontal.isFinite && trust.isFinite) {
             let t = min(max(trust, 0), 1)
             featureSum = featureSum + f * t
             trustSum += t
             featureCount += 1
-            if magneticReadingFresh, trust.isFinite, trust >= 0.5,
-               f.total.isFinite, f.vertical.isFinite, f.horizontal.isFinite {
+            if freshFeature != nil {
                 magneticWindowHasFreshEvidence = true
             }
         }
@@ -1343,6 +1348,7 @@ public final class MagneticLocalizer {
         if config.coldChallenger || challenger != nil {
             runChallenger(delta: stationaryFrozen ? .zero : delta, feature: duelFeature, trust: trust, mainUpdated: updateCount != updatesBefore)
         }
+        handOffCoastIfReady(hasFreshReading: freshFeature != nil)
         let e = estimate()
         if activeWallMotionMap != nil, dist > 0,
            updateReportedWallStall(position: e.position, dist: dist) {
@@ -1375,6 +1381,12 @@ public final class MagneticLocalizer {
         coastDistanceCm = nil
         coastHasCoverage = false
         coastConfirmUpdates = 0
+        coastReportCovered = false
+        coastCoveredCm = 0
+        coastFreshAtCm = nil
+        coastOutsideRoomCm = 0
+        coastEntryBlocked = false
+        coastHandoffSigmaCm = nil
     }
 
     private func restartCoastObservationWindow() {
@@ -1390,6 +1402,12 @@ public final class MagneticLocalizer {
         guard let w = walkable else { return true }
         if activeWallMotionMap != nil { return w.wallMotionIsClear(from: a, to: b) }
         return w.isSegmentClear(from: a, to: b) && !(roomGraph?.crossesWithoutDoor(from: a, to: b) ?? false)
+    }
+
+    private func isUnsurveyedCoastRoom(at p: Point2, in rooms: RoomGraph) -> Bool {
+        guard let room = rooms.roomIndex(at: p), pointInPolygon(p, rooms.rooms[room].polygon) else { return false }
+        if unsurveyedCoastRooms == nil { unsurveyedCoastRooms = rooms.unsurveyedRoomIndices(in: field) }
+        return unsurveyedCoastRooms?.contains(room) == true
     }
 
     private func advanceInertialCoast(dist: Double) {
@@ -1413,13 +1431,17 @@ public final class MagneticLocalizer {
             p = start
         }
         if coastDistanceCm == nil {
+            if coastEntryBlocked {
+                // 总里程耗尽时仍在未采房间，不在下一步立刻开启一轮新的续航。
+                if isUnsurveyedCoastRoom(at: p, in: rooms) { return }
+                coastEntryBlocked = false
+            }
             // 单个缺格不能接管跟踪。报告轨迹实际走入基本未采磁的房间才开始续航；
             // 门口仍在有图的尾部粒子不阻止进入，它们的权重只用于决定何时恢复观测。
             guard p != start, field.contains(start), field.sample(at: p) == nil,
-                  let room = rooms.roomIndex(at: p), pointInPolygon(p, rooms.rooms[room].polygon) else { return }
-            if unsurveyedCoastRooms == nil { unsurveyedCoastRooms = rooms.unsurveyedRoomIndices(in: field) }
-            guard unsurveyedCoastRooms?.contains(room) == true else { return }
+                  isUnsurveyedCoastRoom(at: p, in: rooms) else { return }
             coastDistanceCm = (p - start).length
+            coastHandoffSigmaCm = nil
             lowStreak = 0
             switchStreak = 0
             switchEvidence = ClusterEvidence()
@@ -1430,6 +1452,15 @@ public final class MagneticLocalizer {
             restartCoastObservationWindow()
         } else {
             coastDistanceCm = (coastDistanceCm ?? 0) + dist
+            coastOutsideRoomCm = isUnsurveyedCoastRoom(at: p, in: rooms) ? 0 : coastOutsideRoomCm + dist
+            let reportCovered = field.sample(at: p) != nil
+            if reportCovered && coastReportCovered {
+                coastCoveredCm += (p - start).length
+            } else {
+                coastCoveredCm = 0
+                coastFreshAtCm = nil
+            }
+            coastReportCovered = reportCovered
             let covered = hasMeaningfulMappedWeight()
             if covered != coastHasCoverage {
                 // 不把覆盖恢复前后的读数混成一次更新；比较双方仍使用同一窗口。
@@ -1438,6 +1469,31 @@ public final class MagneticLocalizer {
             }
         }
         committed = p
+    }
+
+    private func handOffCoastIfReady(hasFreshReading: Bool) {
+        guard let distance = coastDistanceCm, !stationaryFrozen else { return }
+        var returnedToCoverage = false
+        if coastReportCovered && hasFreshReading {
+            if let first = coastFreshAtCm, coastCoveredCm - first <= 2 * Self.coastReturnCm {
+                // 两次新读数之间至少走一个正常更新间隔；同一位置的高频采样不凑次数。
+                returnedToCoverage = coastCoveredCm >= Self.coastReturnCm
+                    && coastCoveredCm - first >= config.updateDistanceCm
+            } else {
+                coastFreshAtCm = coastCoveredCm
+            }
+        }
+        let exhausted = distance >= Self.coastTotalLimitCm
+        guard returnedToCoverage || coastOutsideRoomCm >= Self.coastOutsideRoomLimitCm || exhausted else { return }
+        // 覆盖只是恢复跟踪的许可，不是位置观测。保留本拍的惯导锚点；
+        // 不把续航窗口的读数带入下一拍，也不把交接记成磁重锚。
+        let sigma = coastSigmaCm
+        restartCoastObservationWindow()
+        clearInertialCoast()
+        coastEntryBlocked = exhausted
+        coastHandoffSigmaCm = sigma
+        lastCenter = committed
+        motionSinceUpdate = .zero
     }
 
     private var coastSigmaCm: Double { (coastDistanceCm ?? 0) * max(0.15, config.reportScaleSigma) }
@@ -1938,6 +1994,10 @@ public final class MagneticLocalizer {
         if coastDistanceCm != nil {
             confirmCoastReanchor()
             return
+        }
+        if coastHandoffSigmaCm != nil {
+            guard magneticWindowHasFreshEvidence, lastMappedWeight > 0 else { return }
+            coastHandoffSigmaCm = nil
         }
         if usesSequenceHandoff && sequenceHandoffAvailable && !convergenceBlocked && !magOnlyColdStartSuppressed {
             offerSequenceParticles()
@@ -2728,7 +2788,7 @@ public final class MagneticLocalizer {
         let c = cluster(from: seed, refine: !config.sustainedClusterEvidence || seed == nil)
         let coast = coastDistanceCm
         let p: Point2
-        if coast != nil {
+        if coast != nil || coastHandoffSigmaCm != nil {
             p = committed ?? c.center
         } else if let w = activeWallMotionMap, let seed,
                   !wallMotionIsClear(w, from: lastTrackedPosition ?? seed, to: c.center) {
@@ -2751,7 +2811,7 @@ public final class MagneticLocalizer {
             unc = max(unc, config.lostUncertaintyCm)
         }
         var e = MagneticEstimate(position: p,
-                                 uncertaintyCm: max(unc, coastSigmaCm),
+                                 uncertaintyCm: max(unc, coastSigmaCm, coastHandoffSigmaCm ?? 0),
                                  confidence: conf, effectiveRatio: lastEffectiveRatio, updates: updateCount, converged: hasConverged)
         e.inertialCoasting = coast != nil
         e.wallMotionConstrained = activeWallMotionMap != nil

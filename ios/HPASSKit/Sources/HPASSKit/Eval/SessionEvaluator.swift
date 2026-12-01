@@ -234,6 +234,7 @@ public enum SessionEvaluator {
         public var forcedReset = false
         /// Motion tick's actual correction branch, not a reason carried over from a cached estimate.
         public var positionChange: MagneticPositionChange? = nil
+        public var inertialCoasting = false
         public var sequenceCandidates: [Point2] = []
         public var sequenceHandoff = false
         public var sequenceEndpointCount = 0
@@ -540,6 +541,7 @@ public enum SessionEvaluator {
                                 roomId: e?.roomId, roomMass: e?.roomMass ?? 0,
                                 carryMode: fusion?.carryMode ?? .unknown, frozen: sh.localizer.stationaryFrozen, odometry: odometry)
             tp.positionChange = positionChange
+            tp.inertialCoasting = e?.inertialCoasting ?? false
             tp.confidence = e?.confidence
             tp.sequenceCandidates = sh.localizer.sequenceDiagnostics()
             tp.sequenceHandoff = sh.localizer.sequenceHandoffOccurred
