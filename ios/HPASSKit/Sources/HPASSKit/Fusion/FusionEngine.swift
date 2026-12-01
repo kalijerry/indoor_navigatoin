@@ -166,6 +166,7 @@ public final class FusionEngine {
     private var useStrideAverage = false
     /// 最近 3 s 的姿态航向（rad）；摆臂 / 口袋模式按一个步幅周期做圆平均。
     private var headingHist: [(t: Int64, th: Double)] = []
+    private var pdrHeading = TurnAwarePDRHeading()
     /// 携带模式事件回调（`MagneticLocalizer.apply(_:)` 直接吃）。在引擎的串行队列上同步调用。
     public var onCarryEvent: ((CarryMotionEvent) -> Void)?
     /// 最近的携带模式事件（诊断 / 测试）。
@@ -248,6 +249,7 @@ public final class FusionEngine {
             attitude.setHeading(h)
             ekf.setHeading(h, sigmaRad: FusionEngine.initHeadSigmaHint)
             headingHist.removeAll()
+            pdrHeading = TurnAwarePDRHeading()
             attitudeRef = attitude.theta
             headingSeeded = true
         }
@@ -267,6 +269,7 @@ public final class FusionEngine {
         attitude.setHeading(hh)
         ekf.setHeading(hh, sigmaRad: FusionEngine.initHeadSigmaHint)
         headingHist.removeAll()
+        pdrHeading = TurnAwarePDRHeading()
         attitudeRef = attitude.theta
         headingSeeded = true
     }
@@ -340,8 +343,10 @@ public final class FusionEngine {
 
         // --- 携带模式（可选）---
         if motionOn {
-            headingHist.append((s.tMs, attitude.theta))
-            while let f = headingHist.first, s.tMs - f.t > FusionEngine.headingHistoryMs { headingHist.removeFirst() }
+            if !config.turnAwarePDR {
+                headingHist.append((s.tMs, attitude.theta))
+                while let f = headingHist.first, s.tMs - f.t > FusionEngine.headingHistoryMs { headingHist.removeFirst() }
+            }
             if config.motion.internalClassifier {
                 classifier.thresholds = config.motion.thresholds
                 let st = classifier.process(s, useSampleGravity: config.motion.useSampleGravity)
@@ -363,6 +368,11 @@ public final class FusionEngine {
 
         guard isInitialized else { return nil }
 
+        if config.turnAwarePDR && dt > 0 {
+            pdrHeading.update(theta: attitude.theta, yawRate: attitude.omegaUp, dt: dt,
+                              strideS: motionOn && useStrideAverage ? stepPeriodS : nil)
+        }
+
         if !headingSeeded {
             // 位置先到、航向靠磁罗盘自动初始化的情况
             ekf.setHeading(attitude.theta, sigmaRad: FusionEngine.initHeadSigmaAuto)
@@ -371,7 +381,12 @@ public final class FusionEngine {
         }
 
         // --- 步间内插（要求 7）：两步之间按上一步的步长/步频匀速推进，输出不冻结 ---
-        if dt > 0 { interpolate(dt: dt, tMs: s.tMs) }
+        if dt > 0 {
+            // Legacy only synchronizes at a confirmed step or output tick. Most of the stride
+            // may already have been integrated by then, so changing just the step event is late.
+            if config.turnAwarePDR { syncHeading() }
+            interpolate(dt: dt, tMs: s.tMs)
+        }
 
         // --- 检出脚步 → EKF 步进推算 ---
         if var e = event, abs(config.stepLengthScale - 1) > 1e-9 {
@@ -501,14 +516,16 @@ public final class FusionEngine {
         stepHeadSigmaCurrent = FusionEngine.stepHeadSigma
         useStrideAverage = false
         headingHist.removeAll()
+        pdrHeading = TurnAwarePDRHeading()
         carryEvents.removeAll()
         stepper.weinbergK = CarryMotionTable.fallback.stepLengthK
     }
 
     // MARK: - 内部
 
-    /// 推步用的航向：摆臂 / 口袋模式是一个步幅周期（两步）的圆平均，其余是姿态滤波的瞬时航向。
+    /// 推步用的航向：小地图实时档用连续滤波；旧档摆臂 / 口袋用两步圆平均，其余用瞬时姿态。
     private func headingSource() -> Double {
+        if config.turnAwarePDR { return pdrHeading.angle ?? attitude.theta }
         guard useStrideAverage, let last = headingHist.last else { return attitude.theta }
         let win = Int64(FusionMath.clamp(2 * stepPeriodS, 0.6, 2.4) * 1000)
         var s = 0.0, c = 0.0
@@ -565,7 +582,7 @@ public final class FusionEngine {
         if want != useStrideAverage {
             useStrideAverage = want
             // 换航向来源：参考点跟着换，不然瞬时值和平均值的差会被当成一次转向
-            attitudeRef = headingSource()
+            if !config.turnAwarePDR { attitudeRef = headingSource() }
         }
     }
 
@@ -631,5 +648,29 @@ public final class FusionEngine {
         ekf.x += adv * sin(ekf.th)
         ekf.y += adv * cos(ekf.th)
         carriedM += adv
+    }
+}
+
+/// One causal circular state: changing carry mode changes its gain, never its reference angle.
+/// Use signed versus absolute gyro rate to distinguish coherent rotation from alternating sway.
+struct TurnAwarePDRHeading {
+    private(set) var angle: Double?
+    private var signedRate = 0.0
+    private var absoluteRate = 0.0
+
+    mutating func update(theta: Double, yawRate: Double, dt: Double, strideS: Double?) {
+        let rate = yawRate.isFinite ? yawRate : 0
+        let gain = FusionMath.lpfAlpha(dt: dt, tau: 0.12)
+        signedRate += gain * (rate - signedRate)
+        absoluteRate += gain * (abs(rate) - absoluteRate)
+        // ≈45°/s after smoothing. A phone-only rotation can still trigger this; it is not
+        // sufficient evidence to move particles or choose a corridor direction.
+        let turning = abs(signedRate) >= .pi / 4 && abs(signedRate) >= 0.8 * absoluteRate
+        let tau = turning ? 0.06 : (strideS ?? 0.06)
+        let previous = angle ?? theta
+        // Bound the catch-up after a gain change. A carry label alone cannot snap the course.
+        let correction = FusionMath.wrapPi(theta - previous) * FusionMath.lpfAlpha(dt: dt, tau: tau)
+        let limit = (abs(rate) + .pi / 2) * dt
+        angle = FusionMath.wrapTwoPi(previous + FusionMath.clamp(correction, -limit, limit))
     }
 }

@@ -832,7 +832,7 @@ final class MagneticEngine: ObservableObject {
                                  headingRad: relative ? (heading ?? 0) : heading,
                                  compass: !relative && (compass ?? useCompassHeading), stepLengthScale: stepScale,
                                  declinationDeg: declinationDeg ?? store.declinationDeg,
-                                 carryMotion: Self.carryMotionEnabled)
+                                 carryMotion: Self.carryMotionEnabled, mapAreaM2: relative ? Self.mapAreaM2 : nil)
     }
 
     private func makeLocalizer(field: MagneticFieldMap, start: Point2?, headingUnknown: Bool = false,
