@@ -1,18 +1,16 @@
 import Foundation
 
 /// A weak spatial prior on the *open* side of the final navigation raster.
-/// Compute once per geometry, so prediction only looks up the two endpoint cells.
+/// Cache the radial potential once per geometry; zero outside the clearance band.
 struct WallClearancePrior {
-    private let cols: Int
-    private let rows: Int
-    private let cellCm: Double
+    private let map: WalkableMap
+    private let bandCm: Double
     private let values: [Float]
 
     init(_ map: WalkableMap) {
-        cols = map.cols
-        rows = map.rows
-        cellCm = map.cellCm
+        self.map = map
         let band = min(50, 2 * map.cellCm)
+        bandCm = band
         // Distance from an open cell centre to the nearest point of a blocked
         // cell (including diagonal corners), not the distance between centres.
         var offsets: [(dx: Int, dy: Int, value: Float)] = []
@@ -39,10 +37,30 @@ struct WallClearancePrior {
         values = grid
     }
 
-    func logValue(at p: Point2) -> Double {
-        let x = p.x / cellCm, y = p.y / cellCm
-        guard x >= 0, x < Double(cols), y >= 0, y < Double(rows) else { return 0 }
-        return Double(values[Int(y) * cols + Int(x)])
+    private func index(at p: Point2) -> Int? {
+        let x = p.x / map.cellCm, y = p.y / map.cellCm
+        guard x >= 0, x < Double(map.cols), y >= 0, y < Double(map.rows) else { return nil }
+        return Int(y) * map.cols + Int(x)
+    }
+
+    func logChange(from a: Point2, to b: Point2, along course: Point2?) -> Double {
+        let i = index(at: a), j = index(at: b)
+        guard i != j else { return 0 }
+        let start = i.map { Double(values[$0]) } ?? 0
+        let end = j.map { Double(values[$0]) } ?? 0
+        guard let course, start != 0 || end != 0 else { return end - start }
+        let length = course.length
+        guard length > 0 else { return 0 }
+        let span = course * (bandCm / length)
+        func onCourse(_ value: Double, _ index: Int?) -> Double {
+            guard value != 0, let k = index else { return 0 }
+            let center = Point2((Double(k % map.cols) + 0.5) * map.cellCm,
+                                (Double(k / map.cols) + 0.5) * map.cellCm)
+            // Test both directions on the intended stride axis: reversing a step
+            // refunds entry. A parallel wall beside a clear lane is not evidence.
+            return map.isRouteSegmentClear(from: center - span, to: center + span) ? 0 : value
+        }
+        return onCourse(end, j) - onCourse(start, i)
     }
 }
 
@@ -146,7 +164,53 @@ struct WallMotionFaces {
     }
 }
 
+/// A legal, unslid particle stride near the anchor and its weight *before* collision scoring.
+struct WallLaneStride {
+    let origin: Point2
+    let motion: Point2
+    let mass: Double
+}
+
 extension WalkableMap {
+    /// A successful stride beside a wall end is not necessarily legal from the
+    /// reported anchor. Move toward its supported lane first; don't cut the corner.
+    func supportedWallLaneStep(from anchor: Point2, reportedAt last: Point2, intended: Point2,
+                               tangent: Point2, dist: Double, strides: [WallLaneStride],
+                               minMass: Double) -> Point2? {
+        let length = intended.length
+        guard !strides.isEmpty, dist > 0, length >= 1,
+              let rooms, rooms.hasExplicitUnits, let room = rooms.roomIndex(at: anchor),
+              rooms.roomIndex(at: last) == room else { return nil }
+        let course = intended * (1 / length)
+        var mass = [0.0, 0.0], offsetSum = [0.0, 0.0]
+        for stride in strides {
+            let offset = (stride.origin - anchor).dot(tangent)
+            let end = stride.origin + stride.motion
+            let forward = (end - anchor).dot(course)
+            // A particle lagging behind the anchor may have taken a legal step
+            // without getting past the obstruction. That is not a vote for its lane.
+            guard abs(offset) >= 0.5 * cellCm, stride.motion.dot(course) >= 0.5 * dist, forward > 0,
+                  forward >= length || !wallMotionIsClear(from: anchor, to: anchor + course * forward),
+                  rooms.roomIndex(at: stride.origin) == room,
+                  rooms.roomIndex(at: end) == room,
+                  wallMotionIsClear(from: anchor, to: stride.origin) else { continue }
+            let side = offset < 0 ? 0 : 1
+            mass[side] += stride.mass
+            offsetSum[side] += stride.mass * offset
+        }
+        let side = mass[0] > mass[1] ? 0 : 1
+        guard mass[side] > 0, mass[side] >= minMass, mass[side] >= 2 * mass[1 - side] else { return nil }
+        let offset = offsetSum[side] / mass[side]
+        let lane = anchor + tangent * offset
+        let ahead = lane + course * max(75, length)
+        let step = anchor + tangent * min(dist, max(-dist, offset))
+        guard rooms.roomIndex(at: lane) == room, rooms.roomIndex(at: ahead) == room,
+              rooms.roomIndex(at: step) == room, last.distance(to: step) <= dist + 1e-6,
+              wallMotionIsClear(from: anchor, to: lane), wallMotionIsClear(from: lane, to: ahead),
+              wallMotionIsClear(from: last, to: step) else { return nil }
+        return step
+    }
+
     /// One of twelve joint hypotheses in the contact frame. The offset is a
     /// same-room correction, not a step. Require at least a stride of clear path
     /// on the particle's own perturbed course (including its phone-to-walk offset).
