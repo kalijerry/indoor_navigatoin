@@ -102,6 +102,7 @@ public extension MagneticConfig {
         }
         c.wallTangentMotion = odometry == .pdr && c.compassFreeHeading
         c.wallCornerRecovery = c.wallTangentMotion
+        c.wallFlankProposals = c.wallTangentMotion
         // 混合偏移：没定到按起伏找，定到后估出整体偏移再按绝对值比（每次读数的整体水平会差 10～16 µT）
         c.hybridOffset = true
         // 以垂直分量 Bz 为主：人掉头时手机偏置的估计误差会让 Bh 和 |B| 的误差反过来，Bz 不受影响
@@ -230,6 +231,7 @@ public extension MagneticConfig {
         c.compassFreeHeading = smallMap
         c.wallTangentMotion = smallMap && !visualOdometry
         c.wallCornerRecovery = c.wallTangentMotion
+        c.wallFlankProposals = c.wallTangentMotion
         if smallMap {
             // PDR 冷启动从全图搜索到首锁后都用同一套 C1 似然，主滤波器与后台挑战者的证据可直接比较。
             c.correlatedLikelihood = visualOdometry ? nil : .exploratory

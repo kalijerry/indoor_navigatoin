@@ -145,6 +145,8 @@ public struct MagneticConfig {
     public var wallTangentMotion = false
     /// 小场地 PDR：迎面卡在墙角时，允许一次同侧、有前向净空的局部重锚。
     public var wallCornerRecovery = false
+    /// Repeated head-on contact: test nearby pose/heading hypotheses without moving the report.
+    public var wallFlankProposals = false
     /// 小场地计步冷启动定到后，整团撞墙时先在当前位置重试运动假设。
     var wallStallRecovery = false
     /// 房间约束（办公室地图，可走区域要用 `WalkableMap(roomsOf:)` / `WalkableMap(units:doors:walls:obstacles:)` 建，带 `rooms`）：
@@ -1648,6 +1650,7 @@ public final class MagneticLocalizer {
     private var reportedHeadOnCourse: Point2?
     private var reportedHeadOnCm = 0.0
     private var reportedHeadOnUpdates = 0
+    private var triedWallFlanks = false
     private struct WallProbe {
         let startedAtCm: Double
         let origin: Point2
@@ -1690,7 +1693,8 @@ public final class MagneticLocalizer {
                 if clear { committed = p }
                 wallAnchorBlockedThisStep = nearStopped || !clear
                 localGrazingBlock = slide.contact.approach == .grazing
-                if wallAnchorBlockedThisStep, config.wallCornerRecovery, slide.contact.obstacle == .wall,
+                if wallAnchorBlockedThisStep, config.wallCornerRecovery || config.wallFlankProposals,
+                   slide.contact.obstacle == .wall,
                    slide.contact.approach == .headOn, let tangent = slide.contact.tangent,
                    let intended = wallAnchorCourse {
                     wallHeadOnThisStep = (intended * (1 / intended.length), tangent)
@@ -1735,7 +1739,7 @@ public final class MagneticLocalizer {
             reportedHeadOnUpdates = 0
         }
         if reportedStallCm >= 150, let c = committed, field.contains(c), w.isWalkable(c) {
-            if reportedHeadOnCm >= 150, reportedHeadOnUpdates >= 2, let hit = wallHeadOnThisStep {
+            if config.wallCornerRecovery, reportedHeadOnCm >= 150, reportedHeadOnUpdates >= 2, let hit = wallHeadOnThisStep {
                 let forward = hit.course * 150
                 // Reanchor along the wall face, not through the corner.
                 // The next PDR updates (not this correction) advance along the clear lane.
@@ -1834,12 +1838,16 @@ public final class MagneticLocalizer {
             bias[i] = bias[donor]; scale[i] = scale[donor]
             if i < walkingOffsets.count { walkingOffsets[i] = walkingOffsets[donor] }
             logw[i] = -log(Double(xs.count))
-            forgetResidual(at: i)
-            if i < ema0.count { ema0[i] = .nan; ema1[i] = .nan; ema2[i] = .nan }
-            if i < off0.count { off0[i] = .nan; off1[i] = .nan; off2[i] = .nan }
+            forgetWallProbeHistory(at: i)
         }
         wallProbe = WallProbe(startedAtCm: pathSinceResetCm, origin: c, alternate: alternate)
         lowStreak = 0
+    }
+
+    private func forgetWallProbeHistory(at i: Int) {
+        forgetResidual(at: i)
+        if i < ema0.count { ema0[i] = .nan; ema1[i] = .nan; ema2[i] = .nan }
+        if i < off0.count { off0[i] = .nan; off1[i] = .nan; off2[i] = .nan }
     }
 
     // Use the change in *magnetic* evidence on each side, not the weight increase
@@ -1895,6 +1903,7 @@ public final class MagneticLocalizer {
         reportedHeadOnCourse = nil
         reportedHeadOnCm = 0
         reportedHeadOnUpdates = 0
+        triedWallFlanks = false
         wallProbe = nil
     }
 
@@ -2000,6 +2009,10 @@ public final class MagneticLocalizer {
         var diagnostic = countWallHits && wallMotion != nil ? WallMotionDiagnostic() : nil
         var diagnosticPrior = -1.0
         let anchor = wallMotion == nil ? nil : committed
+        // The report has failed to advance for a step. Only retry particles which
+        // now hit a wall head-on again, with a course consistent with that contact.
+        let flankCourse = config.wallFlankProposals && monitorWall && wallMotion != nil && wallProbe == nil
+            && reportedHeadOnCm >= 50 && !triedWallFlanks ? reportedHeadOnCourse : nil
         for i in 0..<xs.count {
             let prior = weighGeometry ? exp(logw[i] - priorMax) : 0
             var blocked = false
@@ -2049,6 +2062,7 @@ public final class MagneticLocalizer {
                 logw[i] -= 2           // 撞墙：扣分
             }
             var np = Point2(nx, ny)
+            var flankPoint: Point2?
             if let w = wallMotion {
                 if hitBounds || !w.wallMotionIsClear(from: old, to: np) {
                     hitGeometry = true
@@ -2071,6 +2085,20 @@ public final class MagneticLocalizer {
                         np = old
                         blocked = true
                         logw[i] += config.blockedPenalty + (roomCrossing ? config.roomCrossingPenalty : 0)
+                        if let course = flankCourse, i.isMultiple(of: 5), !hitBounds, nearAnchor,
+                           slide.contact.obstacle == .wall, slide.contact.approach == .headOn,
+                           let tangent = slide.contact.tangent, let anchor,
+                           intended.dot(course) >= cos(Double.pi / 6) * intended.length {
+                            triedWallFlanks = true
+                            if countWallHits { diagnostic?.lateralAttempted = true }
+                            if let proposal = w.wallFlankProposal(from: old, anchor: anchor, tangent: tangent,
+                                                                  intended: intended, sample: i / 5),
+                               field.contains(proposal.point) {
+                                flankPoint = proposal.point
+                                bias[i] += proposal.turn
+                                forgetWallProbeHistory(at: i)
+                            }
+                        }
                     }
                 }
             } else if let w = walkable {
@@ -2109,8 +2137,11 @@ public final class MagneticLocalizer {
             if countWallHits && (hitBounds || hitGeometry) { wallHits += 1 }
             let w = exp(logw[i])
             mx += (np.x - old.x) * w; my += (np.y - old.y) * w; mw += w
-            xs[i] = np.x
-            ys[i] = np.y
+            // The sideways offset is a pose hypothesis, not measured PDR. Keep the
+            // blocked-step penalty and zero motion above; ordinary PF updates select it.
+            let posterior = flankPoint ?? np
+            xs[i] = posterior.x
+            ys[i] = posterior.y
         }
         meanMotion = mw > 0 ? Point2(mx / mw, my / mw) : delta
         let course = courseMass > 0 ? courseSum * (1 / courseMass) : .zero
@@ -2854,6 +2885,7 @@ public final class MagneticLocalizer {
         c.wallStallRecovery = false
         c.wallTangentMotion = false
         c.wallCornerRecovery = false
+        c.wallFlankProposals = false
         c.sustainedClusterEvidence = false     // 保持 #100 后台挑战者自己的搜索、竞争和纠错门不变
         if let n = config.coldChallengerParticleCount { c.coldStartParticleCount = n }
         challengerSeed &+= 0x9E37_79B9_7F4A_7C15

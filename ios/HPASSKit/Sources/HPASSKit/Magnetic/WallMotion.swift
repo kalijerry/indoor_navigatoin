@@ -101,6 +101,25 @@ struct WallMotionFaces {
 }
 
 extension WalkableMap {
+    /// One of twelve joint hypotheses in the contact frame. The offset is a
+    /// same-room correction, not a step. Require at least a stride of clear path
+    /// on the particle's own perturbed course (including its phone-to-walk offset).
+    func wallFlankProposal(from origin: Point2, anchor: Point2, tangent: Point2,
+                           intended: Point2, sample: Int) -> (point: Point2, turn: Double)? {
+        let shift = (sample / 2).isMultiple(of: 2) ? 50.0 : 100.0
+        let sign = sample.isMultiple(of: 2) ? 1.0 : -1.0
+        let turn = Double((sample / 4) % 3 - 1) * (Double.pi / 9)
+        let point = origin + tangent * (sign * shift)
+        let heading = atan2(intended.y, intended.x) + turn
+        let ahead = point + Point2(cos(heading), sin(heading)) * max(75, intended.length)
+        guard point.distance(to: anchor) <= 100.000001, let rooms,
+              let room = rooms.roomIndex(at: anchor), rooms.roomIndex(at: origin) == room,
+              rooms.roomIndex(at: point) == room, wallMotionIsClear(from: origin, to: point),
+              wallMotionIsClear(from: anchor, to: point), wallMotionIsClear(from: point, to: ahead)
+        else { return nil }
+        return (point, turn)
+    }
+
     /// Strict supercover and actual doors, including when the raster has an implicit unit boundary.
     func wallMotionIsClear(from a: Point2, to b: Point2) -> Bool {
         isRouteSegmentClear(from: a, to: b) && !(rooms?.routeCrossesWithoutDoor(from: a, to: b) ?? false)

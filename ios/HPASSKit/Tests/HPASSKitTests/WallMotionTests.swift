@@ -99,6 +99,62 @@ final class WallMotionTests: XCTestCase {
         XCTAssertEqual(l.lostCount, 0)
     }
 
+    func testRepeatedHeadOnContactOffersFlanksButOnlyEvidenceMovesTheReport() {
+        // Both ends of this wall have space. There is no unique geometry-only sidestep.
+        let walk = motion(wall: MapRect(center: center, width: 50, thickness: 10, rotationDeg: 90))
+        let start = Point2(785, 418), delta = Point2(-50, 0)
+        let observed = MagneticFeature(total: 90, vertical: -72, horizontal: 60)
+        for enabled in [false, true] {
+            let l = localizer(walk, at: start, oppositeFeature: observed, cornerRecovery: true)
+            l.config.wallFlankProposals = enabled
+            l.config.resampleThreshold = 0  // Inspect the proposals, not their resampled offspring.
+            for contact in 1...2 {
+                let e = l.step(delta: delta, feature: nil)
+                XCTAssertEqual(e.position, start)
+                XCTAssertTrue(e.converged)
+                XCTAssertFalse(e.wallProbeActive)  // Existing 1.5 m recovery hasn't fired.
+                XCTAssertNil(e.positionChange)
+                let biases = l.headingBiasesForTesting()
+                if enabled && contact == 2 {
+                    XCTAssertTrue(biases.contains { $0 < -0.3 })
+                    XCTAssertTrue(biases.contains { $0 > 0.3 })
+                    XCTAssertLessThanOrEqual(biases.filter { $0 != 0 }.count, biases.count / 5)
+                } else {
+                    XCTAssertTrue(biases.allSatisfy { $0 == 0 })
+                }
+            }
+            // A fresh reading matches only the lower-y flank. The pending distance
+            // window can now select it; the following PDR step must clear the wall.
+            let fix = l.step(delta: .zero, feature: observed)
+            let next = l.step(delta: delta, feature: nil)
+            XCTAssertTrue(fix.converged && next.converged)
+            XCTAssertTrue(walk.wallMotionIsClear(from: start, to: fix.position))
+            XCTAssertTrue(walk.wallMotionIsClear(from: fix.position, to: next.position))
+            if enabled {
+                XCTAssertLessThan(fix.position.y, 350)
+                XCTAssertLessThan(next.position.x, fix.position.x - 40)
+            } else {
+                XCTAssertEqual(fix.position.distance(to: start), 0, accuracy: 1e-7)
+                XCTAssertEqual(next.position.distance(to: start), 0, accuracy: 1e-7)
+            }
+        }
+    }
+
+    func testFlankProposalsCannotCrossASolidWallOrOverrideAnExternalPrior() {
+        let start = Point2(785, 418), delta = Point2(-50, 0)
+        for (width, external) in [(650.0, false), (50.0, true)] {
+            let walk = motion(wall: MapRect(center: center, width: width, thickness: 10, rotationDeg: 90))
+            let l = localizer(walk, at: start)
+            l.config.wallFlankProposals = true
+            if external { l.applyPositionPrior(start, sigmaCm: 50, weight: 1) }
+            for _ in 0..<2 {
+                XCTAssertEqual(l.step(delta: delta, feature: nil).position, start)
+            }
+            XCTAssertTrue(l.headingBiasesForTesting().allSatisfy { $0 == 0 })
+            XCTAssertEqual(l.particleMean.distance(to: start), 0, accuracy: 1e-7)
+        }
+    }
+
     func testHeadOnCornerRecoveryShiftsOnTheSameSideThenResumesForward() {
         // A return leg has the right course but is offset into the wall end.
         let wall = MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0)
@@ -275,6 +331,14 @@ final class WallMotionTests: XCTestCase {
     }
 
     func testFlagOnlyOnSmallMapPDRProfiles() {
+        XCTAssertFalse(MagneticConfig().wallFlankProposals)
+        for area in [250.0, 4000.0] {
+            for mode in [OdometrySource.pdr, .vio] {
+                let expected = area == 250 && mode == .pdr
+                XCTAssertEqual(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).wallFlankProposals, expected)
+                XCTAssertEqual(MagneticConfig.liveColdStart(visualOdometry: mode == .vio, mapAreaM2: area).wallFlankProposals, expected)
+            }
+        }
         XCTAssertFalse(MagneticConfig().wallTangentMotion)
         XCTAssertFalse(MagneticConfig().wallCornerRecovery)
         XCTAssertTrue(MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 250).wallCornerRecovery)
