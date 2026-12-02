@@ -149,6 +149,8 @@ public struct MagneticConfig {
     public var wallFlankProposals = false
     /// Gently favour interior clearance on legal moves during small-map PDR tracking.
     public var wallClearancePrior = false
+    /// Only score clearance where a blocked raster cell lies on the particle's stride axis.
+    public var courseGatedWallClearance = false
     /// 小场地计步冷启动定到后，整团撞墙时先在当前位置重试运动假设。
     var wallStallRecovery = false
     /// 房间约束（办公室地图，可走区域要用 `WalkableMap(roomsOf:)` / `WalkableMap(units:doors:walls:obstacles:)` 建，带 `rooms`）：
@@ -2145,9 +2147,8 @@ public final class MagneticLocalizer {
             }
             if countWallHits && (hitBounds || hitGeometry) { wallHits += 1 }
             if let prior = clearance, np != old {
-                // A position preference, not independent evidence at every IMU tick.
-                // Walking parallel at fixed clearance costs nothing; leaving refunds entry.
-                logw[i] += prior.logValue(at: np) - prior.logValue(at: old)
+                // Use intended PDR, not the direction of proposal jitter or a collision slide.
+                logw[i] += prior.logChange(from: old, to: np, along: config.courseGatedWallClearance ? intended : nil)
             }
             let w = exp(logw[i])
             mx += (np.x - old.x) * w; my += (np.y - old.y) * w; mw += w

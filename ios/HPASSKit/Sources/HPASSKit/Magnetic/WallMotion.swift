@@ -1,18 +1,16 @@
 import Foundation
 
 /// A weak spatial prior on the *open* side of the final navigation raster.
-/// Compute once per geometry, so prediction only looks up the two endpoint cells.
+/// Cache the radial potential once per geometry; zero outside the clearance band.
 struct WallClearancePrior {
-    private let cols: Int
-    private let rows: Int
-    private let cellCm: Double
+    private let map: WalkableMap
+    private let bandCm: Double
     private let values: [Float]
 
     init(_ map: WalkableMap) {
-        cols = map.cols
-        rows = map.rows
-        cellCm = map.cellCm
+        self.map = map
         let band = min(50, 2 * map.cellCm)
+        bandCm = band
         // Distance from an open cell centre to the nearest point of a blocked
         // cell (including diagonal corners), not the distance between centres.
         var offsets: [(dx: Int, dy: Int, value: Float)] = []
@@ -39,10 +37,30 @@ struct WallClearancePrior {
         values = grid
     }
 
-    func logValue(at p: Point2) -> Double {
-        let x = p.x / cellCm, y = p.y / cellCm
-        guard x >= 0, x < Double(cols), y >= 0, y < Double(rows) else { return 0 }
-        return Double(values[Int(y) * cols + Int(x)])
+    private func index(at p: Point2) -> Int? {
+        let x = p.x / map.cellCm, y = p.y / map.cellCm
+        guard x >= 0, x < Double(map.cols), y >= 0, y < Double(map.rows) else { return nil }
+        return Int(y) * map.cols + Int(x)
+    }
+
+    func logChange(from a: Point2, to b: Point2, along course: Point2?) -> Double {
+        let i = index(at: a), j = index(at: b)
+        guard i != j else { return 0 }
+        let start = i.map { Double(values[$0]) } ?? 0
+        let end = j.map { Double(values[$0]) } ?? 0
+        guard let course, start != 0 || end != 0 else { return end - start }
+        let length = course.length
+        guard length > 0 else { return 0 }
+        let span = course * (bandCm / length)
+        func onCourse(_ value: Double, _ index: Int?) -> Double {
+            guard value != 0, let k = index else { return 0 }
+            let center = Point2((Double(k % map.cols) + 0.5) * map.cellCm,
+                                (Double(k / map.cols) + 0.5) * map.cellCm)
+            // Test both directions on the intended stride axis: reversing a step
+            // refunds entry. A parallel wall beside a clear lane is not evidence.
+            return map.isRouteSegmentClear(from: center - span, to: center + span) ? 0 : value
+        }
+        return onCourse(end, j) - onCourse(start, i)
     }
 }
 

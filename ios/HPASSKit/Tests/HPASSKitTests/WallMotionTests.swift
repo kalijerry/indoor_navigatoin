@@ -201,8 +201,9 @@ final class WallMotionTests: XCTestCase {
     func testClearanceCanKeepTheReportedAnchorInTheContinuingLane() {
         let walk = motion(wall: MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0))
         let uniform = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
-        for enabled in [false, true] {
+        for (enabled, gated) in [(false, true), (true, false), (true, true)] {
             let l = twoLaneTracker(walk, enabled: enabled)
+            l.config.courseGatedWallClearance = gated
             let first = l.step(delta: Point2(0, -70), feature: uniform)
             let next = l.step(delta: Point2(0, -60), feature: nil)
             XCTAssertTrue(first.converged && next.converged)
@@ -218,10 +219,27 @@ final class WallMotionTests: XCTestCase {
         }
     }
 
+    func testCourseGateLeavesBothWalkableParallelLanesAtEqualOdds() {
+        let walk = motion(wall: MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0))
+        for gated in [false, true] {
+            let l = localizer(walk, at: Point2(387.5, 487.5))
+            l.config.wallClearancePrior = true
+            l.config.courseGatedWallClearance = gated
+            l.config.resampleThreshold = 0
+            l.setParticleCloudForTesting { Point2(387.5, $0.isMultiple(of: 2) ? 437.5 : 537.5) }
+            // Only the lower-y lane enters the radial band as it passes the wall
+            // end. Both lanes have unobstructed forward travel.
+            l.step(delta: Point2(200, 0), feature: nil)
+            let odds = gated ? 1.0 : exp(-0.75 * log(2.0))
+            XCTAssertEqual(l.particleMean.y, (odds * 437.5 + 537.5) / (1 + odds), accuracy: 0.001)
+        }
+    }
+
     func testClearanceDoesNotCompoundWithTickRateOrPersistAfterLeavingBand() {
         let walk = motion(wall: MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0))
-        for ticks in [1, 7] {
+        for (ticks, gated) in [(1, false), (7, false), (1, true), (7, true)] {
             let l = twoLaneTracker(walk, enabled: true)
+            l.config.courseGatedWallClearance = gated
             for _ in 0..<ticks { l.step(delta: Point2(0, -70 / Double(ticks)), feature: nil) }
             // Right lane ends 12.5 cm from the hard raster in a 50 cm band.
             let odds = exp(-0.75 * log(2.0))
@@ -406,6 +424,7 @@ final class WallMotionTests: XCTestCase {
     func testFlagOnlyOnSmallMapPDRProfiles() {
         XCTAssertFalse(MagneticConfig().wallFlankProposals)
         XCTAssertFalse(MagneticConfig().wallClearancePrior)
+        XCTAssertFalse(MagneticConfig().courseGatedWallClearance)
         for area in [250.0, 4000.0] {
             for mode in [OdometrySource.pdr, .vio] {
                 let expected = area == 250 && mode == .pdr
@@ -413,6 +432,8 @@ final class WallMotionTests: XCTestCase {
                 XCTAssertEqual(MagneticConfig.liveColdStart(visualOdometry: mode == .vio, mapAreaM2: area).wallFlankProposals, expected)
                 XCTAssertEqual(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).wallClearancePrior, expected)
                 XCTAssertEqual(MagneticConfig.liveColdStart(visualOdometry: mode == .vio, mapAreaM2: area).wallClearancePrior, expected)
+                XCTAssertEqual(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).courseGatedWallClearance, expected)
+                XCTAssertFalse(MagneticConfig.liveColdStart(visualOdometry: mode == .vio, mapAreaM2: area).courseGatedWallClearance)
             }
         }
         XCTAssertFalse(MagneticConfig().wallTangentMotion)
