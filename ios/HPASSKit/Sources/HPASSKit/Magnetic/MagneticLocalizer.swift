@@ -10,8 +10,23 @@ import Foundation
 // 冷启动：  没有起点时在可走区域均匀撒粒子，收敛后缩到较少的粒子数。
 
 public struct MagneticConfig {
-    /// Experimental two-component sequence likelihood. Nil keeps the existing magnetic model.
-    public var correlatedLikelihood: CorrelatedResidualModel.Parameters?
+    enum CorrelatedLikelihoodPolicy {
+        case fixed(CorrelatedResidualModel.Parameters?)
+        case pdrTracking
+    }
+    var correlatedLikelihoodPolicy: CorrelatedLikelihoodPolicy = .fixed(nil)
+
+    /// Resolved Bz/Bh likelihood. An explicit assignment (including nil for the legacy
+    /// model) overrides the profile and survives odometry changes.
+    public var correlatedLikelihood: CorrelatedResidualModel.Parameters? {
+        get {
+            switch correlatedLikelihoodPolicy {
+            case .fixed(let parameters): return parameters
+            case .pdrTracking: return trackingOdometry == .pdr ? .exploratory : nil
+            }
+        }
+        set { correlatedLikelihoodPolicy = .fixed(newValue) }
+    }
 
     /// 按场景调地磁权重（见 MagneticLocalizer.magneticWeight）：磁场图稀、走得还短、磁场平、和标签对不上时，
     /// 地磁似然打折，交给标签 / 通道 / 运动去定，免得地磁把位置带偏（公开数据集上「只用地磁比纯推算还差」）
@@ -130,6 +145,10 @@ public struct MagneticConfig {
     public var wallTangentMotion = false
     /// 小场地 PDR：迎面卡在墙角时，允许一次同侧、有前向净空的局部重锚。
     public var wallCornerRecovery = false
+    /// Repeated head-on contact: test nearby pose/heading hypotheses without moving the report.
+    public var wallFlankProposals = false
+    /// Gently favour interior clearance on legal moves during small-map PDR tracking.
+    public var wallClearancePrior = false
     /// 小场地计步冷启动定到后，整团撞墙时先在当前位置重试运动假设。
     var wallStallRecovery = false
     /// 房间约束（办公室地图，可走区域要用 `WalkableMap(roomsOf:)` / `WalkableMap(units:doors:walls:obstacles:)` 建，带 `rooms`）：
@@ -192,6 +211,9 @@ public struct MagneticConfig {
 
     /// 已收敛后地磁似然乘的权重（adaptiveMagWeight 打开时不用这个）。1 = 原有行为。
     public var convergedMagWeight: Double = 1
+    /// In stable PDR tracking, apply convergedMagWeight to C1 pose scores, not to the
+    /// per-particle Bz/Bh bias estimates. Search and carry-mode reacquisition use full evidence.
+    public var temperCorrelatedTracking = false
     /// 已收敛时，地磁似然再乘 g = clamp((有数据粒子的权重占比 − 0.5) / 0.4, 0, 1)：
     /// 粒子大多落在没采过磁场的格子上时，这一段完全靠推算，不让少数「有数据」的粒子把权重抢走。
     public var coverageGatedMagWeight = false
@@ -245,7 +267,8 @@ public struct MagneticConfig {
     // 只靠地磁冷启动定到之后，后台再跑一个从零开始的冷启动搜索（挑战者）。粒子滤波的权重是相对的：
     // 整团粒子都锁在错的地方时，归一化之后它照样「很有把握」，自己判不了丢；随机注入的零星新粒子在
     // 位置 × 航向 × 步长比例里几乎碰不到对的假设。挑战者也定到了、而且离主滤波器的位置远（两个不同的假设）时，
-    // 两边在接下来同一段观测上比证据（只比有地图数据粒子的地磁预测似然，不把运动扣分当成新观测），对数贝叶斯因子超过门限就换成挑战者的粒子；
+    // 两边在同一段观测上比证据（只比有地图数据粒子的地磁预测似然，不把运动扣分当成新观测），
+    // 达到换位门限就采用挑战者的粒子；小地图 PDR 的 C1 换位另需多个窗口支持（见 corroborateC1Challenger）。
     // 主滤波器先到门限、或比满一个窗口都没分出胜负，就留主滤波器（维持现状），挑战者从零重新搜。
     // 挑战者定到的位置离主滤波器很近 = 印证，也从零重新搜。用过外部位置先验（蓝牙 / 区域观测）或已知起点时不跑。
 
@@ -255,6 +278,8 @@ public struct MagneticConfig {
     public var coldChallengerWindowUpdates = 20
     /// 对数贝叶斯因子门限（任何一方领先这么多就判胜负）
     public var coldChallengerLogBayesFactor: Double = log(100)
+    /// C1 远端换位要由多个有新读数的窗口支持；扣掉最有利的一次，剩余证据仍须过原门限。
+    public var corroborateC1Challenger = false
     /// 挑战者定到的位置离主滤波器超过这么远（cm）才算另一个假设
     public var coldChallengerSeparationCm: Double = 500
     /// 挑战者搜索时的粒子数（nil = 同 `coldStartParticleCount`）
@@ -487,6 +512,7 @@ public final class MagneticLocalizer {
             }
             if oldValue.sustainedClusterEvidence != config.sustainedClusterEvidence { clearClusterEvidence() }
             if oldValue.correlatedLikelihood != config.correlatedLikelihood {
+                clearMagneticWindow() // Don't feed a partial old-model window into a fresh residual prior.
                 resetMagneticHistory()
                 normalize()
                 challenger = nil
@@ -501,6 +527,7 @@ public final class MagneticLocalizer {
 
     private var rng: MagRNG
     private var corridorHeadingMap: CorridorHeadingMap?
+    private var cachedWallClearance: WallClearancePrior?
     private var straightHeadingMotion = StraightHeadingMotion()
     // Eval-only diagnostics: unweighted proposal counts for the latest step's motion prediction.
     var captureWallHits = false
@@ -845,6 +872,7 @@ public final class MagneticLocalizer {
     public func replaceGeometry(walkable w: WalkableMap?, raycaster rc: ShelfRaycaster?) {
         clearClusterEvidence()
         walkable = w
+        cachedWallClearance = nil
         rebuildCorridorHeadingMap()
         unsurveyedCoastRooms = nil
         raycaster = rc
@@ -1014,8 +1042,7 @@ public final class MagneticLocalizer {
         carryMode = .unknown
         lostSuppressRemainingCm = 0
         challenger = nil
-        duelLogRatio = 0
-        duelUpdates = 0
+        duel = ChallengerDuel()
         lastLogEvidence = -.infinity
         lastMappedWeight = 0
         clearWallStall()
@@ -1361,6 +1388,7 @@ public final class MagneticLocalizer {
         // 冷启动时站着不动也要先做一次观测更新：把「全图任何地方」缩小到「磁场长这样的地方」，走起来才有的放矢
         let firstDue = coldStart && !firstUpdateDone && featureCount >= 3
         let due = travelledCm >= config.updateDistanceCm || firstDue
+        let mainWindowFresh = magneticWindowHasFreshEvidence  // 磁更新后窗口会清空
         if due && !magneticWindowHasFreshEvidence { clearClusterEvidence() }
         if due, config.lateralWeight > 0, raycaster != nil, latN > 0 {
             updateLateral()
@@ -1380,7 +1408,8 @@ public final class MagneticLocalizer {
         if due { clearLateral() }
         if config.coldChallenger || challenger != nil {
             runChallenger(delta: stationaryFrozen ? .zero : delta, feature: duelFeature, trust: trust,
-                          mainUpdated: updateCount != updatesBefore, walkingDirection: walkingDirection)
+                          mainUpdated: updateCount != updatesBefore, mainWindowFresh: mainWindowFresh,
+                          walkingDirection: walkingDirection)
         }
         handOffCoastIfReady(hasFreshReading: freshFeature != nil)
         var e = estimate()
@@ -1428,8 +1457,7 @@ public final class MagneticLocalizer {
         clearMagneticWindow()
         challenger?.clearMagneticWindow()
         coastConfirmUpdates = 0
-        duelLogRatio = 0
-        duelUpdates = 0
+        duel = ChallengerDuel()
     }
 
     private func coastSegmentIsClear(from a: Point2, to b: Point2) -> Bool {
@@ -1626,6 +1654,7 @@ public final class MagneticLocalizer {
     private var reportedHeadOnCourse: Point2?
     private var reportedHeadOnCm = 0.0
     private var reportedHeadOnUpdates = 0
+    private var triedWallFlanks = false
     private struct WallProbe {
         let startedAtCm: Double
         let origin: Point2
@@ -1668,7 +1697,8 @@ public final class MagneticLocalizer {
                 if clear { committed = p }
                 wallAnchorBlockedThisStep = nearStopped || !clear
                 localGrazingBlock = slide.contact.approach == .grazing
-                if wallAnchorBlockedThisStep, config.wallCornerRecovery, slide.contact.obstacle == .wall,
+                if wallAnchorBlockedThisStep, config.wallCornerRecovery || config.wallFlankProposals,
+                   slide.contact.obstacle == .wall,
                    slide.contact.approach == .headOn, let tangent = slide.contact.tangent,
                    let intended = wallAnchorCourse {
                     wallHeadOnThisStep = (intended * (1 / intended.length), tangent)
@@ -1713,7 +1743,7 @@ public final class MagneticLocalizer {
             reportedHeadOnUpdates = 0
         }
         if reportedStallCm >= 150, let c = committed, field.contains(c), w.isWalkable(c) {
-            if reportedHeadOnCm >= 150, reportedHeadOnUpdates >= 2, let hit = wallHeadOnThisStep {
+            if config.wallCornerRecovery, reportedHeadOnCm >= 150, reportedHeadOnUpdates >= 2, let hit = wallHeadOnThisStep {
                 let forward = hit.course * 150
                 // Reanchor along the wall face, not through the corner.
                 // The next PDR updates (not this correction) advance along the clear lane.
@@ -1812,12 +1842,16 @@ public final class MagneticLocalizer {
             bias[i] = bias[donor]; scale[i] = scale[donor]
             if i < walkingOffsets.count { walkingOffsets[i] = walkingOffsets[donor] }
             logw[i] = -log(Double(xs.count))
-            forgetResidual(at: i)
-            if i < ema0.count { ema0[i] = .nan; ema1[i] = .nan; ema2[i] = .nan }
-            if i < off0.count { off0[i] = .nan; off1[i] = .nan; off2[i] = .nan }
+            forgetWallProbeHistory(at: i)
         }
         wallProbe = WallProbe(startedAtCm: pathSinceResetCm, origin: c, alternate: alternate)
         lowStreak = 0
+    }
+
+    private func forgetWallProbeHistory(at i: Int) {
+        forgetResidual(at: i)
+        if i < ema0.count { ema0[i] = .nan; ema1[i] = .nan; ema2[i] = .nan }
+        if i < off0.count { off0[i] = .nan; off1[i] = .nan; off2[i] = .nan }
     }
 
     // Use the change in *magnetic* evidence on each side, not the weight increase
@@ -1873,6 +1907,7 @@ public final class MagneticLocalizer {
         reportedHeadOnCourse = nil
         reportedHeadOnCm = 0
         reportedHeadOnUpdates = 0
+        triedWallFlanks = false
         wallProbe = nil
     }
 
@@ -1970,6 +2005,11 @@ public final class MagneticLocalizer {
         let monitorWall = (config.wallStallRecovery || wallMotion != nil) && hasConverged && !externalPriorApplied && walkable != nil
             && coastDistanceCm == nil
         let weighGeometry = monitorWall || wallMotion != nil
+        var clearance: WallClearancePrior?
+        if config.wallClearancePrior, monitorWall, let w = wallMotion, w.rooms?.hasExplicitUnits == true {
+            if cachedWallClearance == nil { cachedWallClearance = WallClearancePrior(w) }
+            clearance = cachedWallClearance
+        }
         let priorMax = weighGeometry ? (logw.max() ?? 0) : 0
         var priorMass = 0.0, blockedMass = 0.0, obstructedMass = 0.0
         let countWallHits = captureWallHits
@@ -1978,6 +2018,10 @@ public final class MagneticLocalizer {
         var diagnostic = countWallHits && wallMotion != nil ? WallMotionDiagnostic() : nil
         var diagnosticPrior = -1.0
         let anchor = wallMotion == nil ? nil : committed
+        // The report has failed to advance for a step. Only retry particles which
+        // now hit a wall head-on again, with a course consistent with that contact.
+        let flankCourse = config.wallFlankProposals && monitorWall && wallMotion != nil && wallProbe == nil
+            && reportedHeadOnCm >= 50 && !triedWallFlanks ? reportedHeadOnCourse : nil
         for i in 0..<xs.count {
             let prior = weighGeometry ? exp(logw[i] - priorMax) : 0
             var blocked = false
@@ -2027,6 +2071,7 @@ public final class MagneticLocalizer {
                 logw[i] -= 2           // 撞墙：扣分
             }
             var np = Point2(nx, ny)
+            var flankPoint: Point2?
             if let w = wallMotion {
                 if hitBounds || !w.wallMotionIsClear(from: old, to: np) {
                     hitGeometry = true
@@ -2049,6 +2094,20 @@ public final class MagneticLocalizer {
                         np = old
                         blocked = true
                         logw[i] += config.blockedPenalty + (roomCrossing ? config.roomCrossingPenalty : 0)
+                        if let course = flankCourse, i.isMultiple(of: 5), !hitBounds, nearAnchor,
+                           slide.contact.obstacle == .wall, slide.contact.approach == .headOn,
+                           let tangent = slide.contact.tangent, let anchor,
+                           intended.dot(course) >= cos(Double.pi / 6) * intended.length {
+                            triedWallFlanks = true
+                            if countWallHits { diagnostic?.lateralAttempted = true }
+                            if let proposal = w.wallFlankProposal(from: old, anchor: anchor, tangent: tangent,
+                                                                  intended: intended, sample: i / 5),
+                               field.contains(proposal.point) {
+                                flankPoint = proposal.point
+                                bias[i] += proposal.turn
+                                forgetWallProbeHistory(at: i)
+                            }
+                        }
                     }
                 }
             } else if let w = walkable {
@@ -2085,10 +2144,18 @@ public final class MagneticLocalizer {
                 if hitBounds || hitGeometry { obstructedMass += prior }
             }
             if countWallHits && (hitBounds || hitGeometry) { wallHits += 1 }
+            if let prior = clearance, np != old {
+                // A position preference, not independent evidence at every IMU tick.
+                // Walking parallel at fixed clearance costs nothing; leaving refunds entry.
+                logw[i] += prior.logValue(at: np) - prior.logValue(at: old)
+            }
             let w = exp(logw[i])
             mx += (np.x - old.x) * w; my += (np.y - old.y) * w; mw += w
-            xs[i] = np.x
-            ys[i] = np.y
+            // The sideways offset is a pose hypothesis, not measured PDR. Keep the
+            // blocked-step penalty and zero motion above; ordinary PF updates select it.
+            let posterior = flankPoint ?? np
+            xs[i] = posterior.x
+            ys[i] = posterior.y
         }
         meanMotion = mw > 0 ? Point2(mx / mw, my / mw) : delta
         let course = courseMass > 0 ? courseSum * (1 / courseMass) : .zero
@@ -2241,6 +2308,8 @@ public final class MagneticLocalizer {
         guard f.vertical.isFinite, f.horizontal.isFinite,
               let initialScore = parameters.expectedInitialLogDensity(trust: trust) else { return }
         predictResiduals(parameters)
+        let poseWeight = config.temperCorrelatedTracking && config.trackingOdometry == .pdr
+            && hasConverged && !lostSuppressed ? min(max(config.convergedMagWeight, 0), 1) : 1
         var scores = [Double?](repeating: nil, count: xs.count)
         var maxPrior = -Double.infinity, maxPosterior = -Double.infinity
         for i in xs.indices {
@@ -2251,13 +2320,15 @@ public final class MagneticLocalizer {
                   let h = pair.horizontal.observe(residual: f.horizontal - cell.mean.horizontal,
                         cellSigmaUT: cell.sigma.horizontal, parameters: parameters, trust: trust) else { continue }
             residuals[i] = pair
-            scores[i] = v + h
+            let score = (v + h) * poseWeight
+            scores[i] = score
             maxPrior = max(maxPrior, logw[i])
-            maxPosterior = max(maxPosterior, logw[i] + v + h)
+            maxPosterior = max(maxPosterior, logw[i] + score)
         }
         // A hole has no residual to condition on. Compare log densities on the same scale:
         // use the diffuse prior expectation in search and a neutral mapped score in tracking.
-        var missing = 2 * initialScore
+        let unmapped = (2 * initialScore) * poseWeight
+        var missing = unmapped
         if maxPrior.isFinite && maxPosterior.isFinite && (hasConverged || recoveringLocally || missingDataPenaltyOverride != nil) {
             // Mean likelihood (not mean log likelihood) preserves the prior fraction of mass in holes.
             var prior = 0.0, posterior = 0.0
@@ -2268,7 +2339,7 @@ public final class MagneticLocalizer {
             }
             missing = (maxPosterior - maxPrior) + log(posterior / prior)
         }
-        applyMagneticScores(scores, missing: missing, unmappedEvidence: 2 * initialScore)
+        applyMagneticScores(scores, missing: missing, unmappedEvidence: unmapped)
         finishMagneticUpdate()
     }
 
@@ -2753,8 +2824,26 @@ public final class MagneticLocalizer {
 
     /// 后台的冷启动搜索（只在打开了 coldChallenger、只靠地磁冷启动定到之后才有）
     private var challenger: MagneticLocalizer?
-    private var duelLogRatio = 0.0
-    private var duelUpdates = 0
+
+    struct ChallengerDuel {
+        private(set) var updates = 0
+        private(set) var logRatio = 0.0
+        private var bestGain = 0.0
+
+        @discardableResult
+        mutating func record(gain: Double, comparable: Bool) -> Bool {
+            guard comparable, gain.isFinite else { self = Self(); return false }
+            logRatio += gain
+            bestGain = max(bestGain, gain)
+            updates += 1
+            return true
+        }
+
+        func supportsRelocation(threshold: Double, corroborate: Bool) -> Bool {
+            return logRatio - (corroborate ? bestGain : 0) >= threshold
+        }
+    }
+    private var duel = ChallengerDuel()
     /// 挑战者的随机种子（不动主滤波器自己的随机数序列：没换过时和不开挑战者的结果一样）
     private var challengerSeed: UInt64 = 0
     /// 换成挑战者的次数 / 比过证据的轮数（诊断、测试）
@@ -2810,6 +2899,8 @@ public final class MagneticLocalizer {
         c.wallStallRecovery = false
         c.wallTangentMotion = false
         c.wallCornerRecovery = false
+        c.wallFlankProposals = false
+        c.wallClearancePrior = false
         c.sustainedClusterEvidence = false     // 保持 #100 后台挑战者自己的搜索、竞争和纠错门不变
         if let n = config.coldChallengerParticleCount { c.coldStartParticleCount = n }
         challengerSeed &+= 0x9E37_79B9_7F4A_7C15
@@ -2824,24 +2915,21 @@ public final class MagneticLocalizer {
         ch.trustSum = trustSum
         ch.firstUpdateDone = true
         challenger = ch
-        duelLogRatio = 0
-        duelUpdates = 0
+        duel = ChallengerDuel()
     }
 
     /// 主滤波器这一步之后：挑战者走同一步；定到了就在同一段观测上和主滤波器比证据
     private func runChallenger(delta: Point2, feature: MagneticFeature?, trust: Double, mainUpdated: Bool,
-                               walkingDirection: WalkingDirectionMotion?) {
+                               mainWindowFresh: Bool, walkingDirection: WalkingDirectionMotion?) {
         guard challengerEligible else {
             challenger = nil
-            duelLogRatio = 0
-            duelUpdates = 0
+            duel = ChallengerDuel()
             return
         }
         guard let ch = challenger else { spawnChallenger(); return }
         let cu = ch.updateCount
         ch.step(delta: delta, feature: feature, trust: trust, walkingDirection: walkingDirection)
-        guard ch.hasConverged else { duelLogRatio = 0; duelUpdates = 0; return }
-        guard !tryingWallLocally else { duelLogRatio = 0; duelUpdates = 0; return }
+        guard ch.hasConverged, !tryingWallLocally else { duel = ChallengerDuel(); return }
         let candidate = ch.estimate(reportingUncertainty: false).position
         if candidate.distance(to: estimate(reportingUncertainty: false).position) <= config.coldChallengerSeparationCm {
             spawnChallenger()           // 印证了主滤波器：重新从零搜
@@ -2850,26 +2938,20 @@ public final class MagneticLocalizer {
         guard mainUpdated, ch.updateCount != cu else {
             if coastDistanceCm != nil && ch.updateCount != cu {
                 // 主滤波器没图就没有可比证据，不能自动判负；保留挑战者已经搜到的位置。
-                duelLogRatio = 0
-                duelUpdates = 0
+                duel = ChallengerDuel()
             }
             return
         }
-        guard lastMappedWeight > 0, lastLogEvidence.isFinite,
-              ch.lastMappedWeight >= 0.5, ch.lastLogEvidence.isFinite else {
-            duelLogRatio = 0
-            duelUpdates = 0
-            return
-        }
-        if duelUpdates == 0 { challengerDuels += 1 }
-        duelLogRatio += ch.lastLogEvidence - lastLogEvidence
-        duelUpdates += 1
-        if duelLogRatio >= config.coldChallengerLogBayesFactor && !stationaryFrozen {
+        let corroborate = config.corroborateC1Challenger && config.correlatedLikelihood != nil
+        let comparable = lastMappedWeight > 0 && ch.lastMappedWeight >= 0.5 && (!corroborate || mainWindowFresh)
+        guard duel.record(gain: ch.lastLogEvidence - lastLogEvidence, comparable: comparable) else { return }
+        if duel.updates == 1 { challengerDuels += 1 }
+        if duel.supportsRelocation(threshold: config.coldChallengerLogBayesFactor, corroborate: corroborate) && !stationaryFrozen {
             guard hasRelocationCoverage(at: candidate) else { spawnChallenger(); return }
             adopt(ch, candidate: candidate)
             challengerSwaps += 1
             spawnChallenger()
-        } else if duelLogRatio <= -config.coldChallengerLogBayesFactor || duelUpdates >= config.coldChallengerWindowUpdates {
+        } else if duel.logRatio <= -config.coldChallengerLogBayesFactor || duel.updates >= config.coldChallengerWindowUpdates {
             spawnChallenger()
         }
     }

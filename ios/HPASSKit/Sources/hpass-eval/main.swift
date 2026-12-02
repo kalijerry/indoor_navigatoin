@@ -37,7 +37,8 @@ import HPASSKit
 //   --no-compass-free-heading     对照实验：关闭小地图无罗盘产品档，允许使用旧档罗盘
 //   --fill-radius cm / --gp-length cm / --fill gp|idw   磁场图补空格的试验开关（默认 = 产品设置 150 / 100 / gp）
 //   --no-tracking-calibration / --tracking-temperature T   跟踪似然的地图标定：不标定（老地图）/ 直接给温度（默认建图会话两折交叉验证标定）
-//   --correlated-likelihood       试验性的 Bz / Bh 相关残差似然。默认关闭。噪声参数未按场地拟合：
+//   --correlated-likelihood / --no-correlated-likelihood   强制使用 / 禁用 Bz、Bh 相关残差似然；
+//                                 不传则沿用产品配置档。噪声参数未按场地拟合：
 //   --c1-sigma-v µT  --c1-sigma-e µT  --c1-ell-cm cm  --c1-qb µT²/m  --c1-sigma-b0 µT
 //   纯计步、无罗盘 / 无蓝牙冷启动对照：两组都加 --motion pdr-imu --no-cold-compass --no-ble。
 
@@ -86,6 +87,10 @@ if blindTrack && (arg("--motion") != "pdr-imu" || (arg("--track-out") == nil && 
 func correlatedParameters() -> CorrelatedResidualModel.Parameters? {
     let args = CommandLine.arguments
     let enabled = args.contains("--correlated-likelihood")
+    if enabled && args.contains("--no-correlated-likelihood") {
+        print("不能同时指定 --correlated-likelihood 和 --no-correlated-likelihood")
+        exit(2)
+    }
     let defaults = CorrelatedResidualModel.Parameters.exploratory
     var values = ["--c1-sigma-v": defaults.observationSigmaUT,
                   "--c1-sigma-e": defaults.mapErrorSigmaUT,
@@ -439,6 +444,7 @@ do {
             var r = try SessionEvaluator.evaluate(dir: t, map: map, field: field, ble: ble, walkable: walk,
                                                   crossCheck: !CommandLine.arguments.contains("--no-crosscheck"), configure: { cfg in
                 if let correlatedLikelihood { cfg.correlatedLikelihood = correlatedLikelihood }
+                else if cli.contains("--no-correlated-likelihood") { cfg.correlatedLikelihood = nil }
                 if CommandLine.arguments.contains("--offset") { cfg.offsetInvariant = true }
                 if CommandLine.arguments.contains("--hybrid") { cfg.hybridOffset = true }
                 if CommandLine.arguments.contains("--absolute") { cfg.offsetInvariant = false }
