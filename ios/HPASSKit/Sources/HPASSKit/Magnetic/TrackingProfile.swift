@@ -102,6 +102,7 @@ public extension MagneticConfig {
         }
         c.wallTangentMotion = odometry == .pdr && c.compassFreeHeading
         c.wallCornerRecovery = c.wallTangentMotion
+        c.wallCornerPassMotion = c.wallTangentMotion
         c.wallFlankProposals = c.wallTangentMotion
         c.wallSupportedLaneMotion = c.wallTangentMotion
         // 已有位置锚点：靠近墙也可能是转弯前的合法一步，不用净空重排粒子。
@@ -235,6 +236,7 @@ public extension MagneticConfig {
         c.compassFreeHeading = smallMap
         c.wallTangentMotion = smallMap && !visualOdometry
         c.wallCornerRecovery = c.wallTangentMotion
+        c.wallCornerPassMotion = c.wallTangentMotion
         c.wallFlankProposals = c.wallTangentMotion
         c.wallSupportedLaneMotion = c.wallTangentMotion
         c.wallClearancePrior = c.wallTangentMotion
