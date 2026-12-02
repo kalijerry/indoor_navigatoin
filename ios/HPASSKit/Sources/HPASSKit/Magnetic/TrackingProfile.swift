@@ -103,9 +103,9 @@ public extension MagneticConfig {
         c.wallTangentMotion = odometry == .pdr && c.compassFreeHeading
         c.wallCornerRecovery = c.wallTangentMotion
         c.wallFlankProposals = c.wallTangentMotion
-        c.wallClearancePrior = c.wallTangentMotion
-        // A known starting lane need not be abandoned just because it passes a wall end.
-        c.courseGatedWallClearance = c.wallClearancePrior
+        // 已有位置锚点：靠近墙也可能是转弯前的合法一步，不用净空重排粒子。
+        // 硬碰撞和受阻后的恢复照旧；未知起点首锁后的净空先验由 liveColdStart 单独开启。
+        c.wallClearancePrior = false
         // 混合偏移：没定到按起伏找，定到后估出整体偏移再按绝对值比（每次读数的整体水平会差 10～16 µT）
         c.hybridOffset = true
         // 以垂直分量 Bz 为主：人掉头时手机偏置的估计误差会让 Bh 和 |B| 的误差反过来，Bz 不受影响

@@ -14,13 +14,14 @@ final class WallMotionTests: XCTestCase {
     }
 
     private func localizer(_ walk: WalkableMap, at start: Point2, enabled: Bool = true,
-                           oppositeFeature: MagneticFeature? = nil, cornerRecovery: Bool = false) -> MagneticLocalizer {
+                           oppositeFeature: MagneticFeature? = nil, cornerRecovery: Bool = false,
+                           profile: MagneticConfig = MagneticConfig()) -> MagneticLocalizer {
         let f = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
         let sigma = MagneticFeature(total: 2, vertical: 2, horizontal: 2)
         let cells: [MagneticFeature?] = (0..<480).map { $0 < 240 ? (oppositeFeature ?? f) : f }
         let field = MagneticFieldMap(widthCm: 1500, heightCm: 800, cellCm: 50,
             cells: cells, sigmas: Array(repeating: sigma, count: 480))
-        var c = MagneticConfig()
+        var c = profile
         c.wallTangentMotion = enabled
         c.wallCornerRecovery = cornerRecovery
         c.wallStallRecovery = enabled
@@ -31,6 +32,7 @@ final class WallMotionTests: XCTestCase {
         c.initialScaleSigma = 0
         c.scaleWalkPerM = 0
         c.positionNoiseFraction = 0
+        c.convergedPositionNoiseFraction = 0
         c.positionNoiseFloorCm = 0
         let l = MagneticLocalizer(field: field, walkable: walk, config: c, seed: 5)
         l.reset(start: start, spreadCm: 0)
@@ -216,6 +218,26 @@ final class WallMotionTests: XCTestCase {
                 XCTAssertEqual(first.position.x, 487.5, accuracy: 1e-7)
                 XCTAssertLessThan(next.position.distance(to: first.position), 1e-7)
             }
+        }
+    }
+
+    func testKnownStartKeepsLaneOddsWhenTurningBeforeContact() {
+        let walk = motion(wall: MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0))
+        let known = MagneticConfig.tracking(odometry: .pdr, mapAreaM2: 120)
+        var postCold = MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 120)
+        postCold.applyTrackingStrategy()
+
+        // Both lanes approach legally and turn left *before* the wall. Without a
+        // magnetic update their relative weight should only differ in the post-cold profile.
+        for (profile, odds) in [(known, 1.0), (postCold, exp(-0.75 * log(2.0)))] {
+            let l = localizer(walk, at: Point2(487.5, 510), profile: profile)
+            l.setParticleCloudForTesting { Point2($0.isMultiple(of: 2) ? 387.5 : 587.5, 510) }
+            let x = (387.5 + odds * 587.5) / (1 + odds)
+            l.step(delta: Point2(0, -70), feature: nil)
+            XCTAssertEqual(l.particleMean.x, x, accuracy: 0.001)
+            l.step(delta: Point2(-25, 0), feature: nil)
+            XCTAssertEqual(l.particleMean.x, x - 25, accuracy: 0.001)
+            XCTAssertEqual(l.particleMean.y, 440, accuracy: 0.001)
         }
     }
 
@@ -430,9 +452,9 @@ final class WallMotionTests: XCTestCase {
                 let expected = area == 250 && mode == .pdr
                 XCTAssertEqual(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).wallFlankProposals, expected)
                 XCTAssertEqual(MagneticConfig.liveColdStart(visualOdometry: mode == .vio, mapAreaM2: area).wallFlankProposals, expected)
-                XCTAssertEqual(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).wallClearancePrior, expected)
+                XCTAssertFalse(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).wallClearancePrior)
                 XCTAssertEqual(MagneticConfig.liveColdStart(visualOdometry: mode == .vio, mapAreaM2: area).wallClearancePrior, expected)
-                XCTAssertEqual(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).courseGatedWallClearance, expected)
+                XCTAssertFalse(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).courseGatedWallClearance)
                 XCTAssertFalse(MagneticConfig.liveColdStart(visualOdometry: mode == .vio, mapAreaM2: area).courseGatedWallClearance)
             }
         }
