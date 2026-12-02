@@ -147,6 +147,8 @@ public struct MagneticConfig {
     public var wallCornerRecovery = false
     /// Repeated head-on contact: test nearby pose/heading hypotheses without moving the report.
     public var wallFlankProposals = false
+    /// Gently favour interior clearance on legal moves during small-map PDR tracking.
+    public var wallClearancePrior = false
     /// 小场地计步冷启动定到后，整团撞墙时先在当前位置重试运动假设。
     var wallStallRecovery = false
     /// 房间约束（办公室地图，可走区域要用 `WalkableMap(roomsOf:)` / `WalkableMap(units:doors:walls:obstacles:)` 建，带 `rooms`）：
@@ -525,6 +527,7 @@ public final class MagneticLocalizer {
 
     private var rng: MagRNG
     private var corridorHeadingMap: CorridorHeadingMap?
+    private var cachedWallClearance: WallClearancePrior?
     private var straightHeadingMotion = StraightHeadingMotion()
     // Eval-only diagnostics: unweighted proposal counts for the latest step's motion prediction.
     var captureWallHits = false
@@ -869,6 +872,7 @@ public final class MagneticLocalizer {
     public func replaceGeometry(walkable w: WalkableMap?, raycaster rc: ShelfRaycaster?) {
         clearClusterEvidence()
         walkable = w
+        cachedWallClearance = nil
         rebuildCorridorHeadingMap()
         unsurveyedCoastRooms = nil
         raycaster = rc
@@ -2001,6 +2005,11 @@ public final class MagneticLocalizer {
         let monitorWall = (config.wallStallRecovery || wallMotion != nil) && hasConverged && !externalPriorApplied && walkable != nil
             && coastDistanceCm == nil
         let weighGeometry = monitorWall || wallMotion != nil
+        var clearance: WallClearancePrior?
+        if config.wallClearancePrior, monitorWall, let w = wallMotion, w.rooms?.hasExplicitUnits == true {
+            if cachedWallClearance == nil { cachedWallClearance = WallClearancePrior(w) }
+            clearance = cachedWallClearance
+        }
         let priorMax = weighGeometry ? (logw.max() ?? 0) : 0
         var priorMass = 0.0, blockedMass = 0.0, obstructedMass = 0.0
         let countWallHits = captureWallHits
@@ -2135,6 +2144,11 @@ public final class MagneticLocalizer {
                 if hitBounds || hitGeometry { obstructedMass += prior }
             }
             if countWallHits && (hitBounds || hitGeometry) { wallHits += 1 }
+            if let prior = clearance, np != old {
+                // A position preference, not independent evidence at every IMU tick.
+                // Walking parallel at fixed clearance costs nothing; leaving refunds entry.
+                logw[i] += prior.logValue(at: np) - prior.logValue(at: old)
+            }
             let w = exp(logw[i])
             mx += (np.x - old.x) * w; my += (np.y - old.y) * w; mw += w
             // The sideways offset is a pose hypothesis, not measured PDR. Keep the
@@ -2886,6 +2900,7 @@ public final class MagneticLocalizer {
         c.wallTangentMotion = false
         c.wallCornerRecovery = false
         c.wallFlankProposals = false
+        c.wallClearancePrior = false
         c.sustainedClusterEvidence = false     // 保持 #100 后台挑战者自己的搜索、竞争和纠错门不变
         if let n = config.coldChallengerParticleCount { c.coldStartParticleCount = n }
         challengerSeed &+= 0x9E37_79B9_7F4A_7C15

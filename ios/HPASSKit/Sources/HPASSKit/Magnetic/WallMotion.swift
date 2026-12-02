@@ -1,5 +1,51 @@
 import Foundation
 
+/// A weak spatial prior on the *open* side of the final navigation raster.
+/// Compute once per geometry, so prediction only looks up the two endpoint cells.
+struct WallClearancePrior {
+    private let cols: Int
+    private let rows: Int
+    private let cellCm: Double
+    private let values: [Float]
+
+    init(_ map: WalkableMap) {
+        cols = map.cols
+        rows = map.rows
+        cellCm = map.cellCm
+        let band = min(50, 2 * map.cellCm)
+        // Distance from an open cell centre to the nearest point of a blocked
+        // cell (including diagonal corners), not the distance between centres.
+        var offsets: [(dx: Int, dy: Int, value: Float)] = []
+        for dy in -2...2 {
+            for dx in -2...2 where dx != 0 || dy != 0 {
+                let gap = hypot(max(0, Double(abs(dx)) - 0.5), max(0, Double(abs(dy)) - 0.5)) * map.cellCm
+                if gap < band {
+                    offsets.append((dx, dy, Float(-log(2.0) * (1 - gap / band))))
+                }
+            }
+        }
+        offsets.sort { $0.value < $1.value }
+        var grid = [Float](repeating: 0, count: map.rows * map.cols)
+        for k in grid.indices where map.isWalkable(index: k) {
+            let x = k % map.cols, y = k / map.cols
+            for o in offsets {
+                let i = x + o.dx, j = y + o.dy
+                if i < 0 || i >= map.cols || j < 0 || j >= map.rows || !map.isWalkable(index: j * map.cols + i) {
+                    grid[k] = o.value
+                    break
+                }
+            }
+        }
+        values = grid
+    }
+
+    func logValue(at p: Point2) -> Double {
+        let x = p.x / cellCm, y = p.y / cellCm
+        guard x >= 0, x < Double(cols), y >= 0, y < Double(rows) else { return 0 }
+        return Double(values[Int(y) * cols + Int(x)])
+    }
+}
+
 struct WallMotionContact {
     enum Obstacle: String { case wall, furniture, unknown }
     enum Approach: String { case grazing, headOn = "head_on", unknown }
