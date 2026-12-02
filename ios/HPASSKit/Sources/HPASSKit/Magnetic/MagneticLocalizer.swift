@@ -147,6 +147,8 @@ public struct MagneticConfig {
     public var wallCornerRecovery = false
     /// Repeated head-on contact: test nearby pose/heading hypotheses without moving the report.
     public var wallFlankProposals = false
+    /// At a blocked anchor, follow the side where nearby particles actually advanced.
+    public var wallSupportedLaneMotion = false
     /// Gently favour interior clearance on legal moves during small-map PDR tracking.
     public var wallClearancePrior = false
     /// Only score clearance where a blocked raster cell lies on the particle's stride axis.
@@ -1650,6 +1652,8 @@ public final class MagneticLocalizer {
     private var wallAnchorBlockedThisStep = false
     private var wallBlockedShare = 0.0
     private var wallAnchorCourse: Point2?
+    private var wallLaneStrides: [WallLaneStride] = []
+    private var wallLaneMinMass = 0.0
     private var reportedStallStart: Point2?
     private var reportedStallCm = 0.0
     private var wallHeadOnThisStep: (course: Point2, tangent: Point2)?
@@ -1694,6 +1698,15 @@ public final class MagneticLocalizer {
             lastWallMotion?.record(slide)
             wallObstructedThisStep = true
             if let q = slide.point, field.contains(q) {
+                committed = q
+            } else if nominalBlocked, config.wallSupportedLaneMotion, !externalPriorApplied, wallProbe == nil,
+                      slide.contact.obstacle == .wall, slide.contact.approach == .headOn,
+                      let tangent = slide.contact.tangent, let intended = wallAnchorCourse,
+                      let q = w.supportedWallLaneStep(from: c, reportedAt: lastTrackedPosition ?? c,
+                                                     intended: intended, tangent: tangent, dist: dist,
+                                                     strides: wallLaneStrides, minMass: wallLaneMinMass),
+                      field.contains(q) {
+                lastWallMotion?.lateralAttempted = true
                 committed = q
             } else {
                 if clear { committed = p }
@@ -2020,6 +2033,9 @@ public final class MagneticLocalizer {
         var diagnostic = countWallHits && wallMotion != nil ? WallMotionDiagnostic() : nil
         var diagnosticPrior = -1.0
         let anchor = wallMotion == nil ? nil : committed
+        let collectWallLanes = config.wallSupportedLaneMotion && monitorWall && wallProbe == nil
+            && wallMotion?.rooms?.hasExplicitUnits == true && anchor != nil
+        wallLaneStrides.removeAll(keepingCapacity: true)
         // The report has failed to advance for a step. Only retry particles which
         // now hit a wall head-on again, with a course consistent with that contact.
         let flankCourse = config.wallFlankProposals && monitorWall && wallMotion != nil && wallProbe == nil
@@ -2058,7 +2074,8 @@ public final class MagneticLocalizer {
             let c = cos(angle), s = sin(angle)
             let dx = (delta.x * c - delta.y * s) * scale[i]
             let dy = (delta.x * s + delta.y * c) * scale[i]
-            let nearAnchor = anchor.map { old.distance(to: $0) <= 150 } ?? false
+            let anchorDistance = anchor.map { old.distance(to: $0) } ?? .infinity
+            let nearAnchor = anchorDistance <= 150
             let intended = Point2(dx, dy)
             if nearAnchor {
                 courseSum = courseSum + intended * prior
@@ -2146,6 +2163,9 @@ public final class MagneticLocalizer {
                 if hitBounds || hitGeometry { obstructedMass += prior }
             }
             if countWallHits && (hitBounds || hitGeometry) { wallHits += 1 }
+            if collectWallLanes, anchorDistance <= Self.wallProbeRadiusCm, !hitBounds, !hitGeometry, prior > 0 {
+                wallLaneStrides.append(WallLaneStride(origin: old, motion: np - old, mass: prior))
+            }
             if let prior = clearance, np != old {
                 // Use intended PDR, not the direction of proposal jitter or a collision slide.
                 logw[i] += prior.logChange(from: old, to: np, along: config.courseGatedWallClearance ? intended : nil)
@@ -2161,6 +2181,9 @@ public final class MagneticLocalizer {
         meanMotion = mw > 0 ? Point2(mx / mw, my / mw) : delta
         let course = courseMass > 0 ? courseSum * (1 / courseMass) : .zero
         wallAnchorCourse = course.length >= 0.5 * dist ? course : nil
+        // Votes and denominators all use pre-collision weights: a lone survivor
+        // must not win just because the hypotheses that hit a wall were penalized.
+        wallLaneMinMass = max(0.25 * courseMass, 0.10 * priorMass)
         wallBlockedShare = priorMass > 0 ? blockedMass / priorMass : 0
         lastWallMotion = diagnostic
         if countWallHits, !xs.isEmpty { lastWallHits = (wallHits, xs.count) }
@@ -2901,6 +2924,7 @@ public final class MagneticLocalizer {
         c.wallTangentMotion = false
         c.wallCornerRecovery = false
         c.wallFlankProposals = false
+        c.wallSupportedLaneMotion = false
         c.wallClearancePrior = false
         c.sustainedClusterEvidence = false     // 保持 #100 后台挑战者自己的搜索、竞争和纠错门不变
         if let n = config.coldChallengerParticleCount { c.coldStartParticleCount = n }

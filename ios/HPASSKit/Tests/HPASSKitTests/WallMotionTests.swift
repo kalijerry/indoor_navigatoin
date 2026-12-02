@@ -221,6 +221,89 @@ final class WallMotionTests: XCTestCase {
         }
     }
 
+    func testHeadOnReportCanFollowTheAlreadyMovingLaneWithoutChangingParticles() {
+        let walk = motion(wall: MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0))
+        let off = twoLaneTracker(walk, enabled: false), on = twoLaneTracker(walk, enabled: false)
+        on.config.wallSupportedLaneMotion = true
+        off.captureWallHits = true
+        on.captureWallHits = true
+        // Both lanes take this legal approach; the new branch must not favour either.
+        let first = off.step(delta: Point2(0, -70), feature: nil)
+        XCTAssertEqual(on.step(delta: Point2(0, -70), feature: nil).position, first.position)
+        let step = Point2(0, -60)
+        let blocked = off.step(delta: step, feature: nil)
+        let side = on.step(delta: step, feature: nil)
+        XCTAssertEqual(off.lastWallMotion?.lateralAttempted, false)
+        XCTAssertEqual(on.lastWallMotion?.lateralAttempted, true)
+        XCTAssertEqual(blocked.position.distance(to: first.position), 0, accuracy: 1e-7)
+        XCTAssertEqual(on.particleMean.distance(to: off.particleMean), 0, accuracy: 1e-7)
+        XCTAssertTrue(side.converged)
+        XCTAssertLessThan(side.position.x, first.position.x - 25)
+        XCTAssertEqual(side.position.y, first.position.y, accuracy: 1e-7)
+        XCTAssertLessThanOrEqual(side.position.distance(to: first.position), step.length + 1e-7)
+        XCTAssertTrue(walk.wallMotionIsClear(from: first.position, to: side.position))
+        let next = on.step(delta: step, feature: nil)
+        XCTAssertTrue(next.converged)
+        XCTAssertLessThan(next.position.y, side.position.y - 50)
+        XCTAssertTrue(walk.wallMotionIsClear(from: side.position, to: next.position))
+    }
+
+    func testAFreeStrideBehindTheContactDoesNotSupportRoundingTheWallEnd() {
+        let walk = motion(wall: MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0))
+        let start = Point2(510, 440), behind = Point2(445, 495), step = Point2(0, -60)
+        XCTAssertFalse(walk.wallMotionIsClear(from: start, to: start + step))
+        XCTAssertTrue(walk.wallMotionIsClear(from: behind, to: behind + step))
+        // At the movers' new depth the anchor's own lane is still free.
+        XCTAssertTrue(walk.wallMotionIsClear(from: start, to: Point2(start.x, behind.y + step.y)))
+        let l = localizer(walk, at: start)
+        l.config.wallSupportedLaneMotion = true
+        l.setParticleCloudForTesting { _ in behind }
+        let e = l.step(delta: step, feature: nil)
+        XCTAssertTrue(e.converged)
+        XCTAssertEqual(e.position.distance(to: start), 0, accuracy: 1e-7)
+        XCTAssertEqual(l.particleMean.distance(to: behind + step), 0, accuracy: 1e-7)
+    }
+
+    func testHeadOnLaneMotionRequiresDominantLocalSupportBeforeCollisionPenalties() {
+        let start = Point2(750, 440), step = Point2(0, -60)
+        let walk = motion(wall: MapRect(center: center, width: 50, thickness: 10, rotationDeg: 0))
+        XCTAssertFalse(walk.wallMotionIsClear(from: start, to: start + step))
+        let left = start + Point2(-75, 0), right = start + Point2(75, 0)
+        for p in [left, right] { XCTAssertTrue(walk.wallMotionIsClear(from: p, to: p + step)) }
+        let distant = start + Point2(400, 0)
+        for remainder in [right, start, distant] {
+            let l = localizer(walk, at: start)
+            l.config.wallSupportedLaneMotion = true
+            l.setParticleCloudForTesting { i in
+                // A tie; a 5% flank that dominates only after collisions;
+                // or a unanimous nearby flank accounting for only 5% globally.
+                let period = remainder == right ? 2 : 20
+                return i.isMultiple(of: period) ? left : remainder
+            }
+            let e = l.step(delta: step, feature: nil)
+            XCTAssertTrue(e.converged)
+            XCTAssertEqual(e.position.distance(to: start), 0, accuracy: 1e-7)
+        }
+    }
+
+    func testHeadOnLaneMotionDoesNotOverrideSolidWallFurnitureOrExternalPrior() {
+        let wall = MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0)
+        let solid = MapRect(center: center, width: 1400, thickness: 10, rotationDeg: 0)
+        let furniture = ShelfRect(code: "fixture", x: 850, y: 400, width: 700, height: 10, rotation: 0)
+        let start = Point2(510, 440), step = Point2(0, -60)
+        for (walk, external) in [(motion(wall: solid), false), (motion(furniture: [furniture]), false),
+                                 (motion(wall: wall), true)] {
+            let l = localizer(walk, at: start)
+            l.config.wallSupportedLaneMotion = true
+            l.setParticleCloudForTesting { start + Point2($0.isMultiple(of: 2) ? -90 : 90, 0) }
+            if external { l.applyPositionPrior(start, sigmaCm: 100, weight: 1) }
+            XCTAssertFalse(walk.wallMotionIsClear(from: start, to: start + step))
+            let e = l.step(delta: step, feature: nil)
+            XCTAssertTrue(e.converged)
+            XCTAssertEqual(e.position.distance(to: start), 0, accuracy: 1e-7)
+        }
+    }
+
     func testKnownStartKeepsLaneOddsWhenTurningBeforeContact() {
         let walk = motion(wall: MapRect(center: Point2(850, 400), width: 700, thickness: 10, rotationDeg: 0))
         let known = MagneticConfig.tracking(odometry: .pdr, mapAreaM2: 120)
@@ -445,11 +528,14 @@ final class WallMotionTests: XCTestCase {
 
     func testFlagOnlyOnSmallMapPDRProfiles() {
         XCTAssertFalse(MagneticConfig().wallFlankProposals)
+        XCTAssertFalse(MagneticConfig().wallSupportedLaneMotion)
         XCTAssertFalse(MagneticConfig().wallClearancePrior)
         XCTAssertFalse(MagneticConfig().courseGatedWallClearance)
         for area in [250.0, 4000.0] {
             for mode in [OdometrySource.pdr, .vio] {
                 let expected = area == 250 && mode == .pdr
+                XCTAssertEqual(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).wallSupportedLaneMotion, expected)
+                XCTAssertEqual(MagneticConfig.liveColdStart(visualOdometry: mode == .vio, mapAreaM2: area).wallSupportedLaneMotion, expected)
                 XCTAssertEqual(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).wallFlankProposals, expected)
                 XCTAssertEqual(MagneticConfig.liveColdStart(visualOdometry: mode == .vio, mapAreaM2: area).wallFlankProposals, expected)
                 XCTAssertFalse(MagneticConfig.tracking(odometry: mode, mapAreaM2: area).wallClearancePrior)

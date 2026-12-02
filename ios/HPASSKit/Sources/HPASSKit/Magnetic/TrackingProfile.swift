@@ -103,6 +103,7 @@ public extension MagneticConfig {
         c.wallTangentMotion = odometry == .pdr && c.compassFreeHeading
         c.wallCornerRecovery = c.wallTangentMotion
         c.wallFlankProposals = c.wallTangentMotion
+        c.wallSupportedLaneMotion = c.wallTangentMotion
         // 已有位置锚点：靠近墙也可能是转弯前的合法一步，不用净空重排粒子。
         // 硬碰撞和受阻后的恢复照旧；未知起点首锁后的净空先验由 liveColdStart 单独开启。
         c.wallClearancePrior = false
@@ -235,6 +236,7 @@ public extension MagneticConfig {
         c.wallTangentMotion = smallMap && !visualOdometry
         c.wallCornerRecovery = c.wallTangentMotion
         c.wallFlankProposals = c.wallTangentMotion
+        c.wallSupportedLaneMotion = c.wallTangentMotion
         c.wallClearancePrior = c.wallTangentMotion
         if smallMap {
             // PDR 冷启动从全图搜索到首锁后都用同一套 C1 似然，主滤波器与后台挑战者的证据可直接比较。

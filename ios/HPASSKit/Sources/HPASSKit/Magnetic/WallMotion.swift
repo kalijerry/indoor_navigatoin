@@ -164,7 +164,53 @@ struct WallMotionFaces {
     }
 }
 
+/// A legal, unslid particle stride near the anchor and its weight *before* collision scoring.
+struct WallLaneStride {
+    let origin: Point2
+    let motion: Point2
+    let mass: Double
+}
+
 extension WalkableMap {
+    /// A successful stride beside a wall end is not necessarily legal from the
+    /// reported anchor. Move toward its supported lane first; don't cut the corner.
+    func supportedWallLaneStep(from anchor: Point2, reportedAt last: Point2, intended: Point2,
+                               tangent: Point2, dist: Double, strides: [WallLaneStride],
+                               minMass: Double) -> Point2? {
+        let length = intended.length
+        guard !strides.isEmpty, dist > 0, length >= 1,
+              let rooms, rooms.hasExplicitUnits, let room = rooms.roomIndex(at: anchor),
+              rooms.roomIndex(at: last) == room else { return nil }
+        let course = intended * (1 / length)
+        var mass = [0.0, 0.0], offsetSum = [0.0, 0.0]
+        for stride in strides {
+            let offset = (stride.origin - anchor).dot(tangent)
+            let end = stride.origin + stride.motion
+            let forward = (end - anchor).dot(course)
+            // A particle lagging behind the anchor may have taken a legal step
+            // without getting past the obstruction. That is not a vote for its lane.
+            guard abs(offset) >= 0.5 * cellCm, stride.motion.dot(course) >= 0.5 * dist, forward > 0,
+                  forward >= length || !wallMotionIsClear(from: anchor, to: anchor + course * forward),
+                  rooms.roomIndex(at: stride.origin) == room,
+                  rooms.roomIndex(at: end) == room,
+                  wallMotionIsClear(from: anchor, to: stride.origin) else { continue }
+            let side = offset < 0 ? 0 : 1
+            mass[side] += stride.mass
+            offsetSum[side] += stride.mass * offset
+        }
+        let side = mass[0] > mass[1] ? 0 : 1
+        guard mass[side] > 0, mass[side] >= minMass, mass[side] >= 2 * mass[1 - side] else { return nil }
+        let offset = offsetSum[side] / mass[side]
+        let lane = anchor + tangent * offset
+        let ahead = lane + course * max(75, length)
+        let step = anchor + tangent * min(dist, max(-dist, offset))
+        guard rooms.roomIndex(at: lane) == room, rooms.roomIndex(at: ahead) == room,
+              rooms.roomIndex(at: step) == room, last.distance(to: step) <= dist + 1e-6,
+              wallMotionIsClear(from: anchor, to: lane), wallMotionIsClear(from: lane, to: ahead),
+              wallMotionIsClear(from: last, to: step) else { return nil }
+        return step
+    }
+
     /// One of twelve joint hypotheses in the contact frame. The offset is a
     /// same-room correction, not a step. Require at least a stride of clear path
     /// on the particle's own perturbed course (including its phone-to-walk offset).
