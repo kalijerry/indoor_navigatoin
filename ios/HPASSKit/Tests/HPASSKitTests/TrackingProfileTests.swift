@@ -447,20 +447,98 @@ final class TrackingProfileTests: XCTestCase {
         duel.record(gain: -1, comparable: true)
         duel.record(gain: 12, comparable: true)
         duel.record(gain: 0, comparable: true)
-        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: false))
+        XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: false))
         XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true))
         // 换个更大的最优窗口；原来的正证据仍算，负证据也仍算。
         duel.record(gain: -7, comparable: true)
         duel.record(gain: 15, comparable: true)
         XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true)) // 12 - 8 < ln 100
         duel.record(gain: 1, comparable: true)
-        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: true))
+        XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true)) // only two consecutive wins
         XCTAssertEqual(duel.updates, 6)
+        duel.record(gain: 4, comparable: true)
+        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: true))
         // 不可比的窗口打断对决；不能用上轮累积的优势确认后面这一次强读数。
         XCTAssertFalse(duel.record(gain: 20, comparable: false))
         XCTAssertEqual(duel.updates, 0)
         duel.record(gain: 12, comparable: true)
         XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true))
+
+        // A positive streak must not erase contrary evidence from the C1 duel.
+        duel = MagneticLocalizer.ChallengerDuel()
+        for gain in [-4.0, 8, 3, 3] { duel.record(gain: gain, comparable: true) }
+        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: false))
+        XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true))
+    }
+
+    func testTenMeterChallengerNeedsFreshWinsAndClearPublishedChord() {
+        // Two uniform, similar signatures 10 m apart. Seed each PF once, not its
+        // scores, convergence, counter or anchor. Equal midpoint readings are neutral.
+        let left = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
+        let right = MagneticFeature(total: 50, vertical: -36, horizontal: 36)
+        let neutral = (left + right) * 0.5
+        let sigma = MagneticFeature(total: 0.5, vertical: 0.5, horizontal: 0.5)
+        let cells: [MagneticFeature?] = (0..<(32 * 48)).map { ($0 % 32) < 16 ? left : right }
+        let field = MagneticFieldMap(widthCm: 1600, heightCm: 2400, cellCm: 50, cells: cells,
+                                     sigmas: Array(repeating: sigma, count: cells.count))
+        for blocked in [false, true] {
+            let floor = [Point2(0, 0), Point2(1600, 0), Point2(1600, 2400), Point2(0, 2400)]
+            let wall = MapRect(center: Point2(800, 1200), width: 2400, thickness: 10, rotationDeg: 90)
+            let door = MapRect(center: Point2(800, 225), width: 100, thickness: 10, rotationDeg: 90)
+            let w = WalkableMap(units: [MapUnit(id: "floor", polygon: floor)], doors: blocked ? [door] : [],
+                                walls: blocked ? [wall] : [], obstacles: [], widthCm: 1600, heightCm: 2400)
+            var c = MagneticConfig()
+            c.coldChallenger = true
+            c.sustainedClusterEvidence = true
+            c.particleCount = 60
+            c.coldStartParticleCount = 60
+            c.uniformHeadingWhenUnknown = false
+            c.initialHeadingBiasSigmaDeg = 0
+            c.headingBiasWalkDegPerM = 0
+            c.initialScaleSigma = 0
+            c.scaleWalkPerM = 0
+            c.positionNoiseFraction = 0
+            c.positionNoiseFloorCm = 0
+            c.resampleThreshold = 0
+            c.observationSigmaFloorUT = 0.5
+            c.likelihoodTemperature = 1
+            c.jumpConfirmUpdates = 4
+            let loc = MagneticLocalizer(field: field, walkable: w, config: c, seed: 18)
+            var y = 225.0
+            func tick(_ f: MagneticFeature, fresh: Bool = true) -> MagneticEstimate {
+                y += 50
+                return loc.step(delta: Point2(0, 50), feature: f, magneticReadingFresh: fresh)
+            }
+            loc.reset(start: nil)
+            loc.setParticleCloudForTesting { _ in Point2(275, y) }
+            for _ in 0..<8 where !loc.challengerActive { _ = tick(neutral) }
+            XCTAssertTrue(loc.challengerActive)
+            loc.setParticleCloudForTesting(ofChallenger: true) { _ in Point2(1275, y) }
+            for _ in 0..<5 { _ = tick(neutral) }
+            XCTAssertGreaterThan(loc.challengerDuels, 0)
+            XCTAssertNil(tick(right).positionChange)
+            XCTAssertEqual(loc.challengerSwaps, 0, "一个足以独自超过 ln(100) 的窗口仍不能接管")
+            // No steps and then stale distance windows must not reuse that win.
+            for _ in 0..<4 {
+                XCTAssertNil(loc.step(delta: .zero, feature: right, magneticReadingFresh: false).positionChange)
+            }
+            for _ in 0..<3 { XCTAssertNil(tick(right, fresh: false).positionChange) }
+            for _ in 0..<2 { XCTAssertNil(tick(right).positionChange) }
+            let result = tick(right)
+            if blocked {
+                XCTAssertEqual(loc.challengerSwaps, 0, "地图连通但发布弦不经门")
+                XCTAssertNil(result.positionChange)
+                XCTAssertEqual(result.position.x, 275, accuracy: 1e-6)
+            } else {
+                XCTAssertEqual(loc.challengerSwaps, 1)
+                XCTAssertEqual(result.position.x, 1275, accuracy: 1e-6)
+                XCTAssertEqual(result.positionChange?.rawValue, "challenger_relocation")
+                loc.config.coldChallenger = false
+                loc.setParticleCloudForTesting { _ in Point2(275, y) }
+                for _ in 0..<3 { XCTAssertNil(tick(left).positionChange) }
+                XCTAssertEqual(tick(left).positionChange, .clusterSwitch)
+            }
+        }
     }
 
     /// 冷启动挑战者：只靠地磁冷启动定到之后整团粒子锁到了错的地方（这里直接把粒子挪到 20 m 外），

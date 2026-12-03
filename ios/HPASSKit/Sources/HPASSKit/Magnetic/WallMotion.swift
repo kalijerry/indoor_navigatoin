@@ -235,6 +235,35 @@ extension WalkableMap {
         isRouteSegmentClear(from: a, to: b) && !(rooms?.routeCrossesWithoutDoor(from: a, to: b) ?? false)
     }
 
+    /// A missed doorway, not a navigation search. Try bends only in real door/opening
+    /// cells within 2 m of the last report. Both chords must be legal; never publish
+    /// their diagonal. If furniture blocks either leg, try another cell or abstain.
+    func localDoorRoute(from a: Point2, toward b: Point2) -> (bend: Point2, landing: Point2)? {
+        guard let rooms, rooms.hasExplicitUnits, let src = rooms.roomIndex(at: a),
+              let dst = rooms.roomIndex(at: b), src != dst, a.distance(to: b) <= 600 else { return nil }
+        let col = Int(a.x / cellCm), row = Int(a.y / cellCm)
+        let r = Int(ceil(200 / cellCm))
+        var route: (bend: Point2, landing: Point2)?
+        var bestGap = Double.infinity, shortest = Double.infinity
+        for j in max(0, row - r)...min(rows - 1, row + r) {
+            for i in max(0, col - r)...min(cols - 1, col + r) {
+                let p = Point2((Double(i) + 0.5) * cellCm, (Double(j) + 0.5) * cellCm)
+                let first = a.distance(to: p), second = p.distance(to: b)
+                let gap = max(0, second - 300)
+                guard first <= 200, gap <= 100, gap < bestGap || (gap == bestGap && first + second < shortest),
+                      let d = rooms.doorIndex(at: p), d < rooms.doors.count,
+                      rooms.doorRooms[d].contains(src), rooms.doorRooms[d].contains(dst),
+                      wallMotionIsClear(from: a, to: p), wallMotionIsClear(from: p, to: b) else { continue }
+                let end = gap > 0 ? p + (b - p) * (300 / second) : b
+                guard rooms.roomIndex(at: end) == dst, wallMotionIsClear(from: p, to: end) else { continue }
+                bestGap = gap
+                shortest = first + second
+                route = (p, end)
+            }
+        }
+        return route
+    }
+
     /// Identify the first obstruction from the walkable side, not the edge nearest the endpoint.
     func wallMotionContact(from start: Point2, toward proposed: Point2, intended: Point2) -> WallMotionContact {
         guard let faces = wallMotionFaces, isWalkable(start), intended.length >= 1 else { return WallMotionContact() }

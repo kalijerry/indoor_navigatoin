@@ -39,6 +39,18 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(stats["jumps_gt_3m"], 2)
         self.assertEqual(stats["jump_reasons"], {"recovery_after_lost": 1, "unknown": 1})
 
+    def test_recorded_adoption_is_not_always_a_three_meter_jump(self):
+        with tempfile.TemporaryDirectory() as td:
+            session = Path(td)
+            (session / "ui.csv").write_text(
+                "x_cm,y_cm,converged,loc_state,jump_reason\n"
+                "100,200,1,tracking,\n"
+                "200,200,1,tracking,challenger_relocation\n"
+                "1200,200,1,tracking,challenger_relocation\n", encoding="utf-8")
+            stats = replay.published_ui_summary([session])
+        self.assertEqual(stats["jumps_gt_3m"], 1)
+        self.assertEqual(stats["jump_reasons"], {"challenger_relocation": 1})
+
     def test_first_fix_reports_elapsed_time_and_walked_distance(self):
         with tempfile.TemporaryDirectory() as td:
             track = Path(td) / "odo.csv"
