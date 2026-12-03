@@ -367,6 +367,14 @@ public enum SessionEvaluator {
         return Point2(x, y)
     }
 
+    /// Offline metadata only. These ordered fusion ticks include missing-reference rows.
+    public struct ReplayCadencePoint {
+        public let tMs: Int64
+        public let published: Bool
+        public let referenceAvailable: Bool
+        public let estimatePresent: Bool
+    }
+
     public static func evaluate(dir: URL, map: StoreMap, field: MagneticFieldMap, ble: BLEFingerprintMap?,
                                 walkable: WalkableMap?, crossCheck: Bool = true,
                                 configure: ((inout MagneticConfig) -> Void)? = nil, seed: UInt64 = 1,
@@ -382,6 +390,7 @@ public enum SessionEvaluator {
                                 sequenceRetrievalDiagnostics: Bool = false,
                                 sequenceAuditMinimumDistanceCm: Double = 0,
                                 onSequenceAudit: ((Int64, Int64?, SequenceRetrievalAudit) -> Void)? = nil,
+                                onCadence: ((ReplayCadencePoint) -> Void)? = nil,
                                 onTrack: ((TrackPoint) -> Void)? = nil) throws -> EvalReport {
         // 公开数据集基准 / 盲测会话：会话里有 truth.csv（t_ms,x_cm,y_cm）就直接当参考轨迹（位姿是合成的或根本没有，不能再对齐）；
         // 这时不需要 anchors.csv（盲测机不建图、没有锚点）
@@ -545,14 +554,18 @@ public enum SessionEvaluator {
                 auditedSequence = true
                 onSequenceAudit(t, sh.lastSequenceSampleMs, audit)
             }
-            guard let cb = onTrack else { return }
+            let cadence = pdr ? onCadence : nil
+            guard onTrack != nil || cadence != nil else { return }
             let r = refAt(t)
-            guard skipReference || r != nil else { return }
             let e = sh.estimate
+            let published = e.map { $0.converged && !$0.roomOnly } ?? false
+            cadence?(ReplayCadencePoint(tMs: t, published: published,
+                                        referenceAvailable: r != nil, estimatePresent: e != nil))
+            guard let cb = onTrack, skipReference || r != nil else { return }
             var tp = TrackPoint(tMs: t, estimate: e?.position, converged: e?.converged ?? false,
                                 uncertaintyCm: e?.uncertaintyCm,
                                 reference: r ?? (blindTrack ? .zero : Point2(.nan, .nan)), hasReference: r != nil,
-                                published: e.map { $0.converged && !$0.roomOnly } ?? false, forcedReset: forcedReset,
+                                published: published, forcedReset: forcedReset,
                                 roomId: e?.roomId, roomMass: e?.roomMass ?? 0,
                                 carryMode: fusion?.carryMode ?? .unknown, frozen: sh.localizer.stationaryFrozen, odometry: odometry)
             tp.positionChange = positionChange

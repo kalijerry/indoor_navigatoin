@@ -95,6 +95,110 @@ class OfficeWallReplayTests(unittest.TestCase):
                 self.assertNotIn("--recovery-warm-start", command)
                 self.assertNotIn("--reset-at-ms", command)
 
+    def test_known_start_cadence_explains_gap_without_changing_acceptance(self):
+        poly = [(0, -100), (500, -100), (500, 100), (0, 100)]
+        ref = [(t, (-50 if t < 12000 else 50, 0)) for t in range(11000, 15001, 250)]
+        windows = {"trial-1": (12000, 54000)}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            track, cadence = root / "track.csv", root / "cadence.csv"
+            track.write_text("session,run,t_ms,published,est_x,est_y,ref_x,ref_y\n"
+                             "trial-1,1,65750,1,-50,0,-50,0\n"
+                             "trial-1,1,65800,0,20,0,-50,0\n"
+                             "trial-1,1,66400,1,50,0,50,0\n")
+            header = ",".join(replay.CADENCE_FIELDS) + "\n"
+            endpoints = "trial-1,1,65750,1,1,1\ntrial-1,1,66400,1,1,1\n"
+            cadence.write_text(header + endpoints
+                               + "trial-1,1,65800,0,1,1\n"
+                               + "trial-1,1,65900,1,0,1\n"
+                               + "trial-1,1,66000,0,0,0\n"
+                               # Strict interval: state at a timestamp outside the crossing pair is ignored.
+                               + "trial-1,1,66700,0,1,1\n")
+            expected = replay.score_entry_control(track, windows, ref, poly, 1, seeded=True)
+            actual = replay.score_entry_control(track, windows, ref, poly, 1, seeded=True,
+                                                cadence=cadence, fixtures=root)
+            detail = actual.pop("cadence")
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual["crossing_outcomes"], {"reporting_gap": 1})
+            self.assertEqual(detail, {
+                "reporting_gaps": 1, "diagnosed_gaps": 1, "gap_kinds": {"intermediate_fusion_ticks": 1},
+                "interior_ticks": {"unpublished_estimate": 1, "published_but_reference_gated": 1,
+                                   "also_missing_reference": 1, "no_estimate": 1},
+            })
+            cadence.write_text(header + endpoints)
+            # Ordinary track retained an intermediate unpublished row, so the absent cadence tick
+            # cannot be mislabeled as no fusion.
+            detail = replay.score_entry_control(track, windows, ref, poly, 1, seeded=True,
+                                                cadence=cadence, fixtures=root)["cadence"]
+            self.assertEqual(detail["gap_kinds"], {"track_cadence_disagree": 1})
+            self.assertEqual(detail["diagnosed_gaps"], 0)
+            cadence.write_text(header + endpoints.splitlines()[0] + "\n")
+            detail = replay.score_entry_control(track, windows, ref, poly, 1, seeded=True,
+                                                cadence=cadence, fixtures=root)["cadence"]
+            self.assertEqual(detail["gap_kinds"], {"missing_or_ambiguous_endpoints": 1})
+            cadence.unlink()
+            detail = replay.score_entry_control(track, windows, ref, poly, 1, seeded=True,
+                                                cadence=cadence, fixtures=root)["cadence"]
+            self.assertEqual(detail["unavailable"], "no cadence CSV")
+            self.assertEqual(detail["reporting_gaps"], 1)
+
+    def test_cadence_counts_no_fusion_with_or_without_input_and_nonforward_time(self):
+        name = "trial-1"
+        windows = {name: (12000, 54000)}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cadence = root / "cadence.csv"
+            fixture = root / name
+            fixture.mkdir()
+            imu = fixture / "imu.csv"
+            header = ",".join(replay.CADENCE_FIELDS) + "\n"
+            cadence.write_text(header + "".join(
+                f"{name},{run},{stamp},1,1,1\n" for run in range(1, 5) for stamp in (65750, 66400)))
+            ordered = {(name, 1): (11750, 12400), (name, 2): (11750, 11750), (name, 3): (12400, 11750)}
+            flags = {key: {} for key in ordered}
+            imu.write_text("t_ms,other\n65750,0\n65900,0\n66400,0\n")
+            res = replay.entry_cadence_summary(cadence, root, windows, 4, ordered, flags)
+            self.assertEqual(res["gap_kinds"], {"no_fusion_ticks_despite_imu_csv_rows": 1,
+                                                "duplicate_report_time": 1, "non_forward_report_time": 1})
+            imu.write_text("t_ms,other\n65750,0\n66400,0\n")
+            self.assertEqual(replay.entry_cadence_summary(cadence, root, windows, 4, ordered, flags)
+                             ["gap_kinds"]["no_intermediate_imu_csv_rows"], 1)
+            self.assertEqual(replay.entry_cadence_summary(cadence, None, windows, 4, ordered, flags)
+                             ["gap_kinds"]["no_fusion_ticks_imu_unknown"], 1)
+            imu.unlink()
+            self.assertEqual(replay.entry_cadence_summary(cadence, root, windows, 4, ordered, flags)
+                             ["gap_kinds"]["no_fusion_ticks_imu_unknown"], 1)
+            cadence.write_text(header + f"{name},1,65750,1,1,0\n")
+            self.assertEqual(replay.entry_cadence_summary(cadence, root, windows, 4, ordered, flags)
+                             ["unavailable"], "invalid cadence CSV")
+
+    def test_entry_control_cadence_opt_in_only_for_candidate_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            calls = []
+            def fake_swift(command, **kwargs):
+                calls.append(command)
+                if "--cadence-out" in command:
+                    return subprocess.CompletedProcess(command, 2)
+                Path(command[command.index("--track-out") + 1]).write_text(
+                    "session,run,t_ms,published,est_x,est_y,ref_x,ref_y\n")
+                return subprocess.CompletedProcess(command, 0)
+            with patch.object(replay.subprocess, "run", side_effect=fake_swift):
+                for variant in ("baseline", "candidate"):
+                    outcome = replay.run_entry_control(
+                        "swift", root, [], root, variant, root / "map", [root / "survey"], root / "fixtures",
+                        {"trial-1": (1, 10)}, [], [(0, 0), (1, 0), (0, 1)], 3, {}, cadence_diagnostics=True)
+                    self.assertNotIn("cadence", outcome["unseeded"])
+                    if variant == "baseline":
+                        self.assertNotIn("cadence", outcome["known-start"])
+                    else:
+                        self.assertEqual(outcome["known-start"]["cadence"]["unavailable"], "no cadence CSV")
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(calls[3][-2], "--cadence-out")
+            self.assertEqual(calls[3][:-2], calls[4])
+            self.assertIn("--oracle-start", calls[3])
+            self.assertTrue(all("--cadence-out" not in calls[i] for i in (0, 1, 2, 4)))
+
     def test_recorded_ui_is_optional_and_counts_frozen_dots_separately(self):
         with tempfile.TemporaryDirectory() as td:
             old, new = Path(td) / "old", Path(td) / "new"

@@ -148,6 +148,33 @@ final class EvalMotionTests: XCTestCase {
             walkable: nil, motion: .pdrIMU, blindTrack: true, resetAtMs: reset, recoveryWarmStart: true))
     }
 
+    func testCadenceRetainsUnscoredIMUTicksWithoutChangingTrackOrWarmup() throws {
+        let (map, built, t, root) = try setup()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeIMUSession(t, from: Point2(550, 150), preroll: 3)
+        let truthURL = t.appendingPathComponent("truth.csv")
+        let truth = try String(contentsOf: truthURL, encoding: .utf8).split(separator: "\n")
+        try (truth.prefix(51).joined(separator: "\n") + "\n").write(to: truthURL, atomically: true, encoding: .utf8)
+        var base: [SessionEvaluator.TrackPoint] = []
+        var instrumented: [SessionEvaluator.TrackPoint] = []
+        var cadence: [SessionEvaluator.ReplayCadencePoint] = []
+        let walk = SessionEvaluator.walkable(map)
+        let plain = try SessionEvaluator.evaluate(dir: t, map: map, field: built.field, ble: nil, walkable: walk,
+            oracleStart: true, motion: .pdrIMU, onTrack: { base.append($0) })
+        let diagnostic = try SessionEvaluator.evaluate(dir: t, map: map, field: built.field, ble: nil, walkable: walk,
+            oracleStart: true, motion: .pdrIMU, onCadence: { cadence.append($0) }, onTrack: { instrumented.append($0) })
+        XCTAssertEqual(base.map { String(reflecting: $0) }, instrumented.map { String(reflecting: $0) })
+        XCTAssertEqual(plain.refPoints, diagnostic.refPoints)
+        XCTAssertEqual(plain.medianCm, diagnostic.medianCm)
+        XCTAssertGreaterThan(cadence.count, instrumented.count)
+        XCTAssertEqual(cadence.first?.tMs, base.first?.tMs, "Do not include known-start warmup")
+        let scoredCadence = cadence.filter(\.referenceAvailable)
+        XCTAssertEqual(scoredCadence.map(\.tMs), instrumented.map(\.tMs))
+        XCTAssertEqual(scoredCadence.map(\.published), instrumented.map(\.published))
+        XCTAssertEqual(scoredCadence.map(\.estimatePresent), instrumented.map { $0.estimate != nil })
+        XCTAssertTrue(cadence.contains { !$0.referenceAvailable && $0.estimatePresent })
+    }
+
     func testPdrIMUTracksFromRealIMUWithoutPoses() throws {
         let (map, built, t, root) = try setup()
         defer { try? FileManager.default.removeItem(at: root) }

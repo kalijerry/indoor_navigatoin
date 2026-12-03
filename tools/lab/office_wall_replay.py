@@ -377,7 +377,7 @@ def crossing_rejection(crossing, reference, times, polygon, entry):
     return "matched"
 
 
-def strict_room_crossing(rows, reference, times, polygon, entry, lookahead=False):
+def strict_room_crossing(rows, reference, times, polygon, entry, lookahead=False, on_reporting_gap=None):
     """Return the unchanged acceptance outcome, observability, and one symptom."""
     start, deadline = entry - 1000, entry + 3000
     segment = [(t, point) for _, point, t, _ in rows
@@ -389,7 +389,10 @@ def strict_room_crossing(rows, reference, times, polygon, entry, lookahead=False
     if point_in_polygon(segment[0][1], polygon):
         return observed, "first_report_already_inside"
     if pair := first_room_crossing(segment, polygon):
-        return observed, crossing_rejection(pair, reference, times, polygon, entry)
+        outcome = crossing_rejection(pair, reference, times, polygon, entry)
+        if outcome == "reporting_gap" and on_reporting_gap is not None:
+            on_reporting_gap(pair[0], pair[2])
+        return observed, outcome
     if not observed:
         return False, "no_aligned_post_entry_report"
     # The full natural replay may run past the acceptance deadline. Inspect
@@ -413,7 +416,8 @@ def strict_room_crossing(rows, reference, times, polygon, entry, lookahead=False
     return observed, "no_crossing_continuously_outside" if continuous else "no_crossing_sparse_reports"
 
 
-def labeled_entry_regression(baseline, candidate, reference, polygon, entries=None, lookahead=True):
+def labeled_entry_regression(baseline, candidate, reference, polygon, entries=None, lookahead=True,
+                             on_reporting_gap=None):
     """Compare entry against map-aligned truth. Only counts, never times, leave CI."""
     if polygon is None:
         return None
@@ -427,7 +431,10 @@ def labeled_entry_regression(baseline, candidate, reference, polygon, entries=No
         matched = observed = ever_near = prior_observed = 0
         approach_errors = []
         outcomes = Counter()
-        for rows in tracks.values():
+        for key, rows in tracks.items():
+            def record_gap(start, end):
+                on_reporting_gap(key, start, end)
+
             for entry in entries:
                 # Truth is consulted only here, after blind replay. Measure
                 # same-time error on the last aligned report in the preceding
@@ -446,7 +453,8 @@ def labeled_entry_regression(baseline, candidate, reference, polygon, entries=No
                     stamp, error = prior[-1]
                     if entry - stamp <= 1000:
                         approach_errors.append(error)
-                is_observed, outcome = strict_room_crossing(rows, reference, times, polygon, entry, lookahead)
+                is_observed, outcome = strict_room_crossing(rows, reference, times, polygon, entry, lookahead,
+                                                            record_gap if on_reporting_gap is not None else None)
                 observed += is_observed
                 matched += outcome == "matched"
                 outcomes[outcome] += 1
@@ -493,8 +501,103 @@ def prepare_entry_control(session, reference, polygon, target):
     return len(entries), windows
 
 
-def score_entry_control(track, windows, reference, polygon, seeds, seeded):
+CADENCE_FIELDS = ("session", "run", "t_ms", "published", "reference_available", "estimate_present")
+
+
+def load_entry_cadence(path, windows, seeds):
     tracks = {}
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if tuple(reader.fieldnames or ()) != CADENCE_FIELDS:
+            raise ReplayError("Invalid entry-cadence columns.")
+        for row in reader:
+            key = row["session"], int(row["run"])
+            if key[0] not in windows or not 1 <= key[1] <= seeds:
+                raise ReplayError("Unmatched entry-cadence track.")
+            stamp = int(row["t_ms"]) - windows[key[0]][1]
+            flags = tuple(row[field] for field in CADENCE_FIELDS[3:])
+            if any(flag not in {"0", "1"} for flag in flags) or (flags[0] == "1" and flags[2] == "0"):
+                raise ReplayError("Invalid entry-cadence state.")
+            tracks.setdefault(key, {}).setdefault(stamp, []).append(tuple(flag == "1" for flag in flags))
+    return tracks
+
+
+def crop_input_times(fixtures, name, offset):
+    with (fixtures / name / "imu.csv").open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.reader(stream)
+        header = next(rows, [])
+        if not header or header[0] != "t_ms":
+            raise ReplayError("Invalid entry-control IMU columns.")
+        return [int(row[0]) - offset for row in rows if row]
+
+
+def entry_cadence_summary(path, fixtures, windows, seeds, gaps, track_flags):
+    """Only examine ticks strictly between the exact rejected crossing reports."""
+    summary = {"reporting_gaps": len(gaps), "diagnosed_gaps": 0, "gap_kinds": {}, "interior_ticks": {}}
+    try:
+        cadence = load_entry_cadence(path, windows, seeds)
+    except FileNotFoundError:
+        return {**summary, "unavailable": "no cadence CSV"}
+    except (OSError, TypeError, ValueError, KeyError, ReplayError, csv.Error):
+        return {**summary, "unavailable": "invalid cadence CSV"}
+    if not cadence:
+        return {**summary, "unavailable": "empty cadence CSV"}
+    counts, tick_counts = Counter(), Counter()
+    # Tick states are mutually exclusive except the explicit additionally
+    # missing-reference count, which annotates unpublished/absent estimates.
+    input_times = {}
+    for key, (start, end) in gaps.items():
+        if end <= start:
+            counts["duplicate_report_time" if end == start else "non_forward_report_time"] += 1
+            continue
+        cadence_track, ordinary_track = cadence.get(key, {}), track_flags[key]
+        endpoint_state = [(True, True, True)]
+        # An absent reported endpoint invalidates coverage claims for this gap.
+        if any(cadence_track.get(t) != endpoint_state for t in (start, end)):
+            counts["missing_or_ambiguous_endpoints"] += 1
+            continue
+        between = {t: flags for t, flags in cadence_track.items() if start < t < end}
+        ordinary = {t: states for t, states in ordinary_track.items() if start < t < end}
+        if (any(len(flags) != 1 for flags in between.values())
+                or any(len(states) != 1 for states in ordinary.values())
+                or not ordinary.keys() <= between.keys()
+                or any(ordinary.get(t) != ([flags[0][0]] if flags[0][1] else None)
+                       for t, flags in between.items())
+                or any(flags[0][0] and flags[0][1] for flags in between.values())):
+            counts["track_cadence_disagree"] += 1
+            continue
+        if between:
+            counts["intermediate_fusion_ticks"] += 1
+            for [(published, ref_available, estimate_present)] in between.values():
+                if published:
+                    tick_counts["published_but_reference_gated"] += 1
+                else:
+                    tick_counts["unpublished_estimate" if estimate_present else "no_estimate"] += 1
+                    if not ref_available:
+                        tick_counts["also_missing_reference"] += 1
+        else:
+            name = key[0]
+            if name not in input_times:
+                try:
+                    input_times[name] = (crop_input_times(fixtures, name, windows[name][1])
+                                         if fixtures is not None else None)
+                except (OSError, ValueError, ReplayError, csv.Error):
+                    input_times[name] = None
+            imu = input_times[name]
+            if not imu or min(imu) > start or max(imu) < end:
+                counts["no_fusion_ticks_imu_unknown"] += 1
+            elif any(start < t < end for t in imu):
+                counts["no_fusion_ticks_despite_imu_csv_rows"] += 1
+            else:
+                counts["no_intermediate_imu_csv_rows"] += 1
+    unknown = counts["missing_or_ambiguous_endpoints"] + counts["track_cadence_disagree"]
+    return {**summary, "diagnosed_gaps": sum(counts.values()) - unknown,
+            "gap_kinds": {name: count for name, count in sorted(counts.items()) if count},
+            "interior_ticks": dict(sorted(tick_counts.items()))}
+
+
+def score_entry_control(track, windows, reference, polygon, seeds, seeded, cadence=None, fixtures=None):
+    tracks, track_flags, gaps = {}, {}, {}
     with track.open(encoding="utf-8", newline="") as stream:
         for row in csv.DictReader(stream):
             key = row["session"], int(row["run"])
@@ -503,6 +606,8 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded):
             if not seeded and (row["ref_x"] or row["ref_y"]):
                 raise ReplayError("Unexpected reference data in unseeded entry control.")
             t = int(row["t_ms"]) - windows[key[0]][1]
+            if cadence is not None:
+                track_flags.setdefault(key, {}).setdefault(t, []).append(row["published"] == "1")
             point = None
             if row["published"] == "1" and row["est_x"] and row["est_y"]:
                 xy = float(row["est_x"]), float(row["est_y"])
@@ -517,7 +622,11 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded):
         outcomes["no_output_track"] = missing
     for name, (entry, _) in windows.items():
         group = {key: sorted(rows, key=lambda row: row[2]) for key, rows in tracks.items() if key[0] == name}
-        counts = labeled_entry_regression(group, {}, reference, polygon, entries=[entry], lookahead=False)["baseline"]
+        def collect_gap(key, start, end):
+            gaps[key] = (start, end)
+
+        counts = labeled_entry_regression(group, {}, reference, polygon, entries=[entry], lookahead=False,
+                                          on_reporting_gap=collect_gap if cadence is not None else None)["baseline"]
         outcomes.update(counts["crossing_outcomes"])
         for key in ("matched", "observed"):
             result[key] += counts[key]
@@ -532,28 +641,38 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded):
                     result["recent_within_2m"] += int(math.dist(point, truth) <= 200)
                     break
     result["crossing_outcomes"] = dict(sorted(outcomes.items()))
+    if cadence is not None:
+        result["cadence"] = entry_cadence_summary(cadence, fixtures, windows, seeds, gaps, track_flags)
     if not tracks:
         result["unavailable"] = "no evaluator tracks"
     return result
 
 
 def run_entry_control(swift, package, scratch, root, variant, map_path, survey, fixtures,
-                      windows, reference, polygon, seeds, env):
+                      windows, reference, polygon, seeds, env, cadence_diagnostics=False):
     result = {}
     for label, flags in (
         ("unseeded", ["--no-reference"]),
         ("known-start", ["--oracle-start", "--start-heading", "unknown", "--no-tracking-calibration"]),
     ):
         track = root / f"entry-control-{variant}-{label}.csv"
+        cadence = (root / f"entry-cadence-{variant}-{label}.csv"
+                   if cadence_diagnostics and variant == "candidate" and label == "known-start" else None)
         with (root / f"entry-control-{variant}-{label}.log").open("w", encoding="utf-8") as log:
             command = [swift, "run", "-c", "release", "--package-path", str(package), *scratch,
                        "hpass-eval", "--map", str(map_path), "--build", ",".join(map(str, survey)),
                        "--test", ",".join(str(fixtures / name) for name in windows),
                        "--map-build", "production", "--motion", "pdr-imu", "--no-ble", "--no-cold-compass",
                        "--rooms", "--carry-motion", "--runs", str(seeds), "--track-out", str(track), *flags]
-            process = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+            args = command + (["--cadence-out", str(cadence)] if cadence is not None else [])
+            process = subprocess.run(args, env=env, stdout=log, stderr=subprocess.STDOUT)
+            if process.returncode and cadence is not None:
+                # Optional diagnostic failure must not suppress the original control arm.
+                cadence.unlink(missing_ok=True)
+                process = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
         result[label] = ({"unavailable": "evaluator failed"} if process.returncode else
-                         score_entry_control(track, windows, reference, polygon, seeds, label == "known-start"))
+                         score_entry_control(track, windows, reference, polygon, seeds, label == "known-start",
+                                             cadence=cadence, fixtures=fixtures))
     return result
 
 
@@ -873,6 +992,17 @@ def markdown(result):
                                  'last aligned pre-entry reports within 2 m.')
                 if outcomes := format_crossing_outcomes(counts):
                     lines.append(outcomes)
+                if cadence := counts.get("cadence"):
+                    lines.append(f'  Reporting-gap cadence: {cadence["diagnosed_gaps"]}/'
+                                 f'{cadence["reporting_gaps"]} classified (pre-reference Fusion outputs only; '
+                                 'IMU CSV rows do not prove sensor samples were accepted).')
+                    if cadence.get("unavailable"):
+                        lines.append(f'  Cadence unavailable: {cadence["unavailable"]}.')
+                    for title, column in (("Gap classifications", "gap_kinds"),
+                                          ("Intermediate Fusion tick states", "interior_ticks")):
+                        if states := cadence[column]:
+                            lines.append(f"  {title}: " + ", ".join(
+                                f"`{state}`: {count}" for state, count in states.items()) + ".")
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '
@@ -895,7 +1025,7 @@ def main(argv=None):
                         help="File listing extra live session names (one per line, # comments) replayed and reported separately.")
     parser.add_argument("--prepare-only", action="store_true", help="Check access to every dev input without compiling Swift.")
     parser.add_argument("--entry-control", action="store_true",
-                        help="Also report a cropped known-position/unknown-heading doorway diagnostic.")
+                        help="Report a cropped known-position/unknown-heading doorway diagnostic, including candidate cadence.")
     args = parser.parse_args(argv)
     if args.runs <= 0:
         parser.error("--runs must be positive.")
@@ -983,7 +1113,8 @@ def main(argv=None):
                     try:
                         control["variants"][name] = run_entry_control(
                             swift, package, scratch, root, name, map_path, survey, control_fixtures,
-                            control_windows, control_ref, control_polygon, args.runs, env)
+                            control_windows, control_ref, control_polygon, args.runs, env,
+                            cadence_diagnostics=True)
                     except (OSError, ValueError, KeyError, ReplayError):
                         control["unavailable"] = "one or more control arms emitted invalid tracks"
             if any(p.name == DOOR_REGRESSION_SESSION for p in live + extra):
