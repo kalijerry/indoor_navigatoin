@@ -102,10 +102,10 @@ class OfficeWallReplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             track, cadence = root / "track.csv", root / "cadence.csv"
-            track.write_text("session,run,t_ms,published,est_x,est_y,ref_x,ref_y\n"
-                             "trial-1,1,65750,1,-50,0,-50,0\n"
-                             "trial-1,1,65800,0,20,0,-50,0\n"
-                             "trial-1,1,66400,1,50,0,50,0\n")
+            track.write_text("session,run,t_ms,published,est_x,est_y,ref_x,ref_y,converged\n"
+                             "trial-1,1,65750,1,-50,0,-50,0,1\n"
+                             "trial-1,1,65800,0,20,0,-50,0,0\n"
+                             "trial-1,1,66400,1,50,0,50,0,1\n")
             header = ",".join(replay.CADENCE_FIELDS) + "\n"
             endpoints = "trial-1,1,65750,1,1,1\ntrial-1,1,66400,1,1,1\n"
             cadence.write_text(header + endpoints
@@ -124,7 +124,32 @@ class OfficeWallReplayTests(unittest.TestCase):
                 "reporting_gaps": 1, "diagnosed_gaps": 1, "gap_kinds": {"intermediate_fusion_ticks": 1},
                 "interior_ticks": {"unpublished_estimate": 1, "published_but_reference_gated": 1,
                                    "also_missing_reference": 1, "no_estimate": 1},
+                "unpublished_convergence": {"unconverged": 1},
             })
+            original = track.read_text()
+            for flags, outcome in [
+                ("65800,0,20,0,-50,0,1", "room_only"),
+                ("65800,0,20,0,-50,0,?", "convergence_state_unknown"),
+                ("65800,0,nan,0,-50,0,1", "convergence_state_unknown"),
+                ("65800,0,,0,-50,0,1", "convergence_state_unknown"),
+            ]:
+                with self.subTest(outcome=outcome, flags=flags):
+                    track.write_text(original.replace("65800,0,20,0,-50,0,0", flags))
+                    mutated = replay.score_entry_control(track, windows, ref, poly, 1, seeded=True,
+                                                         cadence=cadence, fixtures=root)
+                    changed = mutated.pop("cadence")
+                    self.assertEqual(mutated, expected)
+                    self.assertEqual(changed["interior_ticks"], detail["interior_ticks"])
+                    self.assertEqual(changed["unpublished_convergence"], {outcome: 1})
+            original_cadence = cadence.read_text()
+            cadence.write_text(original_cadence.replace("65800,0,1,1", "65800,0,0,1"))
+            track.write_text(original.replace("trial-1,1,65800,0,20,0,-50,0,0\n", ""))
+            unreferenced = replay.score_entry_control(track, windows, ref, poly, 1, seeded=True,
+                                                      cadence=cadence, fixtures=root)
+            self.assertEqual(unreferenced["cadence"]["unpublished_convergence"],
+                             {"convergence_state_unknown": 1})
+            self.assertEqual(unreferenced["cadence"]["interior_ticks"]["unpublished_estimate"], 1)
+            track.write_text(original)
             cadence.write_text(header + endpoints)
             # Ordinary track retained an intermediate unpublished row, so the absent cadence tick
             # cannot be mislabeled as no fusion.

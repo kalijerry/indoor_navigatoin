@@ -533,7 +533,7 @@ def crop_input_times(fixtures, name, offset):
 
 def entry_cadence_summary(path, fixtures, windows, seeds, gaps, track_flags):
     """Only examine ticks strictly between the exact rejected crossing reports."""
-    summary = {"reporting_gaps": len(gaps), "diagnosed_gaps": 0, "gap_kinds": {}, "interior_ticks": {}}
+    summary = {"reporting_gaps": len(gaps), "diagnosed_gaps": 0, "gap_kinds": {}, "interior_ticks": {}, "unpublished_convergence": {}}
     try:
         cadence = load_entry_cadence(path, windows, seeds)
     except FileNotFoundError:
@@ -542,7 +542,7 @@ def entry_cadence_summary(path, fixtures, windows, seeds, gaps, track_flags):
         return {**summary, "unavailable": "invalid cadence CSV"}
     if not cadence:
         return {**summary, "unavailable": "empty cadence CSV"}
-    counts, tick_counts = Counter(), Counter()
+    counts, tick_counts, convergence = Counter(), Counter(), Counter()
     # Tick states are mutually exclusive except the explicit additionally
     # missing-reference count, which annotates unpublished/absent estimates.
     input_times = {}
@@ -561,20 +561,31 @@ def entry_cadence_summary(path, fixtures, windows, seeds, gaps, track_flags):
         if (any(len(flags) != 1 for flags in between.values())
                 or any(len(states) != 1 for states in ordinary.values())
                 or not ordinary.keys() <= between.keys()
-                or any(ordinary.get(t) != ([flags[0][0]] if flags[0][1] else None)
+                or any((ordinary[t][0][0] if t in ordinary else None)
+                       != (str(int(flags[0][0])) if flags[0][1] else None)
                        for t, flags in between.items())
                 or any(flags[0][0] and flags[0][1] for flags in between.values())):
             counts["track_cadence_disagree"] += 1
             continue
         if between:
             counts["intermediate_fusion_ticks"] += 1
-            for [(published, ref_available, estimate_present)] in between.values():
+            for t, [(published, ref_available, estimate_present)] in between.items():
                 if published:
                     tick_counts["published_but_reference_gated"] += 1
                 else:
                     tick_counts["unpublished_estimate" if estimate_present else "no_estimate"] += 1
                     if not ref_available:
                         tick_counts["also_missing_reference"] += 1
+                    if estimate_present:
+                        # In this evaluator, published = converged && !roomOnly.
+                        # Only a joined, finite estimate with a valid convergence
+                        # flag can identify the converged-but-room-only case.
+                        state = "convergence_state_unknown"
+                        if ref_available:
+                            _, converged, finite_estimate = ordinary[t][0]
+                            if finite_estimate and converged in {"0", "1"}:
+                                state = "room_only" if converged == "1" else "unconverged"
+                        convergence[state] += 1
         else:
             name = key[0]
             if name not in input_times:
@@ -593,7 +604,8 @@ def entry_cadence_summary(path, fixtures, windows, seeds, gaps, track_flags):
     unknown = counts["missing_or_ambiguous_endpoints"] + counts["track_cadence_disagree"]
     return {**summary, "diagnosed_gaps": sum(counts.values()) - unknown,
             "gap_kinds": {name: count for name, count in sorted(counts.items()) if count},
-            "interior_ticks": dict(sorted(tick_counts.items()))}
+            "interior_ticks": dict(sorted(tick_counts.items())),
+            "unpublished_convergence": dict(sorted(convergence.items()))}
 
 
 def score_entry_control(track, windows, reference, polygon, seeds, seeded, cadence=None, fixtures=None):
@@ -607,7 +619,12 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded, caden
                 raise ReplayError("Unexpected reference data in unseeded entry control.")
             t = int(row["t_ms"]) - windows[key[0]][1]
             if cadence is not None:
-                track_flags.setdefault(key, {}).setdefault(t, []).append(row["published"] == "1")
+                try:
+                    finite_estimate = all(math.isfinite(float(row.get(field))) for field in ("est_x", "est_y"))
+                except (TypeError, ValueError):
+                    finite_estimate = False
+                track_flags.setdefault(key, {}).setdefault(t, []).append(
+                    (row["published"], row.get("converged"), finite_estimate))
             point = None
             if row["published"] == "1" and row["est_x"] and row["est_y"]:
                 xy = float(row["est_x"]), float(row["est_y"])
@@ -999,7 +1016,8 @@ def markdown(result):
                     if cadence.get("unavailable"):
                         lines.append(f'  Cadence unavailable: {cadence["unavailable"]}.')
                     for title, column in (("Gap classifications", "gap_kinds"),
-                                          ("Intermediate Fusion tick states", "interior_ticks")):
+                                          ("Intermediate Fusion tick states", "interior_ticks"),
+                                          ("Unpublished estimates by convergence", "unpublished_convergence")):
                         if states := cadence[column]:
                             lines.append(f"  {title}: " + ", ".join(
                                 f"`{state}`: {count}" for state, count in states.items()) + ".")
