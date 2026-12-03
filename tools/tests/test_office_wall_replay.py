@@ -81,9 +81,16 @@ class OfficeWallReplayTests(unittest.TestCase):
         missing = track([None] * 3 + [(40, 50), (60, 50), (80, 50)])
         too_early = track([(-80, 50), (40, 50), (50, 50), (40, 50), (60, 50), (80, 50)])
         self.assertIsNone(replay.labeled_entry_regression(old, good, ref, None))
-        self.assertEqual(replay.labeled_entry_regression(old, good, ref, poly), {
-            "entries": 1, "baseline": {"matched": 0, "observed": 1, "eligible": 1},
-            "candidate": {"matched": 1, "observed": 1, "eligible": 1}})
+        score = replay.labeled_entry_regression(old, good, ref, poly)
+        self.assertEqual(score["entries"], 1)
+        self.assertEqual([score[k]["matched"] for k in ("baseline", "candidate")], [0, 1])
+        self.assertEqual(score["candidate"]["approach"], {
+            "scored": 1, "median_m": 0.0, "within_1_5m": 1, "over_3_5m": 0,
+            "ever_within_2m": 1, "prior_observed": 1})
+        bad_approach = replay.labeled_entry_regression(old, jump, ref, poly)["candidate"]["approach"]
+        self.assertEqual(bad_approach["median_m"], 3.6)
+        self.assertEqual(bad_approach["over_3_5m"], 1)
+        self.assertEqual(bad_approach["ever_within_2m"], 0)
         self.assertEqual(replay.labeled_entry_regression(old, jump, ref, poly)["candidate"]["matched"], 0)
         self.assertEqual(replay.labeled_entry_regression(old, too_early, ref, poly)["candidate"]["matched"], 0)
         self.assertEqual(replay.labeled_entry_regression(old, missing, ref, poly)["candidate"]["observed"], 0)

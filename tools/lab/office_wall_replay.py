@@ -352,9 +352,27 @@ def labeled_entry_regression(baseline, candidate, reference, polygon):
         return {"entries": 0}
     result = {"entries": len(entries)}
     for label, tracks in (("baseline", baseline), ("candidate", candidate)):
-        matched = observed = 0
+        matched = observed = ever_near = prior_observed = 0
+        approach_errors = []
         for rows in tracks.values():
             for entry in entries:
+                # Truth is consulted only here, after blind replay. Measure
+                # same-time error on the last aligned report in the preceding
+                # second. Larger errors can require upstream localization
+                # rather than a short correction at the doorway.
+                prior = []
+                for _, reported, stamp, _ in rows:
+                    if stamp is None or stamp >= entry or reported is None:
+                        continue
+                    actual = visual_point(reference, times, stamp)
+                    if actual is not None:
+                        prior.append((stamp, math.dist(reported, actual) / 100))
+                if prior:
+                    prior_observed += 1
+                    ever_near += int(any(error <= 2 for _, error in prior))
+                    stamp, error = prior[-1]
+                    if entry - stamp <= 1000:
+                        approach_errors.append(error)
                 # Three seconds after visual entry: must publish inside the room,
                 # near aligned ground truth, without arrival via a >3 m jump.
                 segment = [(r[2], r[1]) for r in rows if r[2] is not None
@@ -379,7 +397,14 @@ def labeled_entry_regression(baseline, candidate, reference, polygon):
                             and math.dist(point, truth) <= 200):
                         matched += 1
                     break
-        result[label] = {"matched": matched, "observed": observed, "eligible": len(entries) * len(tracks)}
+        result[label] = {"matched": matched, "observed": observed, "eligible": len(entries) * len(tracks),
+                         "approach": {
+                             "scored": len(approach_errors),
+                             "median_m": statistics.median(approach_errors) if approach_errors else None,
+                             "within_1_5m": sum(error <= 1.5 for error in approach_errors),
+                             "over_3_5m": sum(error > 3.5 for error in approach_errors),
+                             "ever_within_2m": ever_near, "prior_observed": prior_observed,
+                         }}
     return result
 
 
@@ -663,6 +688,12 @@ def markdown(result):
                 counts = entry[label]
                 lines.append(f'- {label.title()}: {counts["matched"]}/{counts["eligible"]} matched; '
                              f'{counts["observed"]}/{counts["eligible"]} had observable reports.')
+                a = counts["approach"]
+                median = "n/a" if a["median_m"] is None else f'{a["median_m"]:.2f} m'
+                lines.append(f'  Last aligned pre-entry error: {median} median '
+                             f'({a["scored"]}/{counts["eligible"]} recent); '
+                             f'{a["within_1_5m"]} within 1.5 m, {a["over_3_5m"]} over 3.5 m; '
+                             f'{a["ever_within_2m"]}/{a["prior_observed"]} ever within 2 m before entry.')
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '
