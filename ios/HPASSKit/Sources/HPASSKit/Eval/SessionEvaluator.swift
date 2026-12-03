@@ -373,6 +373,68 @@ public enum SessionEvaluator {
         public let published: Bool
         public let referenceAvailable: Bool
         public let estimatePresent: Bool
+        public let roomTopMass: Double?
+        public let roomSecondMass: Double?
+        public let sharedDoorNear: Bool?
+        public let sharedOpenSeam: Bool?
+    }
+
+    /// Report-only. No estimator call, widened door geometry, IDs, or coordinates leave this helper.
+    static func replayCadencePoint(tMs: Int64, estimate: MagneticEstimate?, referenceAvailable: Bool, walkable: WalkableMap?) -> ReplayCadencePoint {
+        let top = estimate.flatMap { $0.roomId == nil ? nil : $0.roomMass }
+        let second = estimate.flatMap { $0.roomRunnerUpId == nil ? nil : $0.roomRunnerUpMass }
+        var near: Bool?, seam: Bool?
+        if let e = estimate, let topId = e.roomId, let secondId = e.roomRunnerUpId,
+           topId != secondId, let w = walkable, let graph = w.rooms, graph.hasExplicitUnits {
+            let a = graph.rooms.indices.filter { graph.rooms[$0].id == topId }
+            let b = graph.rooms.indices.filter { graph.rooms[$0].id == secondId }
+            if a.count == 1, b.count == 1 {
+                let pair = Set([a[0], b[0]])
+                seam = graph.doorRooms.dropFirst(graph.doors.count).contains { Set($0) == pair }
+                let listed = graph.doors.indices.filter { Set(graph.doorRooms[$0]) == pair }
+                // The graph associates labels using its raster's expanded depth. Check
+                // real side membership with the original room polygons before trusting it.
+                let physical = listed.filter { i in
+                    let d = graph.doors[i]
+                    guard d.center.x.isFinite, d.center.y.isFinite, d.width.isFinite,
+                          d.thickness.isFinite, d.rotationDeg.isFinite, d.width > 0, d.thickness >= 0
+                    else { return false }
+                    let angle = d.rotationDeg * .pi / 180
+                    let tangent = Point2(cos(angle), sin(angle)), normal = Point2(-sin(angle), cos(angle))
+                    for fraction in [0.0, -0.25, 0.25] {
+                        let axis = d.center + tangent * (fraction * d.width)
+                        for offset in [5.0, 15.0, 25.0] {
+                            let step = normal * (d.thickness / 2 + offset)
+                            let left = axis - step, right = axis + step
+                            let leftRooms = pair.filter { pointInPolygon(left, graph.rooms[$0].polygon) }
+                            let rightRooms = pair.filter { pointInPolygon(right, graph.rooms[$0].polygon) }
+                            if leftRooms.count == 1, rightRooms.count == 1, leftRooms != rightRooms,
+                               w.wallMotionIsClear(from: left, to: right) { return true }
+                        }
+                    }
+                    return false
+                }
+                // Near = <= 100 cm to a clamped point on the original opening's
+                // centerline segment (not the wider raster connectivity region).
+                if e.position.x.isFinite, e.position.y.isFinite {
+                    if physical.contains(where: { i in
+                        let d = graph.doors[i]
+                        let angle = d.rotationDeg * .pi / 180
+                        let tangent = Point2(cos(angle), sin(angle))
+                        let along = (e.position - d.center).dot(tangent)
+                        let nearest = d.center + tangent * min(max(along, -d.width / 2), d.width / 2)
+                        return e.position.distance(to: nearest) <= 100
+                    }) {
+                        near = true
+                    } else if physical.count == listed.count {
+                        near = false
+                    }
+                }
+            }
+        }
+        return ReplayCadencePoint(tMs: tMs, published: estimate.map { $0.converged && !$0.roomOnly } ?? false,
+                                   referenceAvailable: referenceAvailable, estimatePresent: estimate != nil,
+                                   roomTopMass: top, roomSecondMass: second, sharedDoorNear: near, sharedOpenSeam: seam)
     }
 
     public static func evaluate(dir: URL, map: StoreMap, field: MagneticFieldMap, ble: BLEFingerprintMap?,
@@ -559,8 +621,9 @@ public enum SessionEvaluator {
             let r = refAt(t)
             let e = sh.estimate
             let published = e.map { $0.converged && !$0.roomOnly } ?? false
-            cadence?(ReplayCadencePoint(tMs: t, published: published,
-                                        referenceAvailable: r != nil, estimatePresent: e != nil))
+            if let cadence {
+                cadence(replayCadencePoint(tMs: t, estimate: e, referenceAvailable: r != nil, walkable: walkable))
+            }
             guard let cb = onTrack, skipReference || r != nil else { return }
             var tp = TrackPoint(tMs: t, estimate: e?.position, converged: e?.converged ?? false,
                                 uncertaintyCm: e?.uncertaintyCm,

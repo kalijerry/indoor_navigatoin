@@ -167,6 +167,84 @@ class OfficeWallReplayTests(unittest.TestCase):
             self.assertEqual(detail["unavailable"], "no cadence CSV")
             self.assertEqual(detail["reporting_gaps"], 1)
 
+    def test_room_only_posterior_uses_same_joined_gap_and_keeps_proxy_separate(self):
+        poly = [(0, -100), (500, -100), (500, 100), (0, 100)]
+        ref = [(t, (-50 if t < 12000 else 50, 0)) for t in range(11000, 15001, 250)]
+        name = "fixture-private-name"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            track, cadence = root / "track.csv", root / "cadence.csv"
+            track_rows = [
+                "65750,1,-50,0,-50,0,1",
+                "65900,0,-50,0,-50,0,1",
+                "66000,0,50,0,50,0,1",
+                "66050,0,450,0,50,0,1",
+                "66100,0,50,0,50,0,1",
+                "66150,0,50,0,50,0,0",
+                "66400,1,50,0,50,0,1",
+                "66600,0,450,0,50,0,1",
+            ]
+            tick_rows = [
+                "65750,1,1,1,,,",
+                "65900,0,1,1,0.45,0.30,0,1",
+                "66000,0,1,1,0.59,0.26,1,0",
+                "66050,0,1,1,0.60,0.30,1,",
+                "66100,0,1,1,0.60,0.48,1,0",
+                "66150,0,1,1,0.60,0.35,1,0",
+                "66400,1,1,1,,,,",
+                "66600,0,1,1,0.60,0.35,1,0",
+            ]
+            # Blank optional fields used on the endpoints.
+            tick_rows[0] += ","
+            track.write_text("session,run,t_ms,published,est_x,est_y,ref_x,ref_y,converged\n"
+                             + "".join(f"{name},1,{row}\n" for row in track_rows))
+            header = replay.CADENCE_FIELDS + replay.CADENCE_ROOM_FIELDS + replay.CADENCE_SEAM_FIELDS
+            cadence.write_text(",".join(header) + "\n" + "".join(f"{name},1,{row}\n" for row in tick_rows))
+            windows = {name: (12000, 54000)}
+            plain = replay.score_entry_control(track, windows, ref, poly, 1, seeded=True)
+            result = replay.score_entry_control(track, windows, ref, poly, 1, seeded=True, cadence=cadence)
+            cadence_counts = result.pop("cadence")
+            proxy = result.pop("converged_dot_proxy")
+            self.assertEqual(result, plain)
+            self.assertEqual(result["crossing_outcomes"], {"reporting_gap": 1})
+            self.assertEqual(proxy, {"eligible": 1, "matched": 1, "observed": 1,
+                                     "crossing_outcomes": {"matched": 1}})
+            self.assertEqual(cadence_counts["unpublished_convergence"], {"room_only": 4, "unconverged": 1})
+            self.assertEqual(cadence_counts["room_only_posterior"], {
+                "room_only_ticks": 4, "pair_present": 3, "pair_unavailable": 1, "invalid_room_fields": 1,
+                "pair_mass_ge_85pct": 2, "pair_mass_below_85pct": 1,
+                "shared_door_near": 2, "shared_door_not_near": 1, "shared_door_unknown": 1,
+                "shared_open_seam": 1, "no_shared_open_seam": 1, "shared_open_seam_unknown": 2,
+                "pair_mass_and_near_door": 2, "visual_aligned": 4, "visual_within_2m": 3,
+                "pair_mass_and_near_door_visual_aligned": 2, "pair_mass_and_near_door_visual_within_2m": 1,
+            })
+            report = repr(cadence_counts) + repr(proxy)
+            for private in (name, "66000", "12000"):
+                self.assertNotIn(private, report)
+
+    def test_room_cadence_preserves_legacy_and_validates_optional_columns(self):
+        def parse(top, second, door, seam=""):
+            return replay.cadence_room_state(dict(zip(replay.CADENCE_ROOM_FIELDS + replay.CADENCE_SEAM_FIELDS,
+                                                      (top, second, door, seam))))
+        self.assertEqual(parse("0.52", "", ""), (0.52, None, None, None))
+        self.assertEqual(parse("", "", ""), (None, None, None, None))
+        self.assertEqual(parse("0.52", "0.3", "0", "1"), (0.52, 0.3, False, True))
+        for args in (("nan", "0.3", "1"), ("0.2", "0.3", ""), ("0.9", "0.2", ""),
+                     ("0.5", "", "1"), ("0.5", "0.2", "x"), ("0.9", "0.1", "", "x")):
+            self.assertIsNone(parse(*args))
+        with tempfile.TemporaryDirectory() as temp:
+            cadence = Path(temp) / "cadence.csv"
+            row = "trial-1,1,60000,1,1,1"
+            windows = {"trial-1": (1, 60000)}
+            cadence.write_text(",".join(replay.CADENCE_FIELDS) + "\n" + row + "\n")
+            legacy, posterior = replay.load_entry_cadence(cadence, windows, 1)
+            self.assertIsNone(posterior)
+            cadence.write_text(",".join(replay.CADENCE_FIELDS + replay.CADENCE_ROOM_FIELDS)
+                               + "\n" + row + ",0.5,0.2,0\n")
+            modern, posterior = replay.load_entry_cadence(cadence, windows, 1)
+            self.assertEqual(modern, legacy)
+            self.assertEqual(posterior, {("trial-1", 1): {0: (0.5, 0.2, False, None)}})
+
     def test_cadence_counts_no_fusion_with_or_without_input_and_nonforward_time(self):
         name = "trial-1"
         windows = {name: (12000, 54000)}

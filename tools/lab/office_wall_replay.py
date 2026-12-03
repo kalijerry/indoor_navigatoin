@@ -504,12 +504,36 @@ def prepare_entry_control(session, reference, polygon, target):
 CADENCE_FIELDS = ("session", "run", "t_ms", "published", "reference_available", "estimate_present")
 
 
+CADENCE_ROOM_FIELDS = ("room_top_mass", "room_second_mass", "shared_door_near")
+CADENCE_SEAM_FIELDS = ("shared_open_seam",)
+ROOM_PAIR_EXPLORATORY_MASS = 0.85
+
+
+def cadence_room_state(row):
+    """Optional telemetry failures cannot erase otherwise valid cadence data."""
+    try:
+        top, second = (float(row[name]) if row[name] != "" else None for name in CADENCE_ROOM_FIELDS[:2])
+        door = row["shared_door_near"]
+        seam = row.get("shared_open_seam", "")
+        if (any(m is not None and (not math.isfinite(m) or not 0 <= m <= 1) for m in (top, second))
+                or (second is not None and (top is None or second > top or math.fsum((top, second)) > 1 + 1e-9))
+                or any(field not in {"", "0", "1"} for field in (door, seam))
+                or ((door or seam) and (second is None or second <= 0))):
+            return None
+        return top, second, (door == "1" if door else None), (seam == "1" if seam else None)
+    except (TypeError, ValueError):
+        return None
+
+
 def load_entry_cadence(path, windows, seeds):
-    tracks = {}
+    tracks, room_states = {}, {}
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream)
-        if tuple(reader.fieldnames or ()) != CADENCE_FIELDS:
+        fields = tuple(reader.fieldnames or ())
+        if fields not in {CADENCE_FIELDS, CADENCE_FIELDS + CADENCE_ROOM_FIELDS,
+                          CADENCE_FIELDS + CADENCE_ROOM_FIELDS + CADENCE_SEAM_FIELDS}:
             raise ReplayError("Invalid entry-cadence columns.")
+        has_room_fields = len(fields) > len(CADENCE_FIELDS)
         for row in reader:
             key = row["session"], int(row["run"])
             if key[0] not in windows or not 1 <= key[1] <= seeds:
@@ -519,7 +543,9 @@ def load_entry_cadence(path, windows, seeds):
             if any(flag not in {"0", "1"} for flag in flags) or (flags[0] == "1" and flags[2] == "0"):
                 raise ReplayError("Invalid entry-cadence state.")
             tracks.setdefault(key, {}).setdefault(stamp, []).append(tuple(flag == "1" for flag in flags))
-    return tracks
+            if has_room_fields:
+                room_states.setdefault(key, {})[stamp] = cadence_room_state(row)
+    return tracks, room_states if has_room_fields else None
 
 
 def crop_input_times(fixtures, name, offset):
@@ -531,18 +557,19 @@ def crop_input_times(fixtures, name, offset):
         return [int(row[0]) - offset for row in rows if row]
 
 
-def entry_cadence_summary(path, fixtures, windows, seeds, gaps, track_flags):
+def entry_cadence_summary(path, fixtures, windows, seeds, gaps, track_flags, reference=()):
     """Only examine ticks strictly between the exact rejected crossing reports."""
     summary = {"reporting_gaps": len(gaps), "diagnosed_gaps": 0, "gap_kinds": {}, "interior_ticks": {}, "unpublished_convergence": {}}
     try:
-        cadence = load_entry_cadence(path, windows, seeds)
+        cadence, room_states = load_entry_cadence(path, windows, seeds)
     except FileNotFoundError:
         return {**summary, "unavailable": "no cadence CSV"}
     except (OSError, TypeError, ValueError, KeyError, ReplayError, csv.Error):
         return {**summary, "unavailable": "invalid cadence CSV"}
     if not cadence:
         return {**summary, "unavailable": "empty cadence CSV"}
-    counts, tick_counts, convergence = Counter(), Counter(), Counter()
+    counts, tick_counts, convergence, posterior = Counter(), Counter(), Counter(), Counter()
+    ref_times = [t for t, _ in reference]
     # Tick states are mutually exclusive except the explicit additionally
     # missing-reference count, which annotates unpublished/absent estimates.
     input_times = {}
@@ -582,10 +609,40 @@ def entry_cadence_summary(path, fixtures, windows, seeds, gaps, track_flags):
                         # flag can identify the converged-but-room-only case.
                         state = "convergence_state_unknown"
                         if ref_available:
-                            _, converged, finite_estimate = ordinary[t][0]
-                            if finite_estimate and converged in {"0", "1"}:
+                            _, converged, estimate = ordinary[t][0]
+                            if estimate is not None and converged in {"0", "1"}:
                                 state = "room_only" if converged == "1" else "unconverged"
                         convergence[state] += 1
+                        if state == "room_only" and room_states is not None:
+                            posterior["room_only_ticks"] += 1
+                            room_state = room_states.get(key, {}).get(t)
+                            if room_state is None:
+                                posterior["invalid_room_fields"] += 1
+                                top = second = near_door = open_seam = None
+                            else:
+                                top, second, near_door, open_seam = room_state
+                            paired = top is not None and second is not None and second > 0
+                            enough = paired and math.fsum((top, second)) + 1e-9 >= ROOM_PAIR_EXPLORATORY_MASS
+                            posterior["pair_present" if paired else "pair_unavailable"] += 1
+                            if paired:
+                                posterior["pair_mass_ge_85pct" if enough else "pair_mass_below_85pct"] += 1
+                            door_key = {True: "shared_door_near", False: "shared_door_not_near",
+                                        None: "shared_door_unknown"}[near_door]
+                            posterior[door_key] += 1
+                            seam_key = {True: "shared_open_seam", False: "no_shared_open_seam",
+                                        None: "shared_open_seam_unknown"}[open_seam]
+                            posterior[seam_key] += 1
+                            both = enough and near_door is True
+                            if both:
+                                posterior["pair_mass_and_near_door"] += 1
+                            actual = visual_point(reference, ref_times, t)
+                            if actual is not None:
+                                posterior["visual_aligned"] += 1
+                                within = math.dist(estimate, actual) <= 200
+                                posterior["visual_within_2m"] += within
+                                if both:
+                                    posterior["pair_mass_and_near_door_visual_aligned"] += 1
+                                    posterior["pair_mass_and_near_door_visual_within_2m"] += within
         else:
             name = key[0]
             if name not in input_times:
@@ -602,14 +659,17 @@ def entry_cadence_summary(path, fixtures, windows, seeds, gaps, track_flags):
             else:
                 counts["no_intermediate_imu_csv_rows"] += 1
     unknown = counts["missing_or_ambiguous_endpoints"] + counts["track_cadence_disagree"]
-    return {**summary, "diagnosed_gaps": sum(counts.values()) - unknown,
+    result = {**summary, "diagnosed_gaps": sum(counts.values()) - unknown,
             "gap_kinds": {name: count for name, count in sorted(counts.items()) if count},
             "interior_ticks": dict(sorted(tick_counts.items())),
             "unpublished_convergence": dict(sorted(convergence.items()))}
+    if room_states is not None:
+        result["room_only_posterior"] = dict(sorted(posterior.items()))
+    return result
 
 
 def score_entry_control(track, windows, reference, polygon, seeds, seeded, cadence=None, fixtures=None):
-    tracks, track_flags, gaps = {}, {}, {}
+    tracks, track_flags, gaps, proxy_tracks = {}, {}, {}, {}
     with track.open(encoding="utf-8", newline="") as stream:
         for row in csv.DictReader(stream):
             key = row["session"], int(row["run"])
@@ -620,11 +680,16 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded, caden
             t = int(row["t_ms"]) - windows[key[0]][1]
             if cadence is not None:
                 try:
-                    finite_estimate = all(math.isfinite(float(row.get(field))) for field in ("est_x", "est_y"))
+                    estimate = tuple(float(row.get(field)) for field in ("est_x", "est_y"))
+                    if not all(map(math.isfinite, estimate)):
+                        estimate = None
                 except (TypeError, ValueError):
-                    finite_estimate = False
-                track_flags.setdefault(key, {}).setdefault(t, []).append(
-                    (row["published"], row.get("converged"), finite_estimate))
+                    estimate = None
+                converged = row.get("converged")
+                track_flags.setdefault(key, {}).setdefault(t, []).append((row["published"], converged, estimate))
+                # The app-dot proxy intentionally includes converged room-only
+                # rows. It is not a phone trace and never supplies acceptance.
+                proxy_tracks.setdefault(key, []).append((None, estimate if converged == "1" else None, t, ""))
             point = None
             if row["published"] == "1" and row["est_x"] and row["est_y"]:
                 xy = float(row["est_x"]), float(row["est_y"])
@@ -634,10 +699,19 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded, caden
     result = {"matched": 0, "observed": 0, "eligible": len(windows) * seeds,
               "output_tracks": len(tracks), "recent_aligned": 0, "recent_within_2m": 0}
     times = [t for t, _ in reference]
-    outcomes = Counter()
+    outcomes, proxy_outcomes = Counter(), Counter()
     if missing := result["eligible"] - result["output_tracks"]:
+        proxy_outcomes["no_output_track"] = missing
         outcomes["no_output_track"] = missing
+    proxy_observed = 0
     for name, (entry, _) in windows.items():
+        if cadence is not None:
+            for key, rows in proxy_tracks.items():
+                if key[0] == name:
+                    observed, outcome = strict_room_crossing(sorted(rows, key=lambda row: row[2]),
+                                                             reference, times, polygon, entry)
+                    proxy_outcomes[outcome] += 1
+                    proxy_observed += observed
         group = {key: sorted(rows, key=lambda row: row[2]) for key, rows in tracks.items() if key[0] == name}
         def collect_gap(key, start, end):
             gaps[key] = (start, end)
@@ -659,7 +733,12 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded, caden
                     break
     result["crossing_outcomes"] = dict(sorted(outcomes.items()))
     if cadence is not None:
-        result["cadence"] = entry_cadence_summary(cadence, fixtures, windows, seeds, gaps, track_flags)
+        result["cadence"] = entry_cadence_summary(cadence, fixtures, windows, seeds, gaps, track_flags, reference)
+        if "room_only_posterior" in result["cadence"]:
+            result["converged_dot_proxy"] = {
+                "eligible": result["eligible"], "matched": proxy_outcomes.get("matched", 0),
+                "observed": proxy_observed, "crossing_outcomes": dict(sorted(proxy_outcomes.items())),
+            }
     if not tracks:
         result["unavailable"] = "no evaluator tracks"
     return result
@@ -989,6 +1068,17 @@ def markdown(result):
                              f'{a["ever_within_2m"]}/{a["prior_observed"]} ever within 2 m before entry.')
                 if outcomes := format_crossing_outcomes(counts):
                     lines.append(outcomes)
+    if recorded := result.get("recorded_ui_entry"):
+        lines.append('\nRecorded phone blue dot (independent diagnostic; may include assisted fixes; not cold-start acceptance).')
+        if not recorded["available"]:
+            lines.append(f'- Unavailable: `{recorded["reason"]}`.')
+        else:
+            lines.append(f'- Visual entries: {recorded["entries"]}; a logged hidden/excluded tick cannot bridge a crossing.')
+            for label, counts in recorded["streams"].items():
+                lines.append(f'- {label}: {counts["matched"]}/{counts["eligible"]} matched; '
+                             f'{counts["observed"]} observable.')
+                if outcomes := format_crossing_outcomes(counts):
+                    lines.append(outcomes)
     if control := result.get("entry_control"):
         lines.append('\nKnown-start doorway control (diagnostic only, not acceptance): '
                      'identical cropped IMU inputs, unknown heading, no forced loss or video; '
@@ -1017,10 +1107,17 @@ def markdown(result):
                         lines.append(f'  Cadence unavailable: {cadence["unavailable"]}.')
                     for title, column in (("Gap classifications", "gap_kinds"),
                                           ("Intermediate Fusion tick states", "interior_ticks"),
-                                          ("Unpublished estimates by convergence", "unpublished_convergence")):
+                                          ("Unpublished estimates by convergence", "unpublished_convergence"),
+                                          ("Room-only posterior (exploratory; not acceptance)",
+                                           "room_only_posterior")):
                         if states := cadence[column]:
                             lines.append(f"  {title}: " + ", ".join(
                                 f"`{state}`: {count}" for state, count in states.items()) + ".")
+                if proxy := counts.get("converged_dot_proxy"):
+                    lines.append(f'  Converged-dot proxy (includes room-only; not phone evidence or acceptance): '
+                                 f'{proxy["matched"]}/{proxy["eligible"]} matched; {proxy["observed"]} observable.')
+                    if outcomes := format_crossing_outcomes(proxy):
+                        lines.append(outcomes)
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '
@@ -1139,9 +1236,17 @@ def main(argv=None):
                 result["paired_door_regression"] = paired_door_regression(
                     door_tracks["baseline"], door_tracks["candidate"], visual[DOOR_REGRESSION_SESSION],
                     candidate_door_diagnostics)
+                polygon = door_entry_polygon(map_path)
                 result["labeled_entry"] = labeled_entry_regression(
                     door_tracks["baseline"], door_tracks["candidate"], visual[DOOR_REGRESSION_SESSION],
-                    door_entry_polygon(map_path))
+                    polygon)
+                if args.entry_control:
+                    from office_recorded_ui_entry import recorded_ui_entry
+
+                    session = next(p for p in live + extra if p.name == DOOR_REGRESSION_SESSION)
+                    result["recorded_ui_entry"] = recorded_ui_entry(
+                        session, visual[DOOR_REGRESSION_SESSION], polygon, entry_times=labeled_entry_times,
+                        strict_crossing=strict_room_crossing, first_crossing=first_room_crossing)
         print(markdown(result) if args.format == "markdown" else json.dumps(result, indent=2))
 
 

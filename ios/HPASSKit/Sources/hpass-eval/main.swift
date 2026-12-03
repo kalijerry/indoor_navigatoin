@@ -410,7 +410,8 @@ do {
     var odoLines = ["session,run,t_ms,odo_x,odo_y,ref_x,ref_y,est_x,est_y,converged,unc_cm,scale_med,scale_sigma,step_k,jump_reason,heading_spread_deg,wall_hits,wall_trials,coasting,wall_motion,display_recovery"]
     let retrievalColumns = sequenceRetrievalDiagnostics
         ? ",sequence_endpoint_count,sequence_retrieval_status,sequence_retrieval_method,sequence_search_index,sequence_search_poses,sequence_search_elapsed_ms" : ""
-    var cadenceLines = ["session,run,t_ms,published,reference_available,estimate_present"]
+    var cadenceLines = ["session,run,t_ms,published,reference_available,estimate_present"
+                        + ",room_top_mass,room_second_mass,shared_door_near,shared_open_seam"]
     var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset,sequence_candidates,sequence_handoff"
                       + retrievalColumns]
     struct SequenceAuditEntry: Encodable {
@@ -539,8 +540,13 @@ do {
             },
                                                   onCadence: cadenceOut == nil ? nil : { p in
                 let name = "\"" + t.lastPathComponent.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+                let posterior = [p.roomTopMass, p.roomSecondMass].map { m in
+                    m.flatMap { $0.isFinite && (0...1).contains($0) ? String($0) : nil } ?? ""
+                }
+                let flags = [p.sharedDoorNear, p.sharedOpenSeam].map { $0.map { $0 ? "1" : "0" } ?? "" }
+                let metadata = (posterior + flags).joined(separator: ",")
                 cadenceLines.append("\(name),\(k + 1),\(p.tMs),\(p.published ? 1 : 0),"
-                                    + "\(p.referenceAvailable ? 1 : 0),\(p.estimatePresent ? 1 : 0)")
+                                    + "\(p.referenceAvailable ? 1 : 0),\(p.estimatePresent ? 1 : 0),\(metadata)")
             },
                                                   onTrack: trackOut == nil && odoOut == nil && diagOut == nil ? nil : { p in
                 func f1(_ v: Double?) -> String { v.flatMap { $0.isFinite ? String(format: "%.1f", $0) : nil } ?? "" }

@@ -148,6 +148,44 @@ final class EvalMotionTests: XCTestCase {
             walkable: nil, motion: .pdrIMU, blindTrack: true, resetAtMs: reset, recoveryWarmStart: true))
     }
 
+    func testCadenceRoomPosteriorRequiresPhysicalDoorAndOriginalOpeningDistance() {
+        let first = MapUnit(id: "a", polygon: [Point2(0, 0), Point2(800, 0), Point2(800, 300), Point2(0, 300)])
+        let second = MapUnit(id: "b", polygon: [Point2(0, 300), Point2(800, 300), Point2(800, 600), Point2(0, 600)])
+        let wall = MapRect(center: Point2(400, 300), width: 800, thickness: 10, rotationDeg: 0)
+        let door = MapRect(center: Point2(400, 300), width: 100, thickness: 10, rotationDeg: 0)
+        func map(doors: [MapRect], walls: [MapRect]) -> WalkableMap {
+            WalkableMap(units: [first, second], doors: doors, walls: walls, obstacles: [],
+                        widthCm: 800, heightCm: 600)
+        }
+        let actualDoor = map(doors: [door], walls: [wall])
+        var e = MagneticEstimate(position: Point2(445, 395), uncertaintyCm: 80, confidence: 0.5,
+                                 effectiveRatio: 1, updates: 2, converged: true)
+        e.roomId = "a"
+        e.roomMass = 0.52
+        e.roomRunnerUpId = "b"
+        e.roomRunnerUpMass = 0.42
+        e.roomOnly = true
+        var tick = SessionEvaluator.replayCadencePoint(tMs: 3, estimate: e, referenceAvailable: false, walkable: actualDoor)
+        XCTAssertEqual(tick.roomTopMass, 0.52)
+        XCTAssertEqual(tick.roomSecondMass, 0.42)
+        XCTAssertEqual(tick.sharedDoorNear, true) // Less than 100 cm to the original segment, not to its center.
+        XCTAssertFalse(tick.published)
+        e.position = Point2(500, 395)
+        tick = SessionEvaluator.replayCadencePoint(tMs: 4, estimate: e, referenceAvailable: false, walkable: actualDoor)
+        XCTAssertEqual(tick.sharedDoorNear, false) // The rectangular bounds alone would include this point.
+
+        let openHalf = MapRect(center: Point2(650, 300), width: 300, thickness: 10, rotationDeg: 0)
+        let seamOnly = map(doors: [], walls: [openHalf])
+        tick = SessionEvaluator.replayCadencePoint(tMs: 5, estimate: e, referenceAvailable: false, walkable: seamOnly)
+        XCTAssertEqual(tick.sharedOpenSeam, true)
+        XCTAssertEqual(tick.sharedDoorNear, false)
+        e.roomRunnerUpId = nil
+        tick = SessionEvaluator.replayCadencePoint(tMs: 6, estimate: e, referenceAvailable: false, walkable: actualDoor)
+        XCTAssertNil(tick.roomSecondMass)
+        XCTAssertNil(tick.sharedDoorNear)
+        XCTAssertNil(tick.sharedOpenSeam)
+    }
+
     func testCadenceRetainsUnscoredIMUTicksWithoutChangingTrackOrWarmup() throws {
         let (map, built, t, root) = try setup()
         defer { try? FileManager.default.removeItem(at: root) }
