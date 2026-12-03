@@ -11,6 +11,7 @@ import HPASSKit
 //   --start-heading truth|unknown 已知起点（--oracle-start）的起步朝向：真值前 1.5 m 方向（默认）/ 整圆撒开
 //   --no-reference               冷启动计步回放不读真值、不按参考时段裁切；CSV 的参考列留空
 //   --track-out track.csv         每个运动节拍一行估计 + 参考（tools/lab/office_metrics.py 用）
+//   --cadence-out PATH             仅限 pdr-imu；无坐标的逐拍诊断输出，使用私有临时目录中未占用的路径
 //   --sequence-audit-out audit.json  盲测首个就绪地磁窗口的限额检索和离线穷举
 //   --sequence-audit-min-cm cm  只在指定累积惯导路程后取首个就绪窗口
 //   --sequence-audit-field-out field.json  审计专用的全精度地磁图
@@ -52,6 +53,12 @@ let blindTrack = cli.contains("--blind-track")
 let coldSequence = arg("--cold-sequence") ?? "0"
 let sequenceRetrievalDiagnostics = cli.contains("--sequence-retrieval-diagnostics")
 let sequenceAuditOut = arg("--sequence-audit-out")
+let cadenceOut = arg("--cadence-out")
+guard !cli.contains("--cadence-out") || (cli.filter { $0 == "--cadence-out" }.count == 1
+    && cadenceOut.map { !$0.isEmpty && !$0.hasPrefix("--") } == true && arg("--motion") == "pdr-imu") else {
+    print("--cadence-out requires an unused output path and --motion pdr-imu")
+    exit(2)
+}
 let sequenceAuditMinimumDistance = arg("--sequence-audit-min-cm").flatMap(Double.init)
 let resetAtMs = arg("--reset-at-ms").flatMap(Int64.init)
 let recoveryWarmStart = cli.contains("--recovery-warm-start")
@@ -403,6 +410,8 @@ do {
     var odoLines = ["session,run,t_ms,odo_x,odo_y,ref_x,ref_y,est_x,est_y,converged,unc_cm,scale_med,scale_sigma,step_k,jump_reason,heading_spread_deg,wall_hits,wall_trials,coasting,wall_motion,display_recovery"]
     let retrievalColumns = sequenceRetrievalDiagnostics
         ? ",sequence_endpoint_count,sequence_retrieval_status,sequence_retrieval_method,sequence_search_index,sequence_search_poses,sequence_search_elapsed_ms" : ""
+    var cadenceLines = ["session,run,t_ms,published,reference_available,estimate_present"
+                        + ",room_top_mass,room_second_mass,shared_door_near,shared_open_seam"]
     var trackLines = ["session,run,t_ms,est_x,est_y,converged,unc_cm,ref_x,ref_y,room_id,room_mass,carry_mode,frozen,published,forced_reset,sequence_candidates,sequence_handoff"
                       + retrievalColumns]
     struct SequenceAuditEntry: Encodable {
@@ -529,6 +538,16 @@ do {
                 auditEntry = SequenceAuditEntry(session: t.lastPathComponent, observationMs: tMs,
                                                 magneticSampleMs: magneticSampleMs, audit: audit)
             },
+                                                  onCadence: cadenceOut == nil ? nil : { p in
+                let name = "\"" + t.lastPathComponent.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+                let posterior = [p.roomTopMass, p.roomSecondMass].map { m in
+                    m.flatMap { $0.isFinite && (0...1).contains($0) ? String($0) : nil } ?? ""
+                }
+                let flags = [p.sharedDoorNear, p.sharedOpenSeam].map { $0.map { $0 ? "1" : "0" } ?? "" }
+                let metadata = (posterior + flags).joined(separator: ",")
+                cadenceLines.append("\(name),\(k + 1),\(p.tMs),\(p.published ? 1 : 0),"
+                                    + "\(p.referenceAvailable ? 1 : 0),\(p.estimatePresent ? 1 : 0),\(metadata)")
+            },
                                                   onTrack: trackOut == nil && odoOut == nil && diagOut == nil ? nil : { p in
                 func f1(_ v: Double?) -> String { v.flatMap { $0.isFinite ? String(format: "%.1f", $0) : nil } ?? "" }
                 func f3(_ v: Double?) -> String { v.map { String(format: "%.3f", $0) } ?? "" }
@@ -649,6 +668,15 @@ do {
     if let p = trackOut {
         try (trackLines.joined(separator: "\n") + "\n").write(toFile: p, atomically: true, encoding: .utf8)
         print("逐点轨迹已写到 \(p)（\(trackLines.count - 1) 行）")
+    }
+    if let p = cadenceOut {
+        // Analysis-only: refuse overwrites (including symlinks) and give the
+        // timestamped diagnostics owner-only permissions at file creation.
+        let fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: Data((cadenceLines.joined(separator: "\n") + "\n").utf8))
+        try handle.close()
     }
     if let p = sequenceAuditOut {
         let encoder = JSONEncoder()
