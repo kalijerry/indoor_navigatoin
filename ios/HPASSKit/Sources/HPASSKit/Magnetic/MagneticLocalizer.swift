@@ -409,6 +409,7 @@ public struct MagneticEstimate {
     /// 锚点在原地或同侧重锚后，局部粒子试探仍在进行。
     public internal(set) var wallProbeActive = false
     var displayGeometryRejected = false
+    public internal(set) var displayRecoveryStatus: String?
     /// 本节拍实际通过的定位分支；是否跳过 3 m 由显示端以实际绘点为准。
     public var positionChange: MagneticPositionChange? = nil
     /// 估计点所在的房间（map.json 单元 id）。没有房间图或没打开 `MagneticConfig.reportRoom` 时为 nil
@@ -1437,21 +1438,37 @@ public final class MagneticLocalizer {
         var e = estimate()
         let displayPosterior = displayStallPosterior(for: e)
         let displayStalled = displayPosterior.exhausted
-        if displayStall.observe(at: e.position, walkedCm: dist,
-                                rejected: e.displayGeometryRejected, exhausted: displayStalled),
-           let point = displayPosterior.point {
-            for i in logw.indices where !displayPosterior.retained.contains(i) { logw[i] = -.infinity }
-            normalize()
-            lastEffectiveRatio = effectiveCount() / Double(xs.count)
-            reanchorAfterWallStall(at: point, reason: .displayStallLocalRecovery)
-            e = estimate()
+        let displayTimedOut = displayStall.observe(at: e.position, walkedCm: dist,
+                                                   rejected: e.displayGeometryRejected, exhausted: displayStalled)
+        var displayStatus: String? = e.displayGeometryRejected ? "local_support" : nil
+        if displayStalled {
+            displayStatus = displayTimedOut ? "no_safe_mode" : "waiting_motion"
+            if displayTimedOut, let point = displayPosterior.point {
+                for i in logw.indices where !displayPosterior.retained.contains(i) { logw[i] = -.infinity }
+                normalize()
+                lastEffectiveRatio = effectiveCount() / Double(xs.count)
+                reanchorAfterWallStall(at: point, reason: .displayStallLocalRecovery)
+                e = estimate()
+                displayStatus = "recovered"
+            }
         }
+        // Preserve ordinary wall-probe bookkeeping, including a pre-existing
+        // probe with independent magnetic evidence. Only inhibit its global loss
+        // fallback while handling a rejected report locally.
         if let w = activeWallMotionMap, coastDistanceCm == nil, !externalPriorApplied, dist > 0,
            updateReportedWallStall(w, position: e.position, dist: dist), !displayStalled {
             loseTrack()
             return estimate()
         }
         if positionChange == .wallStallSidestep { e = estimate() }
+        if displayTimedOut, displayPosterior.point == nil, positionChange == nil, wallProbe == nil,
+           let w = activeWallMotionMap, field.contains(e.position), w.isWalkable(e.position) {
+            // With no defensible correction, seed a bounded same-side probe.
+            // It is internal only; normal filtering must justify a later fix.
+            seedWallProbe(w, at: e.position, allowAlternate: false)
+            displayStatus = "local_probe"
+        }
+        e.displayRecoveryStatus = displayStatus
         e.wallProbeActive = wallProbe != nil
         if e.wallProbeActive { e.uncertaintyCm = max(e.uncertaintyCm, Self.wallProbeRadiusCm) }
         if config.inertialCoast || config.sustainedClusterEvidence || config.wallTangentMotion {
@@ -1888,7 +1905,7 @@ public final class MagneticLocalizer {
         return step
     }
 
-    private func seedWallProbe(_ w: WalkableMap, at c: Point2, forward: Point2? = nil) {
+    private func seedWallProbe(_ w: WalkableMap, at c: Point2, forward: Point2? = nil, allowAlternate: Bool = true) {
         cornerPass = nil
         let radius = Self.wallProbeRadiusCm
         let order = logw.indices.sorted { logw[$0] == logw[$1] ? $0 < $1 : logw[$0] > logw[$1] }
@@ -1905,7 +1922,7 @@ public final class MagneticLocalizer {
             if w.wallMotionIsClear(from: c, to: p) {
                 home.append(i)
                 homeMass += weight
-            } else if forward == nil {
+            } else if forward == nil, allowAlternate {
                 if alternate == nil {
                     let contact = w.wallMotionContact(from: c, toward: p, intended: p - c)
                     guard contact.obstacle == .wall, contact.tangent != nil else { continue }

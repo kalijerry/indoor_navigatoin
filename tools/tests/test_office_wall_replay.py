@@ -69,6 +69,23 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(replay.paired_door_regression(old, jump, ref)["unresolved"], 1)
         self.assertEqual(replay.paired_door_regression(good, good, ref)["reproduced"], 0)
 
+    def test_visual_room_entry_does_not_accept_a_frozen_dot_or_jump(self):
+        poly = [(0, 0), (400, 0), (400, 400), (0, 400)]
+        ref = [(1000 + 200*i, (x, 50)) for i, x in enumerate([-80, -60, -40, 40, 60, 80])]
+        def track(positions):
+            return {(replay.DOOR_REGRESSION_SESSION, 1): [
+                ((0, 0), point, t, "") for (t, _), point in zip(ref, positions)]}
+        old = track([(-40, 50)] * len(ref))
+        good = track([point for _, point in ref])
+        jump = track([(-400, 50)] * 3 + [(40, 50), None, None])
+        missing = track([None] * 3 + [(40, 50), (60, 50), (80, 50)])
+        self.assertIsNone(replay.labeled_entry_regression(old, good, ref, None))
+        self.assertEqual(replay.labeled_entry_regression(old, good, ref, poly), {
+            "entries": 1, "baseline": {"matched": 0, "observed": 1, "eligible": 1},
+            "candidate": {"matched": 1, "observed": 1, "eligible": 1}})
+        self.assertEqual(replay.labeled_entry_regression(old, jump, ref, poly)["candidate"]["matched"], 0)
+        self.assertEqual(replay.labeled_entry_regression(old, missing, ref, poly)["candidate"]["observed"], 0)
+
     def test_first_fix_reports_elapsed_time_and_walked_distance(self):
         with tempfile.TemporaryDirectory() as td:
             track = Path(td) / "odo.csv"

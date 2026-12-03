@@ -28,7 +28,7 @@ final class DisplayStallRecoveryTests: XCTestCase {
 
     func testDoorCorrectionNeedsContinuousRejectionExhaustionAndWalking() {
         var stall = DisplayStallRecovery()
-        for _ in 0..<4 {
+        for _ in 0..<2 {
             XCTAssertFalse(stall.observe(at: report, walkedCm: 60, rejected: true, exhausted: true))
         }
         // Idle samples don't advance the walking timeout.
@@ -36,11 +36,11 @@ final class DisplayStallRecoveryTests: XCTestCase {
             XCTAssertFalse(stall.observe(at: report, walkedCm: 0, rejected: true, exhausted: true))
         }
         XCTAssertFalse(stall.observe(at: report, walkedCm: 60, rejected: false, exhausted: true))
-        for _ in 0..<4 {
+        for _ in 0..<2 {
             XCTAssertFalse(stall.observe(at: report, walkedCm: 60, rejected: true, exhausted: true))
         }
         XCTAssertFalse(stall.observe(at: report, walkedCm: 60, rejected: true, exhausted: false))
-        for _ in 0..<4 {
+        for _ in 0..<2 {
             XCTAssertFalse(stall.observe(at: report, walkedCm: 60, rejected: true, exhausted: true))
         }
         XCTAssertTrue(stall.observe(at: report, walkedCm: 60, rejected: true, exhausted: true))
@@ -65,6 +65,15 @@ final class DisplayStallRecoveryTests: XCTestCase {
         XCTAssertNil(closed.point)
         XCTAssertNil(posterior([(wallward, 0.60), (far, 0.40)]).point)
         XCTAssertNil(posterior([(far, 1)]).point)
+    }
+
+    func testDominantReachableModeIgnoresWideWeakShoulderButNotTie() throws {
+        let target = Point2(750, 340), shoulder = Point2(880, 455)
+        let far = Point2(1300, 325)
+        let result = posterior([(target, 0.45), (shoulder, 0.18), (far, 0.37)])
+        XCTAssertEqual(try XCTUnwrap(result.point).distance(to: target), 0, accuracy: 1e-8)
+        XCTAssertEqual(result.retained, [0])
+        XCTAssertNil(posterior([(target, 0.35), (shoulder, 0.35), (far, 0.30)]).point)
     }
 
     func testExistingLocalSupportOrSparseCandidateDoesNotRelocate() {
@@ -102,7 +111,7 @@ final class DisplayStallRecoveryTests: XCTestCase {
         tracker.reset(start: start, spreadCm: 0)
         let stride = Point2(0, -60)
         var previous = start
-        for step in 1...5 {
+        for step in 1...3 {
             // Independent R3 proposals persist, while the dominant raw mean
             // remains across the wall rather than in the door opening.
             tracker.setParticleCloudForTesting {
@@ -111,7 +120,7 @@ final class DisplayStallRecoveryTests: XCTestCase {
             let e = tracker.step(delta: stride, feature: nil)
             XCTAssertTrue(e.converged)
             XCTAssertTrue(map.wallMotionIsClear(from: previous, to: e.position))
-            if step < 5 {
+            if step < 3 {
                 XCTAssertTrue(e.displayGeometryRejected)
                 XCTAssertEqual(e.position.distance(to: start), 0, accuracy: 1e-6)
                 XCTAssertNil(e.positionChange)

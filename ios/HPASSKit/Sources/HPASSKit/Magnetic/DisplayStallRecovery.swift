@@ -6,6 +6,8 @@ struct DisplayStallRecovery {
     static let minimumProgressCm = 30.0
     static let maximumCorrectionCm = 150.0
     static let nearbySupportCm = 60.0
+    static let timeoutWalkCm = 150.0
+    static let timeoutSteps = 3
     private var origin: Point2?
     private var blockedWalkCm = 0.0
     private var blockedSteps = 0
@@ -23,7 +25,7 @@ struct DisplayStallRecovery {
         if origin == nil { origin = position }
         blockedWalkCm += walkedCm
         blockedSteps += 1
-        return blockedWalkCm >= 300 && blockedSteps >= 4
+        return blockedWalkCm >= Self.timeoutWalkCm && blockedSteps >= Self.timeoutSteps
     }
 
     /// Project only into a compact, positively supported, locally reachable
@@ -52,21 +54,46 @@ struct DisplayStallRecovery {
         guard total > 0, home < total * minimumLocalMass else { return Posterior() }
         let minimumRecoveryMass = total * 0.25
         guard nearby >= minimumRecoveryMass else { return Posterior(exhausted: true) }
-        let p = weightedSum * (1 / nearby)
-        let localSpread = nearbyParticles.reduce(0.0) { sum, item in
-            let d = p.distance(to: item.point)
-            return sum + item.weight * d * d
-        } / nearby
-        guard localSpread <= 45 * 45,
-              report.distance(to: p) >= minimumProgressCm,
-              report.distance(to: p) <= maximumCorrectionCm,
-              contains(p), clear(report, p)
+        func compactMode(_ points: [(index: Int, point: Point2, weight: Double)],
+                         center: Point2, mass: Double) -> Posterior? {
+            let spread = points.reduce(0.0) { sum, item in
+                let d = center.distance(to: item.point)
+                return sum + item.weight * d * d
+            } / mass
+            guard spread <= 45 * 45,
+                  report.distance(to: center) >= minimumProgressCm,
+                  report.distance(to: center) <= maximumCorrectionCm,
+                  contains(center), clear(report, center) else { return nil }
+            // A centroid can land in a wall even when both source clusters
+            // are reachable. Retain only verified chords from the new anchor.
+            let kept = points.filter { center.distance(to: $0.point) <= 90 && clear(center, $0.point) }
+            guard kept.reduce(0.0, { $0 + $1.weight }) >= minimumRecoveryMass else { return nil }
+            return Posterior(exhausted: true, point: center, retained: Set(kept.map(\.index)))
+        }
+        if let mode = compactMode(nearbyParticles, center: weightedSum * (1 / nearby), mass: nearby) { return mode }
+
+        // Recover a dominant compact mode when averaging it with a weaker
+        // shoulder would place the report against an obstacle. A deterministic
+        // local bin proposes the mode; geometry and mass still decide.
+        struct Bin: Hashable { let x: Int; let y: Int }
+        var bins: [Bin: (mass: Double, sum: Point2)] = [:]
+        for sample in nearbyParticles {
+            let q = sample.point - report
+            let b = Bin(x: Int(floor(q.x / 45)), y: Int(floor(q.y / 45)))
+            let prev = bins[b] ?? (0, .zero)
+            bins[b] = (prev.mass + sample.weight, prev.sum + sample.point * sample.weight)
+        }
+        guard let peak = bins.max(by: { a, b in
+            if a.value.mass != b.value.mass { return a.value.mass < b.value.mass }
+            return (a.key.x, a.key.y) > (b.key.x, b.key.y)
+        })?.value else { return Posterior(exhausted: true) }
+        let seed = peak.sum * (1 / peak.mass)
+        let mode = nearbyParticles.filter { $0.point.distance(to: seed) <= 45 }
+        let mass = mode.reduce(0.0) { $0 + $1.weight }
+        // Do not choose between similarly supported reachable directions.
+        guard mass >= minimumRecoveryMass, mass >= 2 * (nearby - mass)
         else { return Posterior(exhausted: true) }
-        // Keep a genuinely supported mode, excluding particles whose chord
-        // from the new anchor would itself cross a wall. Do not add particles.
-        let retained = nearbyParticles.filter { p.distance(to: $0.point) <= 90 && clear(p, $0.point) }
-        guard retained.reduce(0.0, { $0 + $1.weight }) >= minimumRecoveryMass
-        else { return Posterior(exhausted: true) }
-        return Posterior(exhausted: true, point: p, retained: Set(retained.map(\.index)))
+        let center = mode.reduce(Point2.zero) { $0 + $1.point * $1.weight } * (1 / mass)
+        return compactMode(mode, center: center, mass: mass) ?? Posterior(exhausted: true)
     }
 }
