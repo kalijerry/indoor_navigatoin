@@ -18,6 +18,82 @@ import office_wall_replay as replay  # noqa: E402
 
 
 class OfficeWallReplayTests(unittest.TestCase):
+    def test_cropped_entry_control_rebases_sensors_and_keeps_only_allowed_files(self):
+        polygon = [(0, -100), (500, -100), (500, 100), (0, 100)]
+        ref = [(t, (-50 if t < 12000 else 50, 0)) for t in range(5500, 15501, 250)]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            session = root / "private-session"
+            session.mkdir()
+            (session / "imu.csv").write_text(
+                "t_ms,raw\n" + "".join(f"{t},1\n" for t in range(5500, 15501, 250)))
+            (session / "mag_raw.csv").write_text("t_ms,x,y,z\n5750,1,2,3\n6250,4,5,6\n")
+            (session / "meta.json").write_text('{"format_version":4,"private":"do-not-copy"}')
+            for name in ("review.csv", "anchors.csv", "ui.csv", "arkit_pose.csv"):
+                (session / name).write_text("private-content")
+            count, windows = replay.prepare_entry_control(session, ref, polygon, root / "crops")
+            self.assertEqual(count, 1)
+            self.assertEqual(windows, {"trial-1": (12000, 54000)})
+            crop = root / "crops" / "trial-1"
+            self.assertEqual({p.name for p in crop.iterdir()},
+                             {"imu.csv", "mag_raw.csv", "meta.json", "arkit_pose.csv", "truth.csv"})
+            self.assertEqual((crop / "imu.csv").read_text().splitlines()[1::36], ["60000,1", "69000,1"])
+            self.assertEqual((crop / "mag_raw.csv").read_text(), "t_ms,x,y,z\n60250,4,5,6\n")
+            truth = (crop / "truth.csv").read_text().splitlines()[1:]
+            self.assertEqual(truth[0], "60000,-50,0")
+            timestamps = [int(r.split(",")[0]) for r in truth]
+            self.assertEqual(timestamps[-1], 69000)
+            self.assertLessEqual(max(b - a for a, b in zip(timestamps, timestamps[1:])), 200)
+            self.assertNotIn("private", (crop / "meta.json").read_text())
+            self.assertEqual(len((crop / "arkit_pose.csv").read_text().splitlines()), 1)
+            gapped = [(t, p) for t, p in ref if not 7250 <= t <= 7750]
+            self.assertEqual(replay.prepare_entry_control(session, gapped, polygon, root / "gapped"), (1, {}))
+
+    def test_seeded_control_scopes_to_its_own_entry_and_never_uses_track_truth(self):
+        polygon = [(0, -100), (500, -100), (500, 100), (0, 100)]
+        ref = [(t, (-50 if t < 12000 else 50, 0)) for t in range(11000, 15001, 250)]
+        windows = {"trial-1": (12000, 54000)}
+        with tempfile.TemporaryDirectory() as temp:
+            track = Path(temp) / "track.csv"
+            track.write_text("session,run,t_ms,published,est_x,est_y,ref_x,ref_y\n"
+                             "trial-1,1,65750,1,-50,0,9999,9999\n"
+                             "trial-1,1,66000,1,50,0,9999,9999\n")
+            stats = replay.score_entry_control(track, windows, ref, polygon, 3, seeded=True)
+            self.assertEqual(stats, {"matched": 1, "observed": 1, "eligible": 3, "output_tracks": 1,
+                                     "recent_aligned": 1, "recent_within_2m": 1})
+            with self.assertRaisesRegex(replay.ReplayError, "Unexpected reference"):
+                replay.score_entry_control(track, windows, ref, polygon, 3, seeded=False)
+            track.write_text(track.read_text().replace(",9999,9999", ",,").replace("66000,1", "66000,0"))
+            stats = replay.score_entry_control(track, windows, ref, polygon, 3, seeded=False)
+            self.assertEqual(stats["matched"], 0)
+            self.assertEqual(stats["observed"], 0)
+
+    def test_seeded_and_unseeded_control_cli_share_fixtures_and_imu_flags(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            calls = []
+            def fake_swift(command, **kwargs):
+                calls.append(command)
+                Path(command[command.index("--track-out") + 1]).write_text(
+                    "session,run,t_ms,published,est_x,est_y,ref_x,ref_y\n")
+                return subprocess.CompletedProcess(command, 0)
+            with patch.object(replay.subprocess, "run", side_effect=fake_swift):
+                result = replay.run_entry_control("swift", root, [], root, "candidate", root / "map",
+                                                  [root / "survey"], root / "fixtures", {"trial-1": (1, 10)},
+                                                  [], [(0, 0), (1, 0), (0, 1)], 3, {})
+            self.assertEqual(result["unseeded"], result["known-start"])
+            self.assertEqual(result["unseeded"]["unavailable"], "no evaluator tracks")
+            self.assertEqual(result["unseeded"]["eligible"], 3)
+            self.assertEqual(calls[0][:-1][:calls[0].index("--track-out")],
+                             calls[1][:calls[1].index("--track-out")])
+            self.assertEqual(calls[0][-1:], ["--no-reference"])
+            self.assertEqual(calls[1][-4:], ["--oracle-start", "--start-heading", "unknown",
+                                              "--no-tracking-calibration"])
+            for command in calls:
+                self.assertEqual(command[command.index("--motion") + 1], "pdr-imu")
+                self.assertNotIn("--recovery-warm-start", command)
+                self.assertNotIn("--reset-at-ms", command)
+
     def test_recorded_ui_is_optional_and_counts_frozen_dots_separately(self):
         with tempfile.TemporaryDirectory() as td:
             old, new = Path(td) / "old", Path(td) / "new"

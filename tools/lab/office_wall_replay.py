@@ -336,10 +336,9 @@ def point_in_polygon(point, polygon):
     return inside
 
 
-def labeled_entry_regression(baseline, candidate, reference, polygon):
-    """Compare entry against map-aligned truth. Only counts, never times, leave CI."""
+def labeled_entry_times(reference, polygon):
     if polygon is None:
-        return None
+        return []
     inside = [point_in_polygon(point, polygon) for _, point in reference]
     entries = []
     times = [t for t, _ in reference]
@@ -348,6 +347,16 @@ def labeled_entry_regression(baseline, candidate, reference, polygon):
         if (not any(inside[i - 3:i]) and all(inside[i:i + 3])
                 and all(0 < b - a <= 500 for a, b in zip(span, span[1:]))):
             entries.append(times[i])
+    return entries
+
+
+def labeled_entry_regression(baseline, candidate, reference, polygon, entries=None):
+    """Compare entry against map-aligned truth. Only counts, never times, leave CI."""
+    if polygon is None:
+        return None
+    times = [t for t, _ in reference]
+    if entries is None:
+        entries = labeled_entry_times(reference, polygon)
     if not entries:
         return {"entries": 0}
     result = {"entries": len(entries)}
@@ -405,6 +414,96 @@ def labeled_entry_regression(baseline, candidate, reference, polygon):
                              "over_3_5m": sum(error > 3.5 for error in approach_errors),
                              "ever_within_2m": ever_near, "prior_observed": prior_observed,
                          }}
+    return result
+
+
+def prepare_entry_control(session, reference, polygon, target):
+    """Reuse Lab's sanitized sensor crop; unseeded replay ignores its truth sidecar."""
+    from cold_start_replay import Reference, Session, Trial, imu_range, reference_segments, write_trial
+
+    entries = labeled_entry_times(reference, polygon)
+    if not entries:
+        return 0, {}
+    imu_start, imu_end = imu_range(session)
+    segments = tuple(reference_segments((t, *point) for t, point in reference))
+    source = Session("control", "office", session, segments, imu_start, imu_end)
+    windows = {}
+    for index, entry in enumerate(entries, 1):
+        start, end = entry - 6000, entry + 3000
+        if start < imu_start or end > imu_end:
+            continue
+        segment = next((part for part in segments if part.times[0] <= start and end <= part.times[-1]), None)
+        if segment is None or point_in_polygon(segment.at(start)[0], polygon):
+            continue
+        name = f"trial-{index}"
+        # The known-start evaluator only emits ticks with a reference not older
+        # than 300 ms; add interpolated points inside the already contiguous
+        # span so that it does not drop more ticks than the unseeded arm.
+        dense_times = sorted({start, end, *range(start, end, 200),
+                              *(t for t in segment.times if start < t < end)})
+        dense = Reference([(t, *segment.at(t)[0]) for t in dense_times])
+        trial = Trial(name, source, dense, "tracking", start, end)
+        write_trial(trial, target / name)
+        windows[name] = (entry, trial.offset)
+    return len(entries), windows
+
+
+def score_entry_control(track, windows, reference, polygon, seeds, seeded):
+    tracks = {}
+    with track.open(encoding="utf-8", newline="") as stream:
+        for row in csv.DictReader(stream):
+            key = row["session"], int(row["run"])
+            if key[0] not in windows or not 1 <= key[1] <= seeds:
+                raise ReplayError("Unmatched entry-control track.")
+            if not seeded and (row["ref_x"] or row["ref_y"]):
+                raise ReplayError("Unexpected reference data in unseeded entry control.")
+            t = int(row["t_ms"]) - windows[key[0]][1]
+            point = None
+            if row["published"] == "1" and row["est_x"] and row["est_y"]:
+                xy = float(row["est_x"]), float(row["est_y"])
+                if all(map(math.isfinite, xy)):
+                    point = xy
+            tracks.setdefault(key, []).append((None, point, t, ""))
+    result = {"matched": 0, "observed": 0, "eligible": len(windows) * seeds,
+              "output_tracks": len(tracks), "recent_aligned": 0, "recent_within_2m": 0}
+    times = [t for t, _ in reference]
+    for name, (entry, _) in windows.items():
+        group = {key: sorted(rows, key=lambda row: row[2]) for key, rows in tracks.items() if key[0] == name}
+        counts = labeled_entry_regression(group, {}, reference, polygon, entries=[entry])["baseline"]
+        for key in ("matched", "observed"):
+            result[key] += counts[key]
+        for rows in group.values():
+            for _, point, t, _ in reversed(rows):
+                if t >= entry or point is None:
+                    continue
+                if t < entry - 1000:
+                    break
+                if (truth := visual_point(reference, times, t)) is not None:
+                    result["recent_aligned"] += 1
+                    result["recent_within_2m"] += int(math.dist(point, truth) <= 200)
+                    break
+    if not tracks:
+        result["unavailable"] = "no evaluator tracks"
+    return result
+
+
+def run_entry_control(swift, package, scratch, root, variant, map_path, survey, fixtures,
+                      windows, reference, polygon, seeds, env):
+    result = {}
+    for label, flags in (
+        ("unseeded", ["--no-reference"]),
+        ("known-start", ["--oracle-start", "--start-heading", "unknown", "--no-tracking-calibration"]),
+    ):
+        track = root / f"entry-control-{variant}-{label}.csv"
+        with (root / f"entry-control-{variant}-{label}.log").open("w", encoding="utf-8") as log:
+            command = [swift, "run", "-c", "release", "--package-path", str(package), *scratch,
+                       "hpass-eval", "--map", str(map_path), "--build", ",".join(map(str, survey)),
+                       "--test", ",".join(str(fixtures / name) for name in windows),
+                       "--map-build", "production", "--motion", "pdr-imu", "--no-ble", "--no-cold-compass",
+                       "--rooms", "--carry-motion", "--runs", str(seeds), "--track-out", str(track), *flags]
+            process = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+        result[label] = ({"unavailable": "evaluator failed"} if process.returncode else
+                         score_entry_control(track, windows, reference, polygon, seeds, label == "known-start"))
     return result
 
 
@@ -694,6 +793,23 @@ def markdown(result):
                              f'({a["scored"]}/{counts["eligible"]} recent); '
                              f'{a["within_1_5m"]} within 1.5 m, {a["over_3_5m"]} over 3.5 m; '
                              f'{a["ever_within_2m"]}/{a["prior_observed"]} ever within 2 m before entry.')
+    if control := result.get("entry_control"):
+        lines.append('\nKnown-start doorway control (diagnostic only, not acceptance): '
+                     'identical cropped IMU inputs, unknown heading, no forced loss or video; '
+                     'known-start also selects a distinct tracking profile.')
+        lines.append(f'- Eligible crops: {control["crops"]}/{control["visual_entries"]} visual entries.')
+        if control.get("unavailable"):
+            lines.append(f'- Unavailable: {control["unavailable"]}.')
+        for variant, arms in control.get("variants", {}).items():
+            for arm, counts in arms.items():
+                if counts.get("unavailable"):
+                    denominator = f'; {counts["eligible"]} expected' if "eligible" in counts else ""
+                    lines.append(f'- {variant.title()} / {arm}: unavailable ({counts["unavailable"]}{denominator}).')
+                else:
+                    lines.append(f'- {variant.title()} / {arm}: {counts["matched"]}/{counts["eligible"]} matched; '
+                                 f'{counts["observed"]} observable; {counts["output_tracks"]} output tracks; '
+                                 f'{counts["recent_within_2m"]}/{counts["recent_aligned"]} '
+                                 'last aligned pre-entry reports within 2 m.')
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '
@@ -715,6 +831,8 @@ def main(argv=None):
     parser.add_argument("--extra-live", default="",
                         help="File listing extra live session names (one per line, # comments) replayed and reported separately.")
     parser.add_argument("--prepare-only", action="store_true", help="Check access to every dev input without compiling Swift.")
+    parser.add_argument("--entry-control", action="store_true",
+                        help="Also report a cropped known-position/unknown-heading doorway diagnostic.")
     args = parser.parse_args(argv)
     if args.runs <= 0:
         parser.error("--runs must be positive.")
@@ -753,6 +871,22 @@ def main(argv=None):
             if args.candidate_worktree:
                 result["candidate_worktree"] = True
             visual = {session.name: visual_reference(session) for session in live + extra}
+            control_windows = {}
+            if args.entry_control:
+                control = result["entry_control"] = {"visual_entries": 0, "crops": 0, "variants": {}}
+                control_session = next((p for p in live + extra if p.name == DOOR_REGRESSION_SESSION), None)
+                control_polygon = door_entry_polygon(map_path)
+                control_ref = visual.get(DOOR_REGRESSION_SESSION, [])
+                control_fixtures = root / "entry-control-fixtures"
+                if control_session is not None:
+                    try:
+                        control["visual_entries"], control_windows = prepare_entry_control(
+                            control_session, control_ref, control_polygon, control_fixtures)
+                    except (OSError, ValueError, StopIteration):
+                        control["unavailable"] = "fixture preparation failed"
+                    control["crops"] = len(control_windows)
+                if not control_windows and "unavailable" not in control:
+                    control["unavailable"] = "no eligible aligned crop"
             door_tracks = {"baseline": {}, "candidate": {}}
             candidate_door_diagnostics = {}
             for name, ref in (("baseline", args.baseline), ("candidate", args.candidate)):
@@ -782,6 +916,13 @@ def main(argv=None):
                     result[prefix + name] = aggregate(
                         track, {(p.name, run) for p in tests for run in range(1, args.runs + 1)}, visual, door_tracks[name],
                         candidate_door_diagnostics if name == "candidate" else None)
+                if control_windows:
+                    try:
+                        control["variants"][name] = run_entry_control(
+                            swift, package, scratch, root, name, map_path, survey, control_fixtures,
+                            control_windows, control_ref, control_polygon, args.runs, env)
+                    except (OSError, ValueError, KeyError, ReplayError):
+                        control["unavailable"] = "one or more control arms emitted invalid tracks"
             if any(p.name == DOOR_REGRESSION_SESSION for p in live + extra):
                 result["paired_door_regression"] = paired_door_regression(
                     door_tracks["baseline"], door_tracks["candidate"], visual[DOOR_REGRESSION_SESSION],
