@@ -1,0 +1,119 @@
+import csv
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
+
+import office_cold_audit as audit
+
+
+class NaturalAuditTests(unittest.TestCase):
+    def score(self, rows, truth, entries):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "track.csv"
+            with path.open("w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow("session run t_ms published converged est_x est_y ref_x ref_y".split())
+                # Run 1 room-only rows can be converged but must not count as published points.
+                for stamp, x in rows:
+                    writer.writerow(("target", 1, stamp, int(x is not None), 1, x if x is not None else 999, 0, "", ""))
+            return audit.natural_report(path, "target", 1, [(t, (0, 0)) for t in truth], entries)
+
+    def test_first_public_report_and_observed_near_to_far_history(self):
+        rows = [(0, None), (100, 150), (300, 200), (500, 300), (700, 401)]
+        s = self.score(rows, [t for t, _ in rows], [800])
+        self.assertEqual(s["first_publish_near"], 1)
+        self.assertAlmostEqual(s["first_publish_median_m"], 1.5)
+        self.assertAlmostEqual(s["first_observed_near_median_s"], .1)
+        self.assertEqual(s["entry_cases"]["near_then_far_contiguous_no_large_jump"], 1)
+
+    def test_unscored_first_point_is_not_retrospectively_correct(self):
+        s = self.score([(0, 150), (1000, 100), (1100, 450)], [1000, 1100], [1200])
+        self.assertEqual(s["first_publish_scored"], 0)
+        self.assertIsNone(s["first_publish_median_m"])
+        self.assertEqual(s["runs_ever_scored_near"], 1)
+        self.assertEqual(s["entry_cases"]["near_then_far_with_gap_or_jump"], 1)
+
+    def test_no_reports_gaps_missing_reference_and_room_only_are_unknown(self):
+        for rows, truth in (([(0, None), (100, None)], [0, 100]),
+                            ([(0, 75), (1500, None)], [0, 1500]),
+                            ([(0, None), (500, 20)], [0, 1250])):
+            self.assertEqual(self.score(rows, truth, [1600])["entry_cases"]["no_recent_aligned_report"], 1)
+        s = self.score([(0, 150), (100, None), (200, 400)], [0, 100, 200], [300])
+        self.assertEqual(s["entry_cases"]["near_then_far_with_gap_or_jump"], 1)
+
+    def test_no_future_information_and_threshold_boundaries(self):
+        s = self.score([(0, 350), (100, 351), (200, 200)], [0, 100, 200], [50, 200, 250])
+        for key in ("recent_2_to_3_5m", "far_without_earlier_observed_near", "recent_within_2m"):
+            self.assertEqual(s["entry_cases"][key], 1)
+
+
+class SequenceAuditTests(unittest.TestCase):
+    def entry(self):
+        p = lambda x: {"x": x, "y": 0}
+        arm = {"endpoints": [p(15), p(415)], "errorsUT": [.1, .05], "topFive": [p(415), p(15)]}
+        return {"session": "private-fixture", "observationMs": 500, "magneticSampleMs": 495,
+                "audit": {"mappedEndpoints": [p(15), p(415)], "bounded": dict(arm), "exhaustive": dict(arm),
+                          "samples": [{"motionMs": 500, "magneticMs": 495}], "observations": 1}}
+
+    def score(self, entry=None, reference=None):
+        return audit.score_sidecar([self.entry() if entry is None else entry], "private-fixture",
+                                   [(500, (0, 0))] if reference is None else reference, [400, 500, 1500])
+
+    def test_first_ready_probe_rank_and_temporal_eligibility(self):
+        s = self.score()
+        self.assertEqual((s["later_entries"], s["entries"]), (1, 3))
+        self.assertFalse(s["bounded"]["top1"])
+        self.assertTrue(s["bounded"]["top3"])
+        self.assertEqual(s["bounded"]["stage"], "near_top5")
+        text = json.dumps(s)
+        for secret in ("private-fixture", "observationMs", "495", "415", "endpoints"):
+            self.assertNotIn(secret, text)
+
+    def test_absence_freshness_and_unscored_truth_not_counted_as_ranking_misses(self):
+        e = self.entry()
+        e.pop("audit")
+        self.assertEqual(self.score(e)["status"], "no_ready_query")
+        e = self.entry()
+        e["audit"]["samples"][-1]["motionMs"] -= 1
+        self.assertEqual(self.score(e)["status"], "no_fresh_sample_alignment")
+        self.assertEqual(self.score(reference=[])["status"], "no_visual_alignment")
+
+    def test_map_search_pruning_vs_low_ranking(self):
+        e = self.entry()
+        arm = e["audit"]["bounded"]
+        arm.update(endpoints=arm["endpoints"][1:], errorsUT=[1.0], topFive=arm["topFive"][:1])
+        self.assertEqual(self.score(e)["bounded"]["stage"], "near_endpoint_not_tested")
+        e = self.entry()
+        arm = e["audit"]["bounded"]
+        arm.update(errorsUT=[None, .05], topFive=arm["topFive"][:1])
+        self.assertEqual(self.score(e)["bounded"]["stage"], "near_tested_not_feasible")
+        arm["errorsUT"][0] = 3.0
+        self.assertEqual(self.score(e)["bounded"]["stage"], "near_feasible_not_top5")
+        self.assertEqual(self.score(reference=[(500, (5000, 0))])["exhaustive"]["stage"], "no_mapped_endpoint_near")
+
+    def test_wrapper_disposes_raw_files_and_strips_private_environment(self):
+        with TemporaryDirectory() as d:
+            def fake(args, *, env, stdout, stderr, timeout):
+                self.assertNotIn("HPASS_KEY", env)
+                self.assertNotIn("HPASS_URL", env)
+                self.assertIn("--no-reference", args)
+                self.assertNotIn("--oracle-start", args)
+                path = Path(args[args.index("--sequence-audit-out") + 1])
+                path.write_text(json.dumps([self.entry()]))
+                return subprocess.CompletedProcess(args, 0)
+            with patch.object(subprocess, "run", side_effect=fake):
+                s = audit.sidecar_report(["eval"], Path("map"), [Path("survey")], Path("private-fixture"),
+                                         [(500, (0, 0))], {**os.environ, "HPASS_KEY": "secret"}, Path(d), [800])
+            self.assertEqual(s["status"], "scored")
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -810,6 +810,16 @@ def markdown(result):
                                  f'{counts["observed"]} observable; {counts["output_tracks"]} output tracks; '
                                  f'{counts["recent_within_2m"]}/{counts["recent_aligned"]} '
                                  'last aligned pre-entry reports within 2 m.')
+    if audit := result.get("cold_audit"):
+        from office_cold_audit import report_lines
+
+        lines.append('\nCold-start attribution (diagnostic only; no effect on paired replay):')
+        for variant, records in audit.items():
+            lines.append(f'- {variant.title()}:')
+            if not records:
+                lines.append('  - Unavailable: no aligned fixture or diagnostic output.')
+            else:
+                lines.extend(f'  - {line.strip()}' for line in report_lines(records["natural"], records["sidecar"]))
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '
@@ -833,6 +843,8 @@ def main(argv=None):
     parser.add_argument("--prepare-only", action="store_true", help="Check access to every dev input without compiling Swift.")
     parser.add_argument("--entry-control", action="store_true",
                         help="Also report a cropped known-position/unknown-heading doorway diagnostic.")
+    parser.add_argument("--cold-audit", action="store_true",
+                        help="Also report actual cold fixes and an independent magnetic proposal diagnostic.")
     args = parser.parse_args(argv)
     if args.runs <= 0:
         parser.error("--runs must be positive.")
@@ -871,6 +883,12 @@ def main(argv=None):
             if args.candidate_worktree:
                 result["candidate_worktree"] = True
             visual = {session.name: visual_reference(session) for session in live + extra}
+            if args.cold_audit:
+                from office_cold_audit import natural_report, sidecar_report
+
+                audit = result["cold_audit"] = {"baseline": None, "candidate": None}
+                audit_ref = visual.get(DOOR_REGRESSION_SESSION, [])
+                audit_entries = labeled_entry_times(audit_ref, door_entry_polygon(map_path))
             control_windows = {}
             if args.entry_control:
                 control = result["entry_control"] = {"visual_entries": 0, "crops": 0, "variants": {}}
@@ -900,22 +918,42 @@ def main(argv=None):
                 except subprocess.CalledProcessError:
                     raise ReplayError(f"Could not archive the {name} HPASSKit revision.") from None
                 result[name + "_commit"] = commit
+                audit_target = None
                 for prefix, tests in (("", live), ("extra_", extra)):
                     if not tests:
                         continue
                     track = root / (prefix + name + ".csv")
                     scratch = ["--scratch-path", str(root / "worktree-build")] if use_worktree else []
+                    swift_prefix = [swift, "run", "-c", "release", "--package-path", str(package), *scratch, "hpass-eval"]
+                    capture = []
+                    if args.cold_audit and audit_entries and audit_target is None:
+                        audit_target = next((session for session in tests if session.name == DOOR_REGRESSION_SESSION), None)
+                        if audit_target is not None:
+                            audit_track = root / f"cold-{name}-track.csv"
+                            capture = ["--track-out", str(audit_track)]
                     with (root / (prefix + name + ".log")).open("w", encoding="utf-8") as log:
-                        process = subprocess.run([swift, "run", "-c", "release", "--package-path", str(package), *scratch,
-                            "hpass-eval", "--map", str(map_path), "--build", ",".join(map(str, survey)),
+                        process = subprocess.run([*swift_prefix, "--map", str(map_path), "--build", ",".join(map(str, survey)),
                             "--test", ",".join(map(str, tests)), "--map-build", "production", "--motion", "pdr-imu",
                             "--no-reference", "--no-ble", "--rooms", "--carry-motion", "--runs", str(args.runs),
-                            "--odo-out", str(track)], env=env, stdout=log, stderr=subprocess.STDOUT)
+                            "--odo-out", str(track), *capture], env=env, stdout=log, stderr=subprocess.STDOUT)
                         if process.returncode:
                             raise ReplayError(f"{name} hpass-eval failed (exit {process.returncode}).")
                     result[prefix + name] = aggregate(
                         track, {(p.name, run) for p in tests for run in range(1, args.runs + 1)}, visual, door_tracks[name],
                         candidate_door_diagnostics if name == "candidate" else None)
+                    if capture:
+                        audit_root = root / f"cold-{name}"
+                        audit_root.mkdir()
+                        try:
+                            natural = natural_report(audit_track, audit_target.name, args.runs, audit_ref, audit_entries)
+                        except (OSError, ValueError, KeyError, TypeError, csv.Error):
+                            continue  # Diagnostic data must not invalidate the paired report.
+                        try:
+                            sidecar = sidecar_report(swift_prefix, map_path, survey, audit_target, audit_ref, env,
+                                                     audit_root, audit_entries)
+                        except (OSError, ValueError, KeyError, TypeError):
+                            sidecar = {"status": "invalid_diagnostic_output"}
+                        audit[name] = {"natural": natural, "sidecar": sidecar}
                 if control_windows:
                     try:
                         control["variants"][name] = run_entry_control(
