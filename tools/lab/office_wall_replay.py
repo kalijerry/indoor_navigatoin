@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Paired, camera-off office-v1 dev replay; only aggregate metrics leave the temp directory."""
 import argparse
+from bisect import bisect_left
 from collections import Counter
 import csv
 import io
@@ -20,9 +21,12 @@ import zipfile
 
 
 HEADING = "### Office-v1 paired replay (camera off; report only)"
+# This targeted extra is a regression input, not part of the frozen office-v1 cohort.
+DOOR_REGRESSION_SESSION = "mag_20261202_173445_files"
 PRIVATE_ENV = {"HPASS_URL", "HPASS_KEY"}
 REPLAY_JUMP_REASONS = {"cluster_switch", "challenger_relocation", "recovery_after_lost",
-                       "reacquisition", "coast_reanchor", "wall_stall_reanchor", "wall_stall_sidestep"}
+                       "reacquisition", "coast_reanchor", "wall_stall_reanchor", "wall_stall_sidestep",
+                       "display_stall_local_recovery"}
 
 
 class ReplayError(Exception):
@@ -72,6 +76,8 @@ def download_dev(root, extra_live=()):
     map_path = root / "map.json"
     map_path.write_bytes(get("/api/maps/" + urllib.parse.quote(map_id, safe="")))
     survey, live = [], []
+    holdout = {row["name"] for row in dataset["sets"].get("holdout", [])
+               if isinstance(row, dict) and "name" in row}
     for row in dataset["sets"]["dev"]:
         if row["map_id"] != map_id:
             continue
@@ -89,6 +95,8 @@ def download_dev(root, extra_live=()):
                       "signs.csv", "marks.csv", "device.csv", "depth_lateral.csv", "baro.csv", "pedometer.csv"}
         else:
             allow.add("ui.csv")  # Optional, observed UI diagnostics only; never used as a replay input.
+            if row.get("reference") == "visual_review_absolute":
+                allow.add("review.csv")  # Read only by the post-replay scorer.
         with zipfile.ZipFile(io.BytesIO(get("/api/sessions/" + urllib.parse.quote(file, safe="")))) as archive:
             for member in archive.infolist():
                 leaf = Path(member.filename).name
@@ -108,12 +116,22 @@ def download_dev(root, extra_live=()):
     for name in extra_live:
         if not re.fullmatch(r"mag_[0-9]{8}_[0-9]{6}_files", name):
             raise ReplayError("Unexpected extra live session name.")
+        if name in holdout:
+            raise ReplayError("An extra replay session is in the sealed holdout.")
+        try:
+            archive_bytes = get("/api/sessions/" + urllib.parse.quote(name + ".zip", safe=""))
+        except DatasetAccessDenied:
+            if name != DOOR_REGRESSION_SESSION:
+                raise
+            # Keep the established cohorts measurable if CI cannot access the new fixture.
+            # Do not expand the credential scope or retry with a different token.
+            continue
         dst = root / "extra" / name
         dst.mkdir(parents=True)
-        with zipfile.ZipFile(io.BytesIO(get("/api/sessions/" + urllib.parse.quote(name + ".zip", safe="")))) as archive:
+        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
             for member in archive.infolist():
                 leaf = Path(member.filename).name
-                if not member.is_dir() and leaf in {"imu.csv", "mag_raw.csv", "meta.json", "ui.csv"}:
+                if not member.is_dir() and leaf in {"imu.csv", "mag_raw.csv", "meta.json", "ui.csv", "review.csv"}:
                     with (dst / leaf).open("xb") as out, archive.open(member) as src:
                         shutil.copyfileobj(src, out)
         (dst / "arkit_pose.csv").write_text("t_ms\n", encoding="utf-8")
@@ -215,7 +233,110 @@ def stall_class(rows, window, motion, coast):
     return obstacle, approach, flag(slide), flag(lateral), flag(below_gate), state
 
 
-def aggregate(path, expected):
+def visual_reference(session):
+    """Read only timestamp/map truth from the visual sidecar, never its recorded estimates."""
+    path = session / "review.csv"
+    if not path.is_file():
+        return []
+    points = {}
+    with path.open(newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            try:
+                time = int(row["t_ms"])
+                point = float(row["truth_x_cm"]), float(row["truth_y_cm"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if all(math.isfinite(value) for value in point):
+                points[time] = point
+    return sorted(points.items())
+
+
+def visual_point(ref, times, time):
+    if time is None:
+        return None
+    i = bisect_left(times, time)
+    if i < len(times) and times[i] == time:
+        return ref[i][1]
+    if i == 0 or i == len(times) or times[i] - times[i - 1] > 500:
+        return None
+    fraction = (time - times[i - 1]) / (times[i] - times[i - 1])
+    return tuple(a + fraction * (b - a) for a, b in zip(ref[i - 1][1], ref[i][1]))
+
+
+def moving_plateaus(rows, truth):
+    for window in stall_windows(rows) or ():
+        start, end = window.start - 1, window.stop - 1
+        if all(p is not None for p in truth[start:end + 1]) and math.dist(truth[start], truth[end]) >= 100:
+            yield start, end
+
+
+def visual_stats(tracks, references, door_tracks=None):
+    """Score only time-aligned map truth, never fit the reference to the estimate."""
+    errors, truth_tracks = [], set()
+    possible = 0
+    regression = Counter()
+    for (session, run), rows in tracks.items():
+        ref = references.get(session, ())
+        times = [t for t, _ in ref]
+        if not times:
+            continue
+        truth_tracks.add(session)
+
+        truth = [visual_point(ref, times, row[2]) for row in rows]
+        for (_, shown, _, _), actual in zip(rows, truth):
+            if actual is not None:
+                possible += 1
+                if shown is not None:
+                    errors.append(math.dist(shown, actual) / 100)
+        if session == DOOR_REGRESSION_SESSION:
+            regression["runs"] += 1
+            regression["matched_ticks"] += sum(p is not None for p in truth)
+            regression["reported_ticks"] += sum(p is not None and row[1] is not None
+                                                for row, p in zip(rows, truth))
+            # Do not count standing still, gaps in visual truth, or lack of a published fix
+            # as a recovered stall. Count only plateaus backed by actual movement.
+            stalls = sum(1 for _ in moving_plateaus(rows, truth))
+            regression["stalls"] += stalls
+            regression["runs_with_stall"] += int(stalls > 0)
+            if door_tracks is not None:
+                door_tracks[session, run] = rows
+
+    errors.sort()
+    return {
+        "median_m": statistics.median(errors) if errors else None,
+        "p90_m": errors[math.ceil(0.9 * len(errors)) - 1] if errors else None,
+        "scored": len(errors), "eligible": possible, "sessions": len(truth_tracks),
+        "door_regression": dict(regression) if regression else None,
+    }
+
+
+def paired_door_regression(baseline, candidate, reference):
+    """Did the candidate advance at the same times as each reproduced baseline plateau?"""
+    progress = Counter(reproduced=0, cleared=0, unresolved=0, unobserved=0)
+    times = [t for t, _ in reference]
+    for key, rows in baseline.items():
+        truth = [visual_point(reference, times, row[2]) for row in rows]
+        other = candidate.get(key, [])
+        for start, end in moving_plateaus(rows, truth):
+            progress["reproduced"] += 1
+            first_t, last_t = rows[start][2], rows[end][2]
+            segment = [r for r in other if r[2] is not None and first_t <= r[2] <= last_t]
+            if (len(segment) < 2 or segment[0][2] - first_t > 500 or last_t - segment[-1][2] > 500
+                    or any(r[1] is None for r in segment)
+                    or any(b[2] - a[2] > 500 for a, b in zip(segment, segment[1:]))):
+                progress["unobserved"] += 1
+                continue
+            # Never call a missing fix, another frozen dot, or a large reappearance a clear.
+            if (math.dist(segment[0][1], segment[-1][1]) >= 30
+                    and all(math.dist(a[1], b[1]) <= 300 for a, b in zip(segment, segment[1:]))
+                    and math.dist(segment[-1][1], truth[end]) < math.dist(rows[end][1], truth[end])):
+                progress["cleared"] += 1
+            else:
+                progress["unresolved"] += 1
+    return dict(progress)
+
+
+def aggregate(path, expected, references=None, door_tracks=None):
     tracks = {}
     coast_states = {}
     motion_states = {}
@@ -316,6 +437,7 @@ def aggregate(path, expected):
             paired_pdr_cm += sum(math.dist(odometry[k], odometry[k + 1]) for k in range(i, j))
     heading_spread.sort()
     return {"jumps_gt_3m": sum(jumps.values()), "jump_reasons": dict(jumps),
+            "visual": visual_stats(tracks, references or {}, door_tracks),
             "jump_reasons_available": has_jump_reasons, "jumps_after_reporting_gap": gap_jumps,
             "median_heading_spread_deg": statistics.median(heading_spread) if heading_spread else None,
             "p90_heading_spread_deg": heading_spread[round(0.9 * (len(heading_spread) - 1))] if heading_spread else None,
@@ -352,7 +474,7 @@ def markdown(result):
              f'{result["dev_survey"]} dev surveys; {result["dev_live"]} dev live sessions.']
     if "runs_per_session" not in result:
         return "\n".join(lines)
-    lines.append(f'{result["runs_per_session"]} runs per session and revision; no reference track.')
+    lines.append(f'{result["runs_per_session"]} runs per session and revision. Visual truth is used only for post-replay scoring.')
     groups = [("", "")]
     if result.get("extra_live"):
         groups.append(("extra_", f'Extra live sessions outside office-v1 ({result["extra_live"]}), same map:'))
@@ -369,6 +491,22 @@ def markdown(result):
                               for k in ("median_first_fix_s", "median_first_fix_m"))
             lines.append(f'| {name.title()} ({revision}`{result[name + "_commit"][:12]}`) | {m["jumps_gt_3m"]} | '
                          f'{path_ratio} | {m["report_share"]:.1%} | {ttff} |')
+        lines.extend(["", "| Revision | Visual median error (m) | Visual P90 (m) | Scored / truth-aligned ticks | Visual sessions |",
+                      "|---|---:|---:|---:|---:|"])
+        for name in ("baseline", "candidate"):
+            v = result[prefix + name]["visual"]
+            median = "n/a" if v["median_m"] is None else f'{v["median_m"]:.2f}'
+            p90 = "n/a" if v["p90_m"] is None else f'{v["p90_m"]:.2f}'
+            lines.append(f'| {name.title()} | {median} | {p90} | {v["scored"]} / {v["eligible"]} | {v["sessions"]} |')
+        door = [result[prefix + name]["visual"]["door_regression"] for name in ("baseline", "candidate")]
+        if any(door):
+            lines.extend(["", "Door-entry regression (visual-confirmed moving plateaus; synthetic seeds are not independent walks):",
+                          "", "| Revision | Confirmed stalls | Runs with a stall / runs | Reported / truth-aligned ticks |",
+                          "|---|---:|---:|---:|"])
+            for name, v in zip(("baseline", "candidate"), door):
+                if v is not None:
+                    lines.append(f'| {name.title()} | {v["stalls"]} | {v["runs_with_stall"]} / {v["runs"]} | '
+                                 f'{v["reported_ticks"]} / {v["matched_ticks"]} |')
         lines.extend(["", "| Revision | Replay jump reasons (> 3 m) | Of those, after a reporting gap |",
                       "|---|---|---:|"])
         for name in ("baseline", "candidate"):
@@ -412,6 +550,18 @@ def markdown(result):
             share_text = "unavailable" if share is None else f"{share:.1%}"
             distance_text = "unavailable" if distance is None else f"{distance:.2f}"
             lines.append(f"| {name.title()} | {share_text} | {distance_text} |")
+    if result.get("door_regression_missing"):
+        lines.append("\nTargeted door fixture unavailable with the configured dataset access; regression not verified.")
+    if paired := result.get("paired_door_regression"):
+        lines.append(f'\nPaired door fixture: {paired["reproduced"]} baseline moving plateaus; '
+                     f'{paired["cleared"]} cleared, {paired["unresolved"]} unresolved, '
+                     f'{paired["unobserved"]} unobserved in the paired candidate windows.')
+        if not paired["reproduced"]:
+            lines.append("Door fixture verdict: inconclusive; no visual-confirmed baseline plateau was reproduced.")
+        elif paired["unresolved"] or paired["unobserved"]:
+            lines.append("Door fixture verdict: not verified; at least one reproduced window did not demonstrate recovery.")
+        else:
+            lines.append("Door fixture verdict: all reproduced visual-confirmed plateau windows cleared.")
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '
@@ -459,6 +609,8 @@ def main(argv=None):
             print(f"\n{HEADING}\n\nskipped: no access")
             return
         result = {"dataset": "office-v1", "dev_survey": len(survey), "dev_live": len(live), "extra_live": len(extra)}
+        if DOOR_REGRESSION_SESSION in extra_names and not any(p.name == DOOR_REGRESSION_SESSION for p in extra):
+            result["door_regression_missing"] = True
         if not args.prepare_only:
             result["recorded_ui"] = published_ui_summary(live)
             if extra:
@@ -468,6 +620,8 @@ def main(argv=None):
             result["runs_per_session"] = args.runs
             if args.candidate_worktree:
                 result["candidate_worktree"] = True
+            visual = {session.name: visual_reference(session) for session in live + extra}
+            door_tracks = {"baseline": {}, "candidate": {}}
             for name, ref in (("baseline", args.baseline), ("candidate", args.candidate)):
                 # Archive exact revisions unless explicitly re-evaluating uncommitted code.
                 use_worktree = name == "candidate" and args.candidate_worktree
@@ -493,7 +647,10 @@ def main(argv=None):
                         if process.returncode:
                             raise ReplayError(f"{name} hpass-eval failed (exit {process.returncode}).")
                     result[prefix + name] = aggregate(
-                        track, {(p.name, run) for p in tests for run in range(1, args.runs + 1)})
+                        track, {(p.name, run) for p in tests for run in range(1, args.runs + 1)}, visual, door_tracks[name])
+            if any(p.name == DOOR_REGRESSION_SESSION for p in live + extra):
+                result["paired_door_regression"] = paired_door_regression(
+                    door_tracks["baseline"], door_tracks["candidate"], visual[DOOR_REGRESSION_SESSION])
         print(markdown(result) if args.format == "markdown" else json.dumps(result, indent=2))
 
 
