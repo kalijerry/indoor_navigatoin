@@ -1109,6 +1109,15 @@ def markdown(result):
                              f'{counts["observed"]} observable.')
                 if outcomes := format_crossing_outcomes(counts):
                     lines.append(outcomes)
+            if groups := recorded.get("crop_eligibility"):
+                if not groups["available"]:
+                    lines.append(f'- Crop cross-tab unavailable: `{groups["reason"]}`.')
+                else:
+                    for key, label in (("eligible", "Eligible crop"), ("not_eligible", "No eligible crop")):
+                        bucket = groups[key]
+                        detail = "; ".join(f'{name}: {counts["matched"]} matched, {counts["observed"]} observable'
+                                           for name, counts in bucket["streams"].items())
+                        lines.append(f'- {label} ({bucket["visual_entries"]} recorded visual entries): {detail}.')
     if control := result.get("entry_control"):
         lines.append('\nKnown-start doorway control (diagnostic only, not acceptance): '
                      'identical cropped IMU inputs, unknown heading, no forced loss or video; '
@@ -1236,6 +1245,7 @@ def main(argv=None):
 
                 audit = result["cold_audit"] = {"baseline": None, "candidate": None}
             control_windows = {}
+            crop_entry_times = None
             if args.entry_control:
                 control = result["entry_control"] = {"visual_entries": 0, "crops": 0, "variants": {}}
                 control_fixtures = root / "entry-control-fixtures"
@@ -1245,6 +1255,8 @@ def main(argv=None):
                             fixture, fixture_ref, polygon, control_fixtures)
                     except (OSError, ValueError, StopIteration):
                         control["unavailable"] = "fixture preparation failed"
+                    else:
+                        crop_entry_times = tuple(entry for entry, _ in control_windows.values())
                     control["crops"] = len(control_windows)
                 if not control_windows and "unavailable" not in control:
                     control["unavailable"] = reason or "no eligible aligned crop"
@@ -1314,7 +1326,8 @@ def main(argv=None):
 
                     result["recorded_ui_entry"] = recorded_ui_entry(
                         fixture, fixture_ref, polygon, entry_times=labeled_entry_times,
-                        strict_crossing=strict_room_crossing, first_crossing=first_room_crossing)
+                        strict_crossing=strict_room_crossing, first_crossing=first_room_crossing,
+                        crop_entry_times=crop_entry_times)
         print(markdown(result) if args.format == "markdown" else json.dumps(result, indent=2))
 
 

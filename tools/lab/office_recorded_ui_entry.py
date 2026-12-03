@@ -48,14 +48,17 @@ def _read_streams(path):
     return streams, None
 
 
-def recorded_ui_entry(session, reference, polygon, *, entry_times, strict_crossing, first_crossing):
+def recorded_ui_entry(session, reference, polygon, *, entry_times, strict_crossing, first_crossing,
+                      crop_entry_times=None):
     """Return aggregate counts only, without aligning or filling UI coordinates.
 
     The visible stream reflects any finite dot, including a retained lost or
     coasting dot. The tracking subset requires logged converged tracking; this
     is a state filter, not proof that the dot advanced. The callbacks reuse the
     blind-replay truth/distance gates, then phone scoring additionally refuses
-    crossings over an explicitly hidden or excluded tick.
+    crossings over an explicitly hidden or excluded tick. Crop membership
+    uses the original visual timestamp in memory; crop ids, timestamps
+    and per-visit results are never returned.
     """
     streams, reason = _read_streams(session / "ui.csv")
     if reason is not None:
@@ -68,7 +71,22 @@ def recorded_ui_entry(session, reference, polygon, *, entry_times, strict_crossi
         return {"available": False, "reason": "no_truth_overlap"}
     entries = entry_times(reference, polygon)
     result = {"available": True, "entries": len(entries), "streams": {}}
+    groups = None
+    if crop_entry_times is not None:
+        cropped = frozenset(crop_entry_times)
+        if cropped <= set(entries):
+            groups = {
+                True: {"visual_entries": len(cropped), "streams": {}},
+                False: {"visual_entries": len(entries) - len(cropped), "streams": {}},
+            }
+            result["crop_eligibility"] = {"available": True, "eligible": groups[True],
+                                          "not_eligible": groups[False]}
+        else:
+            # A foreign or mismatched reference must not become a false zero
+            # in either bucket; leave all-visit phone totals untouched.
+            result["crop_eligibility"] = {"available": False, "reason": "crop_truth_mismatch"}
     for name, rows in streams.items():
+        split = {key: {"matched": 0, "observed": 0} for key in (True, False)}
         outcomes = Counter()
         observed = 0
         for entry in entries:
@@ -85,6 +103,10 @@ def recorded_ui_entry(session, reference, polygon, *, entry_times, strict_crossi
                     outcome = "no_crossing_sparse_reports"
             observed += is_observed
             outcomes[outcome] += 1
+            if groups is not None:
+                bucket = split[entry in cropped]
+                bucket["matched"] += outcome == "matched"
+                bucket["observed"] += is_observed
         result["streams"][name] = {
             "finite_ticks": sum(point is not None for _, point, _, _ in rows),
             "matched": outcomes["matched"],
@@ -92,4 +114,7 @@ def recorded_ui_entry(session, reference, polygon, *, entry_times, strict_crossi
             "eligible": len(entries),
             "crossing_outcomes": dict(sorted(outcomes.items())),
         }
+        if groups is not None:
+            for key, counts in split.items():
+                groups[key]["streams"][name] = counts
     return result
