@@ -1,5 +1,5 @@
 # Office live runs outside office-v1, replayed camera-off next to the dev set and reported separately
-# (tools/lab/office_wall_replay.py --extra-live). Not for tuning: only teleport counts and path ratios, no reference.
+# (tools/lab/office_wall_replay.py --extra-live). Not for tuning: replay motion stays blind; score visual truth only where it was recorded.
 # 2026-11-30 cold-start field tests (app 0.1.43 / 0.1.46), the "wall hit / teleport" reports.
 mag_20261130_101357_files
 mag_20261130_101426_files
@@ -8,3 +8,5 @@ mag_20261130_105328_files
 mag_20261130_131024_files
 mag_20261130_131042_files
 mag_20261130_131253_files
+# Targeted door-entry regression, scored separately as well as in the extra cohort.
+mag_20261202_173445_files

@@ -1998,6 +1998,11 @@ final class MagneticEngine: ObservableObject {
     private nonisolated func emit(pipe: MagPipeline, tMs: Int64, shown: Point2, unc: Double, est: MagneticEstimate?,
                                   heading: Double, headingDeg: Double, src: String, feature feat: MagneticFeature?) {
         let steps = pipe.stepBase + (pipe.lastOut?.stepCount ?? 0)
+        // The engine returns this reason only on the step that adopts the challenger.
+        // Log it even if UI recording is off or the shown point is filtered.
+        if est?.positionChange == .challengerRelocation {
+            AppLog.i("地磁", "\(MagneticPositionChange.challengerRelocation.rawValue) t_ms=\(tMs) steps=\(steps)")
+        }
         pipe.lastUncCm = unc
         // 变化检测：只用有把握的定位（地磁收敛，或纯视觉 / 推算时没有地磁估计）
         if let m = pipe.monitor, let f = pipe.monitorField, let ft = feat,
@@ -2052,7 +2057,7 @@ final class MagneticEngine: ObservableObject {
             self.applyFix(position: shown, uncertainty: unc, heading: heading, steps: steps, feature: feat, estimate: est)
             let wallRecovery: String
             switch est?.positionChange {
-            case .some(.wallStallSidestep), .some(.wallStallReanchor):
+            case .some(.wallStallSidestep), .some(.wallStallReanchor), .some(.displayStallLocalRecovery):
                 wallRecovery = reason ?? ""
             default:
                 wallRecovery = est?.wallProbeActive == true ? "probing" : ""

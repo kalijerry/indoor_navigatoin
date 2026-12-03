@@ -444,22 +444,23 @@ final class TrackingProfileTests: XCTestCase {
     func testChallengerRelocationCannotBeDecidedByItsBestWindow() {
         let threshold = log(100.0)
         var duel = MagneticLocalizer.ChallengerDuel()
-        duel.record(gain: -1, comparable: true)
-        duel.record(gain: 12, comparable: true)
-        duel.record(gain: 0, comparable: true)
-        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: false))
+        let candidate = Point2(200, 300)
+        duel.record(gain: -1, window: 1...2, candidate: candidate)
+        duel.record(gain: 12, window: 3...4, candidate: candidate)
+        duel.record(gain: 0, window: 5...6, candidate: candidate)
+        XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: false))
         XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true))
         // 换个更大的最优窗口；原来的正证据仍算，负证据也仍算。
-        duel.record(gain: -7, comparable: true)
-        duel.record(gain: 15, comparable: true)
+        duel.record(gain: -7, window: 7...8, candidate: candidate)
+        duel.record(gain: 15, window: 9...10, candidate: candidate)
         XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true)) // 12 - 8 < ln 100
-        duel.record(gain: 1, comparable: true)
+        duel.record(gain: 1, window: 11...12, candidate: candidate)
         XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: true))
         XCTAssertEqual(duel.updates, 6)
         // 不可比的窗口打断对决；不能用上轮累积的优势确认后面这一次强读数。
-        XCTAssertFalse(duel.record(gain: 20, comparable: false))
+        XCTAssertFalse(duel.record(gain: 20, window: nil, candidate: candidate))
         XCTAssertEqual(duel.updates, 0)
-        duel.record(gain: 12, comparable: true)
+        duel.record(gain: 12, window: 13...14, candidate: candidate)
         XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true))
     }
 
@@ -486,7 +487,7 @@ final class TrackingProfileTests: XCTestCase {
         var truth = Point2(400, 200)
         var dir = 1.0
         var moved = false, lockedWrong = false
-        var reportedRelocation = false
+        var reportedRelocations = 0
         var lastErr = Double.infinity
         for _ in 0..<1600 {
             if truth.x > 5600 { dir = -1 } else if truth.x < 400 { dir = 1 }
@@ -507,7 +508,7 @@ final class TrackingProfileTests: XCTestCase {
                 continue
             }
             if moved && e.converged && e.position.distance(to: truth) > 1000 { lockedWrong = true }
-            if e.positionChange == .challengerRelocation { reportedRelocation = true }
+            if e.positionChange == .challengerRelocation { reportedRelocations += 1 }
             if e.converged { lastErr = e.position.distance(to: truth) }
             if loc.challengerSwaps > 0 && lastErr < 200 { break }
         }
@@ -515,7 +516,7 @@ final class TrackingProfileTests: XCTestCase {
         XCTAssertTrue(lockedWrong, "挪走之后主滤波器先锁在错的地方")
         XCTAssertGreaterThanOrEqual(loc.challengerDuels, 1)
         XCTAssertGreaterThanOrEqual(loc.challengerSwaps, 1)
-        XCTAssertTrue(reportedRelocation)
+        XCTAssertEqual(reportedRelocations, loc.challengerSwaps, "each adoption emits exactly one relocation reason")
         XCTAssertLessThan(lastErr, 200, "换成挑战者之后应回到真值附近，误差 \(Int(lastErr)) cm")
     }
 

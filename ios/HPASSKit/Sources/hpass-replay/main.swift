@@ -202,6 +202,9 @@ var headingSigma: [Double] = []
 var acceptedHeading = 0
 var trackedPDR = 0
 func record(_ t: Int64, _ shownPDR: Point2, _ pf: MagneticEstimate?, pdrHeading: Double? = nil) {
+    if pf?.positionChange == .challengerRelocation {
+        print("\(MagneticPositionChange.challengerRelocation.rawValue) t_ms=\(t)")
+    }
     if let e = pf, e.converged {
         if let h = pdrHeading {
             trackedPDR += 1
@@ -245,8 +248,16 @@ if useVIO {
     var lastA: Point2?
     var accum = Point2.zero
     var k = 0
+    var freshSinceStep = false
     for p in poses {
-        while k < imu.count && imu[k].tMs <= p.t { updateTrust(imu[k]); latestFeature = featureStep(imu[k]) ?? latestFeature; k += 1 }
+        while k < imu.count && imu[k].tMs <= p.t {
+            updateTrust(imu[k])
+            if let feature = featureStep(imu[k]) {
+                latestFeature = feature
+                freshSinceStep = true
+            }
+            k += 1
+        }
         var delta = Point2.zero
         if cold {
             if let la = lastA, p.ok { delta = p.a - la }
@@ -258,7 +269,9 @@ if useVIO {
         accum = accum + delta
         guard accum.length >= 20 else { continue }
         if cold { pdrPos = pdrPos + accum }
-        let est = localizer?.step(delta: accum, feature: latestFeature, trust: trustNow)
+        let est = localizer?.step(delta: accum, feature: latestFeature, trust: trustNow,
+                                  magneticReadingFresh: !liveProfile || freshSinceStep)
+        freshSinceStep = false
         accum = .zero
         record(p.t, pdrPos, est)
     }

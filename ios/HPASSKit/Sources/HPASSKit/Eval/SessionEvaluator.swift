@@ -265,6 +265,7 @@ public enum SessionEvaluator {
         public var wallTrials: Int? = nil
         /// Categorical motion sample for the aggregate-only office replay.
         public var wallMotionClass: String? = nil
+        public var displayRecoveryStatus: String? = nil
         public var scaleMedian: Double? = nil
         public var scaleSigma: Double? = nil
         /// 航向偏差的加权直方图（12 格，−180°…180°）
@@ -556,6 +557,7 @@ public enum SessionEvaluator {
                                 carryMode: fusion?.carryMode ?? .unknown, frozen: sh.localizer.stationaryFrozen, odometry: odometry)
             tp.positionChange = positionChange
             tp.inertialCoasting = e?.inertialCoasting ?? false
+            if motionDiagnostics && didUpdateLocalizer { tp.displayRecoveryStatus = e?.displayRecoveryStatus }
             tp.confidence = e?.confidence
             tp.sequenceCandidates = sh.localizer.sequenceDiagnostics()
             tp.sequenceHandoff = sh.localizer.sequenceHandoffOccurred

@@ -39,6 +39,62 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(stats["jumps_gt_3m"], 2)
         self.assertEqual(stats["jump_reasons"], {"recovery_after_lost": 1, "unknown": 1})
 
+    def test_visual_scoring_uses_map_truth_and_refuses_to_bridge_gaps(self):
+        with tempfile.TemporaryDirectory() as td:
+            session = Path(td)
+            (session / "review.csv").write_text(
+                "t_ms,truth_x_cm,truth_y_cm,est_x_cm,est_y_cm\n"
+                "1000,0,0,99,99\n1200,100,0,99,99\n2200,200,0,99,99\n"
+                "2300,nan,0,99,99\n", encoding="utf-8")
+            reference = replay.visual_reference(session)
+        rows = [((0, 0), (20, 0), 1000, ""), ((0, 0), (150, 0), 1100, ""),
+                ((0, 0), (0, 0), 1600, ""), ((0, 0), None, 2200, "")]
+        stats = replay.visual_stats({("a", 1): rows, ("b", 1): rows}, {"a": reference})
+        self.assertEqual((stats["scored"], stats["eligible"], stats["sessions"]), (2, 3, 1))
+        self.assertAlmostEqual(stats["median_m"], 0.6)
+        self.assertEqual(stats["p90_m"], 1.0)
+
+    def test_paired_door_requires_reproduced_and_observable_movement(self):
+        name = (replay.DOOR_REGRESSION_SESSION, 1)
+        ref = [(1000 + i * 200, (i * 60, 0)) for i in range(4)]
+        def track(positions):
+            return [((i * 60, 0), p, stamp, "") for i, ((stamp, _), p) in enumerate(zip(ref, positions))]
+        old = {name: track([(0, 0)] * 4)}
+        good = {name: track([p for _, p in ref])}
+        missing = {name: track([(0, 0), None, None, (180, 0)])}
+        jump = {name: track([(0, 0), (400, 0), (130, 0), (180, 0)])}
+        self.assertEqual(replay.paired_door_regression(old, good, ref),
+                         {"reproduced": 1, "cleared": 1, "unresolved": 0, "unobserved": 0})
+        self.assertEqual(replay.paired_door_regression(old, missing, ref)["unobserved"], 1)
+        self.assertEqual(replay.paired_door_regression(old, jump, ref)["unresolved"], 1)
+        self.assertEqual(replay.paired_door_regression(good, good, ref)["reproduced"], 0)
+
+    def test_visual_room_entry_does_not_accept_a_frozen_dot_or_jump(self):
+        poly = [(0, 0), (400, 0), (400, 400), (0, 400)]
+        ref = [(1000 + 200*i, (x, 50)) for i, x in enumerate([-80, -60, -40, 40, 60, 80])]
+        def track(positions):
+            return {(replay.DOOR_REGRESSION_SESSION, 1): [
+                ((0, 0), point, t, "") for (t, _), point in zip(ref, positions)]}
+        old = track([(-40, 50)] * len(ref))
+        good = track([point for _, point in ref])
+        jump = track([(-400, 50)] * 3 + [(40, 50), (60, 50), (80, 50)])
+        missing = track([None] * 3 + [(40, 50), (60, 50), (80, 50)])
+        too_early = track([(-80, 50), (40, 50), (50, 50), (40, 50), (60, 50), (80, 50)])
+        self.assertIsNone(replay.labeled_entry_regression(old, good, ref, None))
+        score = replay.labeled_entry_regression(old, good, ref, poly)
+        self.assertEqual(score["entries"], 1)
+        self.assertEqual([score[k]["matched"] for k in ("baseline", "candidate")], [0, 1])
+        self.assertEqual(score["candidate"]["approach"], {
+            "scored": 1, "median_m": 0.0, "within_1_5m": 1, "over_3_5m": 0,
+            "ever_within_2m": 1, "prior_observed": 1})
+        bad_approach = replay.labeled_entry_regression(old, jump, ref, poly)["candidate"]["approach"]
+        self.assertEqual(bad_approach["median_m"], 3.6)
+        self.assertEqual(bad_approach["over_3_5m"], 1)
+        self.assertEqual(bad_approach["ever_within_2m"], 0)
+        self.assertEqual(replay.labeled_entry_regression(old, jump, ref, poly)["candidate"]["matched"], 0)
+        self.assertEqual(replay.labeled_entry_regression(old, too_early, ref, poly)["candidate"]["matched"], 0)
+        self.assertEqual(replay.labeled_entry_regression(old, missing, ref, poly)["candidate"]["observed"], 0)
+
     def test_first_fix_reports_elapsed_time_and_walked_distance(self):
         with tempfile.TemporaryDirectory() as td:
             track = Path(td) / "odo.csv"
