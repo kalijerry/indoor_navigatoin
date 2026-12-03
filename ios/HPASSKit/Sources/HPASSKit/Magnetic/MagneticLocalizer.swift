@@ -615,6 +615,7 @@ public final class MagneticLocalizer {
     private var coldEvidence = ClusterEvidence()
     private var switchEvidence = ClusterEvidence()
     private var wallRejection = ClusterEvidence()
+    private var localWallEvidence = ClusterEvidence()
     private var wallRejectionOrigin: Point2?
     private var walkedThisStep = false
     // A timeout without a legal correction withholds the fix, not the particle cloud.
@@ -1462,6 +1463,7 @@ public final class MagneticLocalizer {
 
     private func clearWallRejections() {
         wallRejection = ClusterEvidence()
+        localWallEvidence = ClusterEvidence()
         wallRejectionOrigin = nil
         doorLanding = nil
     }
@@ -1870,7 +1872,8 @@ public final class MagneticLocalizer {
         return step
     }
 
-    private func seedWallProbe(_ w: WalkableMap, at c: Point2, forward: Point2? = nil) {
+    private func seedWallProbe(_ w: WalkableMap, at c: Point2, forward: Point2? = nil,
+                               localFixOnly: Bool = false) {
         cornerPass = nil
         let radius = Self.wallProbeRadiusCm
         let order = logw.indices.sorted { logw[$0] == logw[$1] ? $0 < $1 : logw[$0] > logw[$1] }
@@ -1887,7 +1890,7 @@ public final class MagneticLocalizer {
             if w.wallMotionIsClear(from: c, to: p) {
                 home.append(i)
                 homeMass += weight
-            } else if forward == nil {
+            } else if forward == nil && !localFixOnly {
                 if alternate == nil {
                     let contact = w.wallMotionContact(from: c, toward: p, intended: p - c)
                     guard contact.obstacle == .wall, contact.tangent != nil else { continue }
@@ -1931,7 +1934,9 @@ public final class MagneticLocalizer {
             logw[i] = -log(Double(xs.count))
             forgetWallProbeHistory(at: i)
         }
-        wallProbe = WallProbe(startedAtCm: pathSinceResetCm, origin: c, alternate: alternate)
+        // A withheld fix uses these reachable proposals, not the probe's cross-wall
+        // magnetic choice or its loseTrack timeout.
+        wallProbe = localFixOnly ? nil : WallProbe(startedAtCm: pathSinceResetCm, origin: c, alternate: alternate)
         lowStreak = 0
     }
 
@@ -2789,6 +2794,18 @@ public final class MagneticLocalizer {
             }
         }
         guard rejected || awaitingLocalWallFix else { clearWallRejections(); return false }
+        if awaitingLocalWallFix {
+            if fresh, let point = supportedLocalWallFix(w, from: previous) {
+                // Rejected windows are not votes for a reachable point, even across a thin wall.
+                wallRejection = ClusterEvidence()
+                if localWallEvidence.confirm(point, motion: motionSinceUpdate, pathCm: pathSinceResetCm,
+                                             updates: 2, minPathCm: 0) {
+                    reanchorAfterWallStall(at: point, reason: .wallStallReanchor)
+                }
+                return true
+            }
+            localWallEvidence = ClusterEvidence()
+        }
         guard fresh, best.mass >= 0.6 else { clearWallRejections(); return awaitingLocalWallFix }
         if !awaitingLocalWallFix {
             if motionSinceUpdate.length >= 30 { clearWallRejections(); return false }
@@ -2808,10 +2825,8 @@ public final class MagneticLocalizer {
             wallRejectionOrigin = previous
         }
         holdingAgainstFar = true
-        let localSupportReturned = awaitingLocalWallFix && !rejected && previous.distance(to: best.center) <= 300
         guard wallRejection.confirm(best.center, motion: motionSinceUpdate, pathCm: pathSinceResetCm,
-                                    updates: localSupportReturned ? 2 : 3,
-                                    minPathCm: localSupportReturned ? 0 : 200) else { return true }
+                                    updates: 3, minPathCm: 200) else { return true }
 
         // Prefer a visible particle at the mode; if the mean fell in a solid, use
         // a nearby real hypothesis as the goal, never a map-wide nearest-walkable snap.
@@ -2832,9 +2847,9 @@ public final class MagneticLocalizer {
                 }
             }
         }
-        if let p = visibleParticle {
+        if !awaitingLocalWallFix, let p = visibleParticle {
             reanchorAfterWallStall(at: p, reason: .wallStallReanchor)
-        } else if previous.distance(to: goal) <= 300, wallMotionIsClear(w, from: previous, to: goal) {
+        } else if !awaitingLocalWallFix, previous.distance(to: goal) <= 300, wallMotionIsClear(w, from: previous, to: goal) {
             reanchorAfterWallStall(at: goal, reason: .wallStallReanchor)
         } else if let route = w.localDoorRoute(from: previous, toward: goal), field.contains(route.bend),
                   field.contains(route.landing), route.landing.distance(to: best.center) <= 100 {
@@ -2848,12 +2863,36 @@ public final class MagneticLocalizer {
             reanchorAfterWallStall(at: launch, reason: .wallStallSidestep)
             seedWallProbe(w, at: launch, forward: hit.course * 150)
             doorLanding = goal
-        } else {
+        } else if !awaitingLocalWallFix {
             awaitingLocalWallFix = true
             committed = previous
             wallProbe = nil
+            if config.localRecovery, field.contains(previous), w.isWalkable(previous) {
+                seedWallProbe(w, at: previous, localFixOnly: true)
+            }
         }
         return true
+    }
+
+    /// When the global peak is across a wall, look at the posterior that can actually
+    /// back a local report. A single 20% probe cannot establish this support by itself.
+    private func supportedLocalWallFix(_ w: WalkableMap, from previous: Point2) -> Point2? {
+        var mass = 0.0, sum = Point2.zero, squared = 0.0
+        for i in xs.indices {
+            let p = Point2(xs[i], ys[i]), d = p - previous
+            guard d.length <= 300, wallMotionIsClear(w, from: previous, to: p),
+                  field.sample(at: p) != nil else { continue }
+            let weight = exp(logw[i]) // normalized by finishMagneticUpdate's scoring/resampling
+            mass += weight
+            sum = sum + d * weight
+            squared += d.dot(d) * weight
+        }
+        guard mass > max(0.4, config.keepClusterMinMass) else { return nil }
+        let offset = sum * (1 / mass), point = previous + offset
+        guard squared / mass - offset.dot(offset) <= Self.wallProbeRadiusCm * Self.wallProbeRadiusCm,
+              previous.distance(to: point) <= 300, field.sample(at: point) != nil,
+              wallMotionIsClear(w, from: previous, to: point) else { return nil }
+        return point
     }
 
     /// 收敛与丢失：
