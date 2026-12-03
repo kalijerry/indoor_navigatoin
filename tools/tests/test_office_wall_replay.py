@@ -60,7 +60,8 @@ class OfficeWallReplayTests(unittest.TestCase):
                              "trial-1,1,66000,1,50,0,9999,9999\n")
             stats = replay.score_entry_control(track, windows, ref, polygon, 3, seeded=True)
             self.assertEqual(stats, {"matched": 1, "observed": 1, "eligible": 3, "output_tracks": 1,
-                                     "recent_aligned": 1, "recent_within_2m": 1})
+                                     "recent_aligned": 1, "recent_within_2m": 1,
+                                     "crossing_outcomes": {"matched": 1, "no_output_track": 2}})
             with self.assertRaisesRegex(replay.ReplayError, "Unexpected reference"):
                 replay.score_entry_control(track, windows, ref, polygon, 3, seeded=False)
             track.write_text(track.read_text().replace(",9999,9999", ",,").replace("66000,1", "66000,0"))
@@ -170,6 +171,45 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(replay.labeled_entry_regression(old, jump, ref, poly)["candidate"]["matched"], 0)
         self.assertEqual(replay.labeled_entry_regression(old, too_early, ref, poly)["candidate"]["matched"], 0)
         self.assertEqual(replay.labeled_entry_regression(old, missing, ref, poly)["candidate"]["observed"], 0)
+
+    def test_strict_entry_scoring_keeps_first_crossing_and_partitions_outcomes(self):
+        poly = [(0, 0), (500, 0), (500, 500), (0, 500)]
+        entry = 2000
+        before, inside, too_far = (-20, 50), (30, 50), (250, 50)
+        ref = [(t, before if t < entry else inside) for t in range(1000, 8251, 250)]
+        def score(reports, truth=ref, *, lookahead=False):
+            rows = [(None, p, t, "") for t, p in reports]
+            return replay.strict_room_crossing(rows, truth, [t for t, _ in truth], poly, entry, lookahead)
+        endpoints = [(1750, before), (2000, inside), (2250, inside)]
+        self.assertEqual(score(endpoints), (True, "matched"))
+        # Exactly 500 ms, 300 cm movement and 200 cm error are allowed;
+        # the deadline is inclusive.
+        self.assertEqual(score([(1750, before), (4500, (-70, 50)), (5000, (230, 50))]),
+                         (True, "matched"))
+        self.assertEqual(score([(2000, inside)]), (False, "no_pre_entry_report"))
+        self.assertEqual(score([(1750, inside), *endpoints[1:]]), (True, "first_report_already_inside"))
+        self.assertEqual(score([(1750, before), (1999, inside), *endpoints[1:]]),
+                         (True, "before_visual_entry"))
+        self.assertEqual(score([(1499, (-500, 50)), *endpoints[1:]]), (True, "reporting_gap"))
+        self.assertEqual(score([(1750, (-500, 50)), *endpoints[1:]]), (True, "jump_over_3m"))
+        self.assertEqual(score(endpoints, [(1000, before), (1750, before), (2251, inside)]),
+                         (False, "truth_gap"))
+        self.assertEqual(score(endpoints, [(1750, before), (2000, before), (2250, inside)]),
+                         (True, "truth_outside_room"))
+        self.assertEqual(score([(1750, before), (2000, too_far), (2250, inside)]),
+                         (True, "error_over_2m"))
+        self.assertEqual(score([(1750, before), (2250, before)], ref[:4]),
+                         (False, "no_aligned_post_entry_report"))
+        self.assertEqual(score([(1750, before), (2000, before)]), (True, "no_crossing_sparse_reports"))
+        outside = [(t, before) for t in range(1750, 5001, 250)]
+        self.assertEqual(score(outside), (True, "no_crossing_continuously_outside"))
+        late = [*outside, (5250, inside), (5500, inside)]
+        self.assertEqual(score(late, lookahead=True), (True, "late_aligned_crossing"))
+        self.assertEqual(score(late), (True, "no_crossing_continuously_outside"))
+        cover = [(t, p) for t, p in ref if not 3000 <= t <= 4000]
+        self.assertEqual(score(late, cover, lookahead=True), (True, "no_crossing_continuously_outside"))
+        false_entry = [(t, before if t == 5250 else p) for t, p in ref]
+        self.assertEqual(score(late, false_entry, lookahead=True), (True, "no_crossing_continuously_outside"))
 
     def test_first_fix_reports_elapsed_time_and_walked_distance(self):
         with tempfile.TemporaryDirectory() as td:

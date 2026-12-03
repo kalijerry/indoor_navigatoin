@@ -350,7 +350,70 @@ def labeled_entry_times(reference, polygon):
     return entries
 
 
-def labeled_entry_regression(baseline, candidate, reference, polygon, entries=None):
+def first_room_crossing(segment, polygon):
+    """First pair of reported points transitioning into the room, in input order."""
+    for (previous_t, previous), (time, point) in zip(segment, segment[1:]):
+        if not point_in_polygon(previous, polygon) and point_in_polygon(point, polygon):
+            return previous_t, previous, time, point
+    return None
+
+
+def crossing_rejection(crossing, reference, times, polygon, entry):
+    """Mutually exclusive checks, never an inference about filter internals."""
+    previous_t, previous, time, point = crossing
+    if time < entry:
+        return "before_visual_entry"
+    if not 0 < time - previous_t <= 500:
+        return "reporting_gap"
+    if not math.dist(previous, point) <= 300:
+        return "jump_over_3m"
+    truth = visual_point(reference, times, time)
+    if truth is None:
+        return "truth_gap"
+    if not point_in_polygon(truth, polygon):
+        return "truth_outside_room"
+    if not math.dist(point, truth) <= 200:
+        return "error_over_2m"
+    return "matched"
+
+
+def strict_room_crossing(rows, reference, times, polygon, entry, lookahead=False):
+    """Return the unchanged acceptance outcome, observability, and one symptom."""
+    start, deadline = entry - 1000, entry + 3000
+    segment = [(t, point) for _, point, t, _ in rows
+               if t is not None and start <= t <= deadline and point is not None]
+    if not any(t < entry for t, _ in segment):
+        return False, "no_pre_entry_report"
+    observed = any(t >= entry and (truth := visual_point(reference, times, t)) is not None
+                   and point_in_polygon(truth, polygon) for t, _ in segment)
+    if point_in_polygon(segment[0][1], polygon):
+        return observed, "first_report_already_inside"
+    if pair := first_room_crossing(segment, polygon):
+        return observed, crossing_rejection(pair, reference, times, polygon, entry)
+    if not observed:
+        return False, "no_aligned_post_entry_report"
+    # The full natural replay may run past the acceptance deadline. Inspect
+    # only a continuously truth-observed continuation of this same visit.
+    # Never extend/re-run the cropped experiment to obtain this symptom.
+    if lookahead:
+        previous_t = entry
+        visit_end = deadline
+        for t, truth in reference[bisect_left(times, entry) + 1:]:
+            if t > entry + 6000 or t - previous_t > 500 or not point_in_polygon(truth, polygon):
+                break
+            visit_end = t
+            previous_t = t
+        later = [(t, point) for _, point, t, _ in rows
+                 if t is not None and deadline < t <= visit_end and point is not None]
+        if (pair := first_room_crossing(segment[-1:] + later, polygon)) is not None:
+            if crossing_rejection(pair, reference, times, polygon, entry) == "matched":
+                return observed, "late_aligned_crossing"
+    continuous = (deadline - segment[-1][0] <= 500
+                  and all(0 < t - previous_t <= 500 for (previous_t, _), (t, _) in zip(segment, segment[1:])))
+    return observed, "no_crossing_continuously_outside" if continuous else "no_crossing_sparse_reports"
+
+
+def labeled_entry_regression(baseline, candidate, reference, polygon, entries=None, lookahead=True):
     """Compare entry against map-aligned truth. Only counts, never times, leave CI."""
     if polygon is None:
         return None
@@ -363,6 +426,7 @@ def labeled_entry_regression(baseline, candidate, reference, polygon, entries=No
     for label, tracks in (("baseline", baseline), ("candidate", candidate)):
         matched = observed = ever_near = prior_observed = 0
         approach_errors = []
+        outcomes = Counter()
         for rows in tracks.values():
             for entry in entries:
                 # Truth is consulted only here, after blind replay. Measure
@@ -382,31 +446,12 @@ def labeled_entry_regression(baseline, candidate, reference, polygon, entries=No
                     stamp, error = prior[-1]
                     if entry - stamp <= 1000:
                         approach_errors.append(error)
-                # Three seconds after visual entry: must publish inside the room,
-                # near aligned ground truth, without arrival via a >3 m jump.
-                segment = [(r[2], r[1]) for r in rows if r[2] is not None
-                           and entry - 1000 <= r[2] <= entry + 3000 and r[1] is not None]
-                approach = [point for time, point in segment if time < entry]
-                if not approach:
-                    continue
-                if any(time >= entry and (p := visual_point(reference, times, time)) is not None
-                       and point_in_polygon(p, polygon) for time, _ in segment):
-                    observed += 1
-                # Examine the first crossing itself. An in-room update after
-                # a jump or reporting gap can never retroactively pass entry.
-                if point_in_polygon(segment[0][1], polygon):
-                    continue
-                for (previous_t, previous), (time, point) in zip(segment, segment[1:]):
-                    if point_in_polygon(previous, polygon) or not point_in_polygon(point, polygon):
-                        continue
-                    truth = visual_point(reference, times, time)
-                    if (time >= entry and 0 < time - previous_t <= 500
-                            and math.dist(previous, point) <= 300
-                            and truth is not None and point_in_polygon(truth, polygon)
-                            and math.dist(point, truth) <= 200):
-                        matched += 1
-                    break
+                is_observed, outcome = strict_room_crossing(rows, reference, times, polygon, entry, lookahead)
+                observed += is_observed
+                matched += outcome == "matched"
+                outcomes[outcome] += 1
         result[label] = {"matched": matched, "observed": observed, "eligible": len(entries) * len(tracks),
+                         "crossing_outcomes": dict(sorted(outcomes.items())),
                          "approach": {
                              "scored": len(approach_errors),
                              "median_m": statistics.median(approach_errors) if approach_errors else None,
@@ -467,9 +512,13 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded):
     result = {"matched": 0, "observed": 0, "eligible": len(windows) * seeds,
               "output_tracks": len(tracks), "recent_aligned": 0, "recent_within_2m": 0}
     times = [t for t, _ in reference]
+    outcomes = Counter()
+    if missing := result["eligible"] - result["output_tracks"]:
+        outcomes["no_output_track"] = missing
     for name, (entry, _) in windows.items():
         group = {key: sorted(rows, key=lambda row: row[2]) for key, rows in tracks.items() if key[0] == name}
-        counts = labeled_entry_regression(group, {}, reference, polygon, entries=[entry])["baseline"]
+        counts = labeled_entry_regression(group, {}, reference, polygon, entries=[entry], lookahead=False)["baseline"]
+        outcomes.update(counts["crossing_outcomes"])
         for key in ("matched", "observed"):
             result[key] += counts[key]
         for rows in group.values():
@@ -482,6 +531,7 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded):
                     result["recent_aligned"] += 1
                     result["recent_within_2m"] += int(math.dist(point, truth) <= 200)
                     break
+    result["crossing_outcomes"] = dict(sorted(outcomes.items()))
     if not tracks:
         result["unavailable"] = "no evaluator tracks"
     return result
@@ -680,6 +730,14 @@ def source_tree(commit, repo, dst, env):
     return dst / "ios/HPASSKit"
 
 
+def format_crossing_outcomes(counts):
+    outcomes = counts.get("crossing_outcomes")
+    if not outcomes:
+        return None
+    return "  Entry scoring outcomes (not causes): " + ", ".join(
+        f"`{outcome}`: {count}" for outcome, count in sorted(outcomes.items())) + "."
+
+
 def markdown(result):
     lines = ["", HEADING, "",
              f'{result["dev_survey"]} dev surveys; {result["dev_live"]} dev live sessions.']
@@ -793,11 +851,14 @@ def markdown(result):
                              f'({a["scored"]}/{counts["eligible"]} recent); '
                              f'{a["within_1_5m"]} within 1.5 m, {a["over_3_5m"]} over 3.5 m; '
                              f'{a["ever_within_2m"]}/{a["prior_observed"]} ever within 2 m before entry.')
+                if outcomes := format_crossing_outcomes(counts):
+                    lines.append(outcomes)
     if control := result.get("entry_control"):
         lines.append('\nKnown-start doorway control (diagnostic only, not acceptance): '
                      'identical cropped IMU inputs, unknown heading, no forced loss or video; '
                      'known-start also selects a distinct tracking profile.')
-        lines.append(f'- Eligible crops: {control["crops"]}/{control["visual_entries"]} visual entries.')
+        lines.append(f'- Eligible crops: {control["crops"]}/{control["visual_entries"]} visual entries; '
+                     'cropped output ends at the three-second deadline, so later crossing is unobserved.')
         if control.get("unavailable"):
             lines.append(f'- Unavailable: {control["unavailable"]}.')
         for variant, arms in control.get("variants", {}).items():
@@ -810,6 +871,8 @@ def markdown(result):
                                  f'{counts["observed"]} observable; {counts["output_tracks"]} output tracks; '
                                  f'{counts["recent_within_2m"]}/{counts["recent_aligned"]} '
                                  'last aligned pre-entry reports within 2 m.')
+                if outcomes := format_crossing_outcomes(counts):
+                    lines.append(outcomes)
     for label, key in (("Office-v1", "recorded_ui"), ("Extra live", "extra_recorded_ui")):
         if (m := result.get(key)) is not None:
             lines.append(f'\n{label} recorded UI (not replay): {m["sessions"]} logs, '
