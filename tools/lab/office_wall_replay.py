@@ -362,19 +362,23 @@ def labeled_entry_regression(baseline, candidate, reference, polygon):
                 approach = [point for time, point in segment if time < entry]
                 if not approach:
                     continue
-                comparable = False
-                approaching_from_outside = not point_in_polygon(approach[-1], polygon)
+                if any(time >= entry and (p := visual_point(reference, times, time)) is not None
+                       and point_in_polygon(p, polygon) for time, _ in segment):
+                    observed += 1
+                # Examine the first crossing itself. An in-room update after
+                # a jump or reporting gap can never retroactively pass entry.
+                if point_in_polygon(segment[0][1], polygon):
+                    continue
                 for (previous_t, previous), (time, point) in zip(segment, segment[1:]):
-                    truth = visual_point(reference, times, time)
-                    if time < entry or truth is None or not point_in_polygon(truth, polygon):
+                    if point_in_polygon(previous, polygon) or not point_in_polygon(point, polygon):
                         continue
-                    comparable = True
-                    if (approaching_from_outside and 0 < time - previous_t <= 500
+                    truth = visual_point(reference, times, time)
+                    if (time >= entry and 0 < time - previous_t <= 500
                             and math.dist(previous, point) <= 300
-                            and point_in_polygon(point, polygon) and math.dist(point, truth) <= 200):
+                            and truth is not None and point_in_polygon(truth, polygon)
+                            and math.dist(point, truth) <= 200):
                         matched += 1
-                        break
-                observed += int(comparable)
+                    break
         result[label] = {"matched": matched, "observed": observed, "eligible": len(entries) * len(tracks)}
     return result
 
