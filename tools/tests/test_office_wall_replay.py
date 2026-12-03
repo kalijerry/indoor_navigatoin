@@ -1,6 +1,7 @@
 """Exercise the CI adapter without Swift, credentials or a real dataset."""
 from contextlib import redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -339,7 +340,7 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(stats["p90_m"], 1.0)
 
     def test_paired_door_requires_reproduced_and_observable_movement(self):
-        name = (replay.DOOR_REGRESSION_SESSION, 1)
+        name = ("synthetic-door", 1)
         ref = [(1000 + i * 200, (i * 60, 0)) for i in range(4)]
         def track(positions):
             return [((i * 60, 0), p, stamp, "") for i, ((stamp, _), p) in enumerate(zip(ref, positions))]
@@ -357,7 +358,7 @@ class OfficeWallReplayTests(unittest.TestCase):
         poly = [(0, 0), (400, 0), (400, 400), (0, 400)]
         ref = [(1000 + 200*i, (x, 50)) for i, x in enumerate([-80, -60, -40, 40, 60, 80])]
         def track(positions):
-            return {(replay.DOOR_REGRESSION_SESSION, 1): [
+            return {("synthetic-door", 1): [
                 ((0, 0), point, t, "") for (t, _), point in zip(ref, positions)]}
         old = track([(-40, 50)] * len(ref))
         good = track([point for _, point in ref])
@@ -569,7 +570,7 @@ class OfficeWallReplayTests(unittest.TestCase):
         def download(root, extra_live=()):
             self.assertEqual(list(extra_live), ["fixture-private-extra"])
             return (root / "map.json", [root / "fixture-survey"], [root / "fixture-private-live"],
-                    [root / "fixture-private-extra"])
+                    [root / "fixture-private-extra"], "synthetic-map")
 
         def git(argv, **kwargs):
             self.assertTrue(replay.PRIVATE_ENV.isdisjoint(kwargs["env"]))
@@ -646,6 +647,139 @@ class OfficeWallReplayTests(unittest.TestCase):
         for private in ("fixture-private-live", "fixture-private-extra", "fixture-survey",
                         "fixture-secret", "private Swift diagnostics"):
             self.assertNotIn(private, report)
+
+
+    def test_combined_diagnostics_keep_cadence_and_opt_into_multi_without_changing_pair(self):
+        import office_cold_audit as audit
+
+        def download(root, extra_live=()):
+            fixture = root / "synthetic-door"
+            fixture.mkdir()
+            (fixture / "meta.json").write_text('{"map_id":"synthetic-map"}')
+            return root / "map.json", [root / "survey"], [root / "dev"], [fixture], "synthetic-map"
+
+        def run(argv, **kwargs):
+            self.assertIn("--no-reference", argv)
+            self.assertNotIn("--oracle-start", argv)
+            self.assertNotIn("--sequence-audit-out", argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        output = io.StringIO()
+        partial = io.StringIO()
+        natural = {"runs": 3}
+        control = {"known-start": {"cadence": {"diagnosed_gaps": 1}}}
+        with patch.object(replay, "download_dev", side_effect=download), \
+             patch.object(replay.shutil, "which", return_value="swift"), \
+             patch.object(replay, "visual_reference", side_effect=lambda p: [(1000, (0, 0))]
+                          if p.name == "synthetic-door" else []), \
+             patch.object(replay, "door_entry_polygon", return_value=[(0, 0)]), \
+             patch.object(replay, "labeled_entry_times", return_value=[1000]), \
+             patch.object(replay, "labeled_entry_regression", return_value=None), \
+             patch.object(replay, "prepare_entry_control", return_value=(1, {"trial-1": (1000, 0)})), \
+             patch.object(replay, "run_entry_control", return_value=control) as control_call, \
+             patch.object(replay, "source_tree", side_effect=lambda commit, repo, dst, env: dst), \
+             patch.object(replay.subprocess, "check_output", return_value="a" * 40), \
+             patch.object(replay.subprocess, "run", side_effect=run) as commands, \
+             patch.object(replay, "aggregate", return_value={"pair_metric": 7}), \
+             patch.object(audit, "natural_report", return_value=natural), \
+             patch.object(audit, "sidecar_report", side_effect=[{"status": "multi_query",
+                          "unavailable": "evaluator_unavailable"}, OSError()]) as sidecar, redirect_stdout(output):
+            replay.main(["--entry-control", "--cold-audit"])
+            with redirect_stdout(io.StringIO()):
+                replay.main([])
+            with tempfile.TemporaryDirectory() as temp, redirect_stdout(partial):
+                requested = Path(temp) / "extra.txt"
+                requested.write_text("synthetic-door\nsynthetic-denied\n")
+                replay.main(["--entry-control", "--cold-audit", "--extra-live", str(requested)])
+        self.assertEqual(sidecar.call_count, 2)
+        self.assertEqual(control_call.call_count, 2)
+        self.assertTrue(all(call.kwargs == {"cadence_diagnostics": True} for call in control_call.call_args_list))
+        self.assertTrue(all(call.kwargs == {"multi_query": True} for call in sidecar.call_args_list))
+        self.assertEqual(sum("--track-out" in call.args[0] for call in commands.call_args_list), 2)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["entry_control"]["variants"]["candidate"], control)
+        self.assertIn("recorded_ui_entry", result)
+        self.assertEqual(result["extra_baseline"], {"pair_metric": 7})
+        self.assertEqual(result["extra_candidate"], {"pair_metric": 7})
+        self.assertEqual(result["cold_audit"]["baseline"]["sidecar"]["unavailable"], "evaluator_unavailable")
+        self.assertEqual(result["cold_audit"]["candidate"]["sidecar"]["status"], "invalid_diagnostic_output")
+
+
+        incomplete = json.loads(partial.getvalue())
+        self.assertEqual(incomplete["extra_live_unavailable"], 1)
+        self.assertEqual(incomplete["door_regression_unavailable"], "extra cohort access incomplete")
+        self.assertEqual(incomplete["entry_control"]["crops"], 0)
+        self.assertEqual(incomplete["cold_audit"], {"baseline": None, "candidate": None})
+        self.assertEqual(incomplete["baseline"], {"pair_metric": 7})
+        self.assertEqual(incomplete["extra_baseline"], {"pair_metric": 7})
+        self.assertNotIn("synthetic-door", partial.getvalue())
+        self.assertNotIn("synthetic-denied", partial.getvalue())
+
+    def test_select_door_fixture_requires_unique_authorized_map_aligned_transition(self):
+        polygon = [(0, -100), (500, -100), (500, 100), (0, 100)]
+        clean = [(t, (-50 if t < 1600 else 50, 0)) for t in range(1000, 2201, 200)]
+        never = [(t, (-50, 0)) for t, _ in clean]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dev, extra, other_map, undiscovered, untagged = (root / name for name in
+                    ("synthetic-dev", "synthetic-extra", "other-map", "not-in-input", "untagged"))
+            for session in (extra, other_map, untagged):
+                session.mkdir()
+            (extra / "meta.json").write_text('{"map_id":"synthetic-map"}')
+            (other_map / "meta.json").write_text('{"map_id":"different-map"}')
+            (untagged / "meta.json").write_text('{"format_version":4}')
+            reviews = {dev: never, extra: clean, other_map: clean, undiscovered: clean, untagged: clean}
+            self.assertEqual(replay.select_door_fixture([dev], [other_map, extra, untagged], reviews,
+                                                        polygon, "synthetic-map"), (extra, [1600], None))
+            reviews[dev] = clean
+            self.assertEqual(replay.select_door_fixture([dev], [extra], reviews, polygon, "synthetic-map"),
+                             (None, (), "multiple authorized visual room fixtures"))
+            reviews[dev] = never
+            reviews[extra] = [r for r in clean if r[0] not in (1200, 1400)]
+            self.assertEqual(replay.select_door_fixture([dev], [extra, other_map], reviews, polygon,
+                                                        "synthetic-map"),
+                             (None, (), "no authorized map-aligned visual room transition"))
+
+    def test_denied_requested_extra_does_not_retry_or_erase_dev(self):
+        sample = "mag_20000101_000000_files"
+        observed = []
+
+        def zips(survey):
+            content = io.BytesIO()
+            with zipfile.ZipFile(content, "w") as archive:
+                archive.writestr("imu.csv", "t_ms\n")
+                if survey:
+                    archive.writestr("arkit_pose.csv", "t_ms\n")
+                    archive.writestr("anchors.csv", "t_ms\n")
+            return content.getvalue()
+
+        dataset = {"id": "office-v1", "map": {"map_id": "synthetic-map"},
+                   "sets": {"dev": [
+                       {"map_id": "synthetic-map", "kind": "survey", "name": "survey",
+                        "file": "survey.zip", "reference": "survey_anchor_registered"},
+                       {"map_id": "synthetic-map", "kind": "live", "name": "live",
+                        "file": "live.zip", "reference": "none"},
+                   ]}}
+        fixtures = {"/api/datasets": json.dumps(dataset).encode(), "/api/maps/synthetic-map": b"{}",
+                    "/api/sessions/survey.zip": zips(True), "/api/sessions/live.zip": zips(False)}
+
+        def open_fixture(request, timeout):
+            self.assertEqual(request.get_header("Authorization"), "Bearer fixture-token")
+            path = replay.urllib.parse.urlsplit(request.full_url).path
+            observed.append(path)
+            if path == f"/api/sessions/{sample}.zip":
+                raise HTTPError(request.full_url, 403, "forbidden", {}, None)
+            result = io.BytesIO(fixtures[path])
+            result.status = 200
+            return result
+
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.dict(os.environ, {"HPASS_URL": "office.invalid", "HPASS_KEY": "fixture-token"}), \
+             patch("office_wall_replay.urllib.request.OpenerDirector.open", side_effect=open_fixture):
+            _, survey, live, extra, map_id = replay.download_dev(Path(temp), [sample])
+        self.assertEqual(([p.name for p in survey], [p.name for p in live], extra, map_id),
+                         (["survey"], ["live"], [], "synthetic-map"))
+        self.assertEqual(observed.count(f"/api/sessions/{sample}.zip"), 1)
 
 
 if __name__ == "__main__":
