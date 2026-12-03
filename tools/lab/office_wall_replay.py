@@ -18,6 +18,8 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+from replay_dispatch import ReplayCommand, ReplayDispatchError, dispatch_replay_commands
+
 
 HEADING = "### Office-v1 paired replay (camera off; report only)"
 PRIVATE_ENV = {"HPASS_URL", "HPASS_KEY"}
@@ -347,6 +349,31 @@ def source_tree(commit, repo, dst, env):
     return dst / "ios/HPASSKit"
 
 
+def evaluator_arguments(map_path, survey, tests, runs, track):
+    """Keep the serial and parallel blind replay inputs and flags identical."""
+    return ("--map", str(map_path), "--build", ",".join(map(str, survey)),
+            "--test", ",".join(map(str, tests)), "--map-build", "production", "--motion", "pdr-imu",
+            "--no-reference", "--no-ble", "--rooms", "--carry-motion", "--runs", str(runs),
+            "--odo-out", str(track))
+
+
+def build_replay_evaluator(swift, package, scratch, log_path, env):
+    """Build a revision once, without sharing compiler state with the other arm."""
+    with log_path.open("xb") as log:
+        process = subprocess.run([swift, "build", "-c", "release", "--package-path", str(package),
+                                  "--scratch-path", str(scratch), "--product", "hpass-eval"],
+                                 env=env, stdout=log, stderr=subprocess.STDOUT)
+    if process.returncode:
+        raise ReplayError("Could not build the exact replay evaluator.")
+    executable = scratch / "release" / "hpass-eval"
+    # SwiftPM can use a release-directory symlink for the target triple; the
+    # resolved binary must still belong to this revision's own scratch build.
+    if (not executable.is_file() or not os.access(executable, os.X_OK)
+            or not executable.resolve().is_relative_to(scratch.resolve())):
+        raise ReplayError("The replay evaluator was not built in its isolated scratch directory.")
+    return executable.resolve()
+
+
 def markdown(result):
     lines = ["", HEADING, "",
              f'{result["dev_survey"]} dev surveys; {result["dev_live"]} dev live sessions.']
@@ -428,6 +455,8 @@ def main(argv=None):
     candidate.add_argument("--candidate-worktree", action="store_true",
                            help="Build the uncommitted HPASSKit checkout without creating a commit.")
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--jobs", type=int, default=1,
+                        help="Opt in to bounded parallel replay after separate exact-revision builds (default: 1).")
     parser.add_argument("--format", choices=("json", "markdown"), default="json",
                         help="Markdown reports missing credentials or HTTP 401/403 as a successful skip.")
     parser.add_argument("--extra-live", default="",
@@ -436,6 +465,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.runs <= 0:
         parser.error("--runs must be positive.")
+    if args.jobs <= 0:
+        parser.error("--jobs must be positive.")
     swift = shutil.which("swift")
     if not swift and not args.prepare_only:
         parser.exit(2, "Swift not found; use a Swift-equipped macOS/Linux host.\n")
@@ -468,6 +499,7 @@ def main(argv=None):
             result["runs_per_session"] = args.runs
             if args.candidate_worktree:
                 result["candidate_worktree"] = True
+            parallel_tasks = []
             for name, ref in (("baseline", args.baseline), ("candidate", args.candidate)):
                 # Archive exact revisions unless explicitly re-evaluating uncommitted code.
                 use_worktree = name == "candidate" and args.candidate_worktree
@@ -479,21 +511,40 @@ def main(argv=None):
                 except subprocess.CalledProcessError:
                     raise ReplayError(f"Could not archive the {name} HPASSKit revision.") from None
                 result[name + "_commit"] = commit
+                executable = None
+                if args.jobs > 1 and (live or extra):
+                    executable = build_replay_evaluator(
+                        swift, package, root / f"{name}-swift-build", root / f"{name}-build.log", env)
                 for prefix, tests in (("", live), ("extra_", extra)):
                     if not tests:
                         continue
-                    track = root / (prefix + name + ".csv")
+                    key = prefix + name
+                    expected = {(p.name, run) for p in tests for run in range(1, args.runs + 1)}
+                    if executable is not None:
+                        # Reserve the original report order regardless of completion order.
+                        result[key] = None
+                        output = "track.csv"
+                        argv = evaluator_arguments(map_path, survey, tests, args.runs, output)
+                        parallel_tasks.append((key, expected, ReplayCommand((str(executable), *argv), (output,))))
+                        continue
+                    track = root / (key + ".csv")
                     scratch = ["--scratch-path", str(root / "worktree-build")] if use_worktree else []
-                    with (root / (prefix + name + ".log")).open("w", encoding="utf-8") as log:
+                    with (root / (key + ".log")).open("w", encoding="utf-8") as log:
                         process = subprocess.run([swift, "run", "-c", "release", "--package-path", str(package), *scratch,
-                            "hpass-eval", "--map", str(map_path), "--build", ",".join(map(str, survey)),
-                            "--test", ",".join(map(str, tests)), "--map-build", "production", "--motion", "pdr-imu",
-                            "--no-reference", "--no-ble", "--rooms", "--carry-motion", "--runs", str(args.runs),
-                            "--odo-out", str(track)], env=env, stdout=log, stderr=subprocess.STDOUT)
+                                                  "hpass-eval", *evaluator_arguments(map_path, survey, tests, args.runs, track)],
+                                                 env=env, stdout=log, stderr=subprocess.STDOUT)
                         if process.returncode:
                             raise ReplayError(f"{name} hpass-eval failed (exit {process.returncode}).")
-                    result[prefix + name] = aggregate(
-                        track, {(p.name, run) for p in tests for run in range(1, args.runs + 1)})
+                    result[key] = aggregate(track, expected)
+            if parallel_tasks:
+                try:
+                    completed = dispatch_replay_commands(root / "parallel-replay",
+                                                        [command for _, _, command in parallel_tasks],
+                                                        env=env, jobs=args.jobs, timeout_s=40 * 60)
+                except ReplayDispatchError as error:
+                    raise ReplayError(str(error)) from None
+                for (key, expected, _), outcome in zip(parallel_tasks, completed, strict=True):
+                    result[key] = aggregate(outcome.outputs[0], expected)
         print(markdown(result) if args.format == "markdown" else json.dumps(result, indent=2))
 
 
