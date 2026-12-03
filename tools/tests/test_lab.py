@@ -457,6 +457,56 @@ class EndToEndTests(unittest.TestCase):
             self.assertIn("运行失败", md)
 
 
+class SeedProfileBaselineTests(unittest.TestCase):
+    def setUp(self):
+        self.sid = "public/imu/cold-mag-radio"
+        self.pr = {"median_cm": 570, "p75_cm": 2440, "p90_cm": 4400,
+                   "wrong_fix": .56, "coverage": .07, "fixed_share": .36, "first_fix_m": 11.2}
+        self.nightly = {"median_cm": 820, "p75_cm": 2782.6, "p90_cm": 4028.6,
+                        "wrong_fix": .6229, "coverage": .0778, "fixed_share": .3067,
+                        "first_fix_m": 11.2}
+        self.row = {"id": self.sid, "by_seed_count": {
+            "3": {"metrics": self.pr}, "5": {"metrics": self.nightly, "source_run": 123},
+        }}
+        self.base = {"results": [self.row]}
+
+    def result(self, count, metrics):
+        return {"tier": "nightly" if count == 5 else "pr", "runs": count, "results": [
+            {"id": self.sid, "title": "public test", "gate": True, "metrics": metrics},
+        ]}
+
+    def test_fixture_reproduces_false_alarm_but_gates_true_regressions(self):
+        legacy = {"results": [{"id": self.sid, "metrics": self.pr}]}
+        self.assertTrue(lab.build_report(self.result(5, self.nightly), legacy, SUITE)[1])
+        for count, metrics in ((3, self.pr), (5, self.nightly)):
+            with self.subTest(count=count):
+                report, regressed = lab.build_report(self.result(count, metrics), self.base, SUITE)
+                self.assertFalse(regressed)
+                self.assertIn(f"{count} 种子基线", report)
+                for worse in ({**metrics, "median_cm": metrics["median_cm"] + 300},
+                              {**metrics, "wrong_fix": metrics["wrong_fix"] + .06}):
+                    self.assertTrue(lab.build_report(self.result(count, worse), self.base, SUITE)[1])
+        report, regressed = lab.build_report(self.result(4, self.pr), self.base, SUITE)
+        self.assertTrue(regressed)
+        self.assertIn("缺少 4 种子基线", report)
+        self.assertTrue(lab.build_report(self.result(5, None), self.base, SUITE)[1])
+
+    def test_refresh_replaces_only_the_matching_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            results, baseline = Path(td) / "results.json", Path(td) / "baseline.json"
+            baseline.write_text(json.dumps(self.base), encoding="utf-8")
+            fresh = {**self.pr, "median_cm": 555}
+            results.write_text(json.dumps(self.result(3, fresh)), encoding="utf-8")
+            args = ["baseline", "--results", str(results), "--out", str(baseline)]
+            self.assertEqual(lab.main(args), 0)
+            updated = json.loads(baseline.read_text(encoding="utf-8"))
+            self.assertEqual(updated["results"][0]["by_seed_count"]["5"], self.row["by_seed_count"]["5"])
+            self.assertEqual(lab.baseline_metrics(updated["results"][0], 3), fresh)
+            results.write_text(json.dumps(self.result(3, None)), encoding="utf-8")
+            self.assertEqual(lab.main(args), 0)
+            self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["results"], updated["results"])
+
+
 class PrivateBaselineTests(unittest.TestCase):
     def test_baseline_writes_successful_private_aggregates_only(self):
         public = {"id": "public/example", "metrics": {"replays": 1}}

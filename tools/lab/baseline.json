@@ -51,19 +51,35 @@
   },
   {
    "id": "public/pdr/cold-mag-radio",
-   "metrics": {
-    "replays": 75,
-    "points": 556,
-    "median_cm": 1620,
-    "p75_cm": 1940,
-    "p90_cm": 2470,
-    "wrong_fix": 1.0,
-    "within2m": 0.0,
-    "coverage": 0.02,
-    "first_fix_m": 60.6,
-    "fixed_share": 0.28
-   },
-   "note": "2026-11-09 固定 Swift 散列（SWIFT_DETERMINISTIC_HASHING）后的 pr 档结果，取自 PR #59 实验室评论（数值精确到 0.1 m / 1%）"
+   "by_seed_count": {
+    "3": {
+     "metrics": {
+      "median_cm": 1620,
+      "p75_cm": 1940,
+      "p90_cm": 2470,
+      "wrong_fix": 1.0,
+      "coverage": 0.02,
+      "fixed_share": 0.28
+     },
+     "note": "Preserves the existing PR comparison values from 75473c0; coverage and fixed share were not recalibrated here."
+    },
+    "5": {
+     "metrics": {
+      "replays": 75,
+      "points": 541,
+      "median_cm": 1591.9,
+      "p75_cm": 1943.9,
+      "p90_cm": 2353.2,
+      "wrong_fix": 0.9926,
+      "within2m": 0.0,
+      "coverage": 0.0211,
+      "first_fix_m": 34.8,
+      "fixed_share": 0.2533
+     },
+     "commit": "41d51e31f67eee1fb2e509701b5606941ea94079",
+     "source_run": 42735318022
+    }
+   }
   },
   {
    "id": "public/pdr/cold-wifi",
@@ -235,43 +251,35 @@
   },
   {
    "id": "public/imu/cold-mag-radio",
-   "metrics": {
-    "replays": 75,
-    "points": 1137,
-    "median_cm": 570,
-    "p75_cm": 2440,
-    "p90_cm": 4400,
-    "wrong_fix": 0.56,
-    "within2m": 0.1231,
-    "coverage": 0.07,
-    "first_fix_m": 11.2,
-    "fixed_share": 0.36
-   },
-   "office": {
-    "all": {
-     "replays": 75,
-     "grid_points": 5445,
-     "room_correct": null,
-     "room_correct_all": null,
-     "wrong_room_adjacent": null,
-     "wrong_room_far": null,
-     "door_transitions": null,
-     "door_latency_p50_s": null,
-     "door_latency_p90_s": null,
-     "door_miss": null,
-     "within1m_points": 0.0231,
-     "within1m_time": 0.0026,
-     "p50_cm": 513.7,
-     "p90_cm": 3475.9,
-     "coverage": 0.1052,
-     "ttff_s_p50": 67.0,
-     "ttff_m_p50": 68.8,
-     "ttff_rate": 0.04,
-     "wrong_fix_before_first_correct": 0.36
+   "by_seed_count": {
+    "3": {
+     "metrics": {
+      "median_cm": 570,
+      "p75_cm": 2440,
+      "p90_cm": 4400,
+      "wrong_fix": 0.56,
+      "coverage": 0.07,
+      "fixed_share": 0.36
+     },
+     "note": "Preserves the existing PR comparison values from 75473c0; coverage and fixed share were not recalibrated here."
     },
-    "rooms": 0
-   },
-   "note": "2026-11-09 固定 Swift 散列（SWIFT_DETERMINISTIC_HASHING）后的 pr 档结果，取自 PR #59 实验室评论（数值精确到 0.1 m / 1%）"
+    "5": {
+     "metrics": {
+      "replays": 75,
+      "points": 1013,
+      "median_cm": 820.0,
+      "p75_cm": 2782.6,
+      "p90_cm": 4028.6,
+      "wrong_fix": 0.6229,
+      "within2m": 0.1382,
+      "coverage": 0.0778,
+      "first_fix_m": 11.2,
+      "fixed_share": 0.3067
+     },
+     "commit": "41d51e31f67eee1fb2e509701b5606941ea94079",
+     "source_run": 42735318022
+    }
+   }
   },
   {
    "id": "public/imu/cold-wifi",
