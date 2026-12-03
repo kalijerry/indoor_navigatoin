@@ -35,7 +35,7 @@ def _xy(x, y):
 
 def natural_report(track_path, session_name, runs, reference, entry_timestamps):
     """Actual published fixes in the unchanged natural arm. No latent particle IDs inferred."""
-    from office_wall_replay import visual_point
+    from office_wall_replay import visual_alignment, visual_point
     times = [t for t, _ in reference]
     by_run = {i: [] for i in range(1, runs + 1)}
     with Path(track_path).open(encoding="utf-8", newline="") as stream:
@@ -65,6 +65,7 @@ def natural_report(track_path, session_name, runs, reference, entry_timestamps):
         raise AuditError("Incomplete natural replay.")
 
     first_errors = []
+    first_alignment = Counter()
     near_delays = []
     first_fix_count = 0
     cases = dict(no_recent_aligned_report=0, recent_within_2m=0, recent_2_to_3_5m=0,
@@ -74,8 +75,12 @@ def natural_report(track_path, session_name, runs, reference, entry_timestamps):
         first = next((r for r in rows if r[1]), None)
         if first:
             first_fix_count += 1
+            _, coverage = visual_alignment(reference, times, first[0])
+            first_alignment[coverage] += 1
             if first[3] is not None:
                 first_errors.append(first[3])
+        else:
+            first_alignment["no_publication"] += 1
         first_near = next((r for r in rows if r[3] is not None and r[3] <= NEAR_CM), None)
         if first_near is not None:
             near_delays.append((first_near[0] - rows[0][0]) / 1000)
@@ -101,6 +106,7 @@ def natural_report(track_path, session_name, runs, reference, entry_timestamps):
                     case = "near_then_far_contiguous_no_large_jump" if contiguous else "near_then_far_with_gap_or_jump"
             cases[case] += 1
     return {"runs": runs, "runs_with_publication": first_fix_count, "first_publish_scored": len(first_errors),
+            "first_publish_alignment": dict(sorted(first_alignment.items())),
             "first_publish_near": sum(e <= NEAR_CM for e in first_errors),
             "first_publish_median_m": statistics.median(first_errors) / 100 if first_errors else None,
             "runs_ever_scored_near": len(near_delays),
@@ -144,7 +150,7 @@ def score_sidecar(data, session_name, reference, entry_timestamps):
 
 
 def _score_sidecar(data, session_name, reference, entry_timestamps, seen=None, minimum_cm=0):
-    from office_wall_replay import visual_point
+    from office_wall_replay import visual_alignment
 
     if not isinstance(data, list) or len(data) != 1 or data[0].get("session") != session_name:
         raise AuditError("Incomplete or unexpected sequence audit.")
@@ -168,9 +174,9 @@ def _score_sidecar(data, session_name, reference, entry_timestamps, seen=None, m
     if seen is not None and stamp in seen:
         return {"status": "duplicate_sampled_tick"}
     timing = {"later_entries": sum(t > stamp for t in entry_timestamps), "entries": len(entry_timestamps)}
-    truth = visual_point(reference, [t for t, _ in reference], stamp)
+    truth, coverage = visual_alignment(reference, [t for t, _ in reference], stamp)
     if truth is None:
-        result = {"status": "no_visual_alignment", **timing}
+        result = {"status": "no_visual_alignment", "visual_alignment": coverage, **timing}
     else:
         mapped = {_xy(p["x"], p["y"]) for p in audit["mappedEndpoints"]}
         result = {"status": "scored", **timing, **{key: _arm(audit[key], truth, mapped)
@@ -217,6 +223,7 @@ def _arm_totals(probes, key):
 def _multi_sidecar(prefix, flags, work, target_session, reference, entry_timestamps, env):
     seen, probes = set(), []
     states = Counter()
+    alignment = Counter()
     deadline = time.monotonic() + MULTI_PROBE_BUDGET_S
     cached = prefix
     for index, minimum_cm in enumerate(MULTI_PROBE_MIN_CM):
@@ -229,7 +236,10 @@ def _multi_sidecar(prefix, flags, work, target_session, reference, entry_timesta
         status = probe["status"]
         states[status] += 1
         if status == "scored":
+            alignment["aligned"] += 1
             probes.append(probe)
+        elif status == "no_visual_alignment":
+            alignment[probe["visual_alignment"]] += 1
         if index == 0 and status == "evaluator_unavailable":
             # An archived evaluator may not accept/write the core audit output.
             # Keep its natural result and do not interpret absent probes as misses.
@@ -248,6 +258,7 @@ def _multi_sidecar(prefix, flags, work, target_session, reference, entry_timesta
             "unique_fresh": fresh - states["duplicate_sampled_tick"],
             "aligned": len(probes), "aligned_before_an_entry": len(before),
             "query_states": dict(sorted(states.items())),
+            "visual_alignment": dict(sorted(alignment.items())),
             "arms": {key: {"all_aligned": _arm_totals(probes, key), "before_an_entry": _arm_totals(before, key)}
                      for key in ("bounded", "exhaustive")}}
 
@@ -268,6 +279,10 @@ def sidecar_report(swift_command_prefix, map_path, survey_dirs, target_session, 
                             entry_timestamps, clean_env, 600)
 
 
+def _alignment_counts(counts):
+    return ", ".join(f"{label}: {count}" for label, count in counts.items()) or "none"
+
+
 def _multi_report_lines(sidecar):
     summary = ("Passive magnetic sequence probes (one seed, correlated windows; 2 m endpoint proximity, "
                "not natural particle survival or same-corridor proof): "
@@ -277,6 +292,8 @@ def _multi_report_lines(sidecar):
                "before at least one labeled entry.")
     states = ", ".join(f"{key}: {count}" for key, count in sidecar["query_states"].items())
     lines = [summary, f"  Query outcomes: {states}."]
+    if "visual_alignment" in sidecar:
+        lines.append("  Visual coverage (unique fresh probes): " + _alignment_counts(sidecar["visual_alignment"]) + ".")
     if sidecar.get("unavailable"):
         return lines + ["  Probe unavailable: evaluator did not provide a usable audit output."]
     for key, subsets in sidecar["arms"].items():
@@ -299,10 +316,15 @@ def report_lines(natural, sidecar):
          f"replay tick to first observed near point (successful seeds only): {norm(natural['first_observed_near_median_s'])} s."),
         ("Pre-entry classifications (entries × seeds): " + ", ".join(f"{k}: {v}" for k, v in cases.items()) + "."),
     ]
+    if "first_publish_alignment" in natural:
+        lines.append("First publication visual coverage (per seed): "
+                     + _alignment_counts(natural["first_publish_alignment"]) + ".")
     if sidecar["status"] == "multi_query":
         return lines + _multi_report_lines(sidecar)
     lines.append("Separate first-ready magnetic sequence probe (one seed, 2 m endpoint proximity, not natural "
                  "particle survival or same-corridor proof): " + sidecar["status"] + ".")
+    if "visual_alignment" in sidecar:
+        lines.append("  Visual coverage: " + sidecar["visual_alignment"] + ".")
     if "later_entries" in sidecar:
         lines.append(f"  Probe strictly preceded {sidecar['later_entries']}/{sidecar['entries']} labeled entries.")
     if sidecar["status"] == "scored":

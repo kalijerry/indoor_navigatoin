@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lab"))
 
 import office_cold_audit as audit
+from office_wall_replay import visual_alignment, visual_point
 
 
 class NaturalAuditTests(unittest.TestCase):
@@ -24,6 +25,30 @@ class NaturalAuditTests(unittest.TestCase):
                 for stamp, x in rows:
                     writer.writerow(("target", 1, stamp, int(x is not None), 1, x if x is not None else 999, 0, "", ""))
             return audit.natural_report(path, "target", 1, [(t, (0, 0)) for t in truth], entries)
+
+    def test_coverage_labels_preserve_aligned_points(self):
+        ref = [(100, (0, 0)), (600, (500, 0)), (1101, (500, 0))]
+        cases = ((None, None, "missing_timestamp"), (99, None, "before_reference"),
+                 (100, (0, 0), "aligned"), (350, (250, 0), "aligned"),
+                 (601, None, "internal_gap"), (1101, (500, 0), "aligned"),
+                 (1102, None, "after_reference"))
+        for stamp, point, label in cases:
+            with self.subTest(stamp=stamp):
+                self.assertEqual(visual_alignment(ref, [t for t, _ in ref], stamp), (point, label))
+                self.assertEqual(visual_point(ref, [t for t, _ in ref], stamp), point)
+        self.assertEqual(visual_alignment([], [], 500), (None, "no_reference"))
+        self.assertEqual(visual_alignment(ref[:1], [100], 100), ((0, 0), "aligned"))
+
+    def test_first_publication_counts_do_not_promote_later_report(self):
+        cases = (([(100, 2), (200, 2)], [200], "before_reference"),
+                 ([(300, 2)], [200], "after_reference"),
+                 ([(300, 2)], [200, 701], "internal_gap"),
+                 ([(300, 2)], [], "no_reference"),
+                 ([(300, None)], [300], "no_publication"),
+                 ([(300, 2)], [300], "aligned"))
+        for rows, truth, label in cases:
+            with self.subTest(label=label):
+                self.assertEqual(self.score(rows, truth, [])["first_publish_alignment"], {label: 1})
 
     def test_first_public_report_and_observed_near_to_far_history(self):
         rows = [(0, None), (100, 150), (300, 200), (500, 300), (700, 401)]
@@ -179,6 +204,16 @@ class SequenceAuditTests(unittest.TestCase):
         self.assertEqual(result["query_states"],
                          {"no_fresh_sample_alignment": 1, "no_ready_query": 1, "no_visual_alignment": 1})
         self.assertEqual(result["arms"]["bounded"]["all_aligned"]["scored"], 0)
+
+    def test_probe_coverage_counts_unique_fresh_motion_ticks_only(self):
+        result, _ = self.run_multi([self.entry(500), self.entry(700), self.entry(700)],
+                                   [(600, (0, 0)), (1200, (0, 0))])
+        self.assertEqual(result["unique_fresh"], 2)
+        self.assertEqual(result["visual_alignment"], {"before_reference": 1, "internal_gap": 1})
+        self.assertEqual(result["aligned"], 0)
+        line = next(line for line in audit._multi_report_lines(result) if "Visual coverage" in line)
+        self.assertNotIn("700", line)
+        self.assertNotIn("1200", line)
 
     def test_budget_is_cumulative_and_missing_distance_is_invalid(self):
         distance_too_small = self.entry(1600)

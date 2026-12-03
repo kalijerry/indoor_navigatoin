@@ -247,16 +247,28 @@ def visual_reference(session):
     return sorted(points.items())
 
 
-def visual_point(ref, times, time):
+def visual_alignment(ref, times, time):
+    """The existing alignment rule plus a fixed diagnostic coverage label."""
     if time is None:
-        return None
+        return None, "missing_timestamp"
+    if not times:
+        return None, "no_reference"
     i = bisect_left(times, time)
     if i < len(times) and times[i] == time:
-        return ref[i][1]
-    if i == 0 or i == len(times) or times[i] - times[i - 1] > 500:
-        return None
+        return ref[i][1], "aligned"
+    if i == 0:
+        return None, "before_reference"
+    if i == len(times):
+        return None, "after_reference"
+    if times[i] - times[i - 1] > 500:
+        return None, "internal_gap"
     fraction = (time - times[i - 1]) / (times[i] - times[i - 1])
-    return tuple(a + fraction * (b - a) for a, b in zip(ref[i - 1][1], ref[i][1]))
+    point = tuple(a + fraction * (b - a) for a, b in zip(ref[i - 1][1], ref[i][1]))
+    return point, "aligned"
+
+
+def visual_point(ref, times, time):
+    return visual_alignment(ref, times, time)[0]
 
 
 def moving_plateaus(rows, truth):
@@ -1103,6 +1115,8 @@ def markdown(result):
         if not recorded["available"]:
             lines.append(f'- Unavailable: `{recorded["reason"]}`.')
         else:
+            if capture := recorded.get("capture_start"):
+                lines.append(f'- Recorded phone start setting: `{capture}`; not proof of assistance or lack thereof.')
             lines.append(f'- Visual entries: {recorded["entries"]}; a logged hidden/excluded tick cannot bridge a crossing.')
             for label, counts in recorded["streams"].items():
                 lines.append(f'- {label}: {counts["matched"]}/{counts["eligible"]} matched; '

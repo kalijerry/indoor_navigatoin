@@ -18,16 +18,33 @@ REFERENCE = [(t, (-50 if t < 5000 else 50, 0)) for t in range(4000, 8250, 250)]
 
 
 class RecordedUIEntryTests(unittest.TestCase):
-    def score(self, contents, reference=REFERENCE, polygon=POLYGON, crop_entry_times=None):
+    def score(self, contents, reference=REFERENCE, polygon=POLYGON, crop_entry_times=None, metadata=None):
         with TemporaryDirectory() as temp:
             session = Path(temp)
             if contents is not None:
                 (session / "ui.csv").write_text(contents, encoding="utf-8")
+            if metadata is not None:
+                (session / "meta.json").write_text(metadata, encoding="utf-8")
             return recorded_ui_entry(
                 session, reference, polygon, entry_times=replay.labeled_entry_times,
                 strict_crossing=replay.strict_room_crossing, first_crossing=replay.first_room_crossing,
                 crop_entry_times=crop_entry_times,
             )
+
+    def test_capture_start_requires_explicit_review_mode_and_never_copies_metadata(self):
+        rows = HEADER + "4800,-50,0,1,tracking,60,,\n5000,50,0,1,tracking,60,,\n"
+        cases = ((None, "unknown"), ("{broken", "unknown"), ("[]", "unknown"),
+                 ('{"review_start":"auto","visual_fixes":9}', "unknown"),
+                 ('{"purpose":"review","review_start":"unrecognized"}', "unknown"),
+                 ('{"purpose":"review","review_start":"auto","app_version":"do-not-copy"}',
+                  "review_magnetic_auto"),
+                 ('{"purpose":"review","review_start":"visual","visual_fixes":0}', "review_visual"))
+        for metadata, label in cases:
+            with self.subTest(label=label):
+                score = self.score(rows, metadata=metadata)
+                self.assertEqual(score.pop("capture_start"), label)
+                self.assertNotIn("do-not-copy", json.dumps(score))
+                self.assertEqual(score["streams"]["visible"]["matched"], 1)
 
     def test_finite_visible_lost_dot_is_not_tracking(self):
         score = self.score(HEADER + "4800,-72,0,0,lost,120,,,\n5000,42,0,1,tracking,60,,\n"

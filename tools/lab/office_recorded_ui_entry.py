@@ -2,10 +2,29 @@
 
 from collections import Counter
 import csv
+import json
 import math
 
 
 REQUIRED_COLUMNS = {"t_ms", "x_cm", "y_cm", "converged", "loc_state"}
+
+
+def _capture_start(path):
+    # Do not infer initialization from visual_fixes, the UI track, raw version
+    # strings, or a missing purpose field in older recordings.
+    try:
+        with path.open(encoding="utf-8") as stream:
+            meta = json.load(stream)
+    except (OSError, ValueError, RecursionError):
+        return "unknown"
+    if not isinstance(meta, dict) or meta.get("purpose") != "review":
+        return "unknown"
+    start = meta.get("review_start")
+    if start == "auto":
+        return "review_magnetic_auto"
+    if start == "visual":
+        return "review_visual"
+    return "unknown"
 
 
 def _read_streams(path):
@@ -70,7 +89,8 @@ def recorded_ui_entry(session, reference, polygon, *, entry_times, strict_crossi
     if not any(times[0] <= stamp <= times[-1] for _, _, stamp, _ in all_rows):
         return {"available": False, "reason": "no_truth_overlap"}
     entries = entry_times(reference, polygon)
-    result = {"available": True, "entries": len(entries), "streams": {}}
+    result = {"available": True, "entries": len(entries), "streams": {},
+              "capture_start": _capture_start(session / "meta.json")}
     groups = None
     if crop_entry_times is not None:
         cropped = frozenset(crop_entry_times)
