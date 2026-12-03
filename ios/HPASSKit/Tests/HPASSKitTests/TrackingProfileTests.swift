@@ -475,14 +475,20 @@ final class TrackingProfileTests: XCTestCase {
         assertChallengerCorrectsWrongLock(sustainedEvidence: true)
     }
 
-    private func assertChallengerCorrectsWrongLock(sustainedEvidence: Bool) {
+    func testMappedChallengerStillCorrectsWrongLockOnClearTrajectory() {
+        let floor = WalkableMap(floor: [[Point2(0, 0), Point2(6000, 0), Point2(6000, 400), Point2(0, 400)]],
+                                obstacles: [], widthCm: 6000, heightCm: 400)
+        assertChallengerCorrectsWrongLock(sustainedEvidence: true, walkable: floor)
+    }
+
+    private func assertChallengerCorrectsWrongLock(sustainedEvidence: Bool, walkable: WalkableMap? = nil) {
         let map = world(period: nil)
         var cfg = MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 240)
         XCTAssertTrue(cfg.inertialCoast, "产品档打开续航后，有地磁证据的错锁仍应能修正")
         cfg.sustainedClusterEvidence = sustainedEvidence
         cfg.coldStartParticleCount = 4000
         cfg.coldChallengerParticleCount = 4000
-        let loc = MagneticLocalizer(field: map, config: cfg, seed: 3)
+        let loc = MagneticLocalizer(field: map, walkable: walkable, config: cfg, seed: 3)
         loc.reset(start: nil, headingUnknown: true)
         var truth = Point2(400, 200)
         var dir = 1.0
