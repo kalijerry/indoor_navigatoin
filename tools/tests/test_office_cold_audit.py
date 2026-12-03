@@ -55,12 +55,13 @@ class NaturalAuditTests(unittest.TestCase):
 
 
 class SequenceAuditTests(unittest.TestCase):
-    def entry(self):
+    def entry(self, stamp=500):
         p = lambda x: {"x": x, "y": 0}
         arm = {"endpoints": [p(15), p(415)], "errorsUT": [.1, .05], "topFive": [p(415), p(15)]}
-        return {"session": "private-fixture", "observationMs": 500, "magneticSampleMs": 495,
+        return {"session": "private-fixture", "observationMs": stamp, "magneticSampleMs": stamp - 5,
                 "audit": {"mappedEndpoints": [p(15), p(415)], "bounded": dict(arm), "exhaustive": dict(arm),
-                          "samples": [{"motionMs": 500, "magneticMs": 495}], "observations": 1}}
+                          "samples": [{"motionMs": stamp, "magneticMs": stamp - 5}], "observations": 1,
+                          "distanceCm": 2100}}
 
     def score(self, entry=None, reference=None):
         return audit.score_sidecar([self.entry() if entry is None else entry], "private-fixture",
@@ -113,6 +114,93 @@ class SequenceAuditTests(unittest.TestCase):
                                          [(500, (0, 0))], {**os.environ, "HPASS_KEY": "secret"}, Path(d), [800])
             self.assertEqual(s["status"], "scored")
             self.assertEqual(list(Path(d).iterdir()), [])
+
+
+    def run_multi(self, payloads, reference, *, entries=(1000,), prefix=("eval",), clock=None):
+        calls = []
+        with TemporaryDirectory() as d:
+            def fake(args, *, env, stdout, stderr, timeout):
+                index = len(calls)
+                calls.append((args, timeout))
+                self.assertNotIn("HPASS_KEY", env)
+                self.assertNotIn("HPASS_URL", env)
+                self.assertEqual(args[args.index("--runs") + 1], "1")
+                path = Path(args[args.index("--sequence-audit-out") + 1])
+                item = payloads[index]
+                if item == "time out":
+                    raise subprocess.TimeoutExpired(prefix[0], timeout)
+                if item == "missing output":
+                    return subprocess.CompletedProcess(args, 0)
+                path.write_text(json.dumps([item]))
+                return subprocess.CompletedProcess(args, 0)
+
+            def invoke():
+                with patch.object(subprocess, "run", side_effect=fake):
+                    return audit.sidecar_report(prefix, Path("map"), [Path("survey")], Path("private-fixture"),
+                                                reference, {"HPASS_KEY": "secret"}, Path(d), entries,
+                                                multi_query=True)
+
+            if clock is not None:
+                with patch.object(audit.time, "monotonic", side_effect=clock):
+                    score = invoke()
+            else:
+                score = invoke()
+            self.assertEqual(list(Path(d).iterdir()), [])
+        return score, calls
+
+    def test_deduplicates_actual_motion_tick_and_splits_pre_entry_denominator(self):
+        s, calls = self.run_multi([self.entry(500), self.entry(500), self.entry(1600)],
+                                  [(500, (0, 0)), (1600, (415, 0))],
+                                  prefix=("/tools/swift", "run", "-c", "release", "hpass-eval"))
+        self.assertEqual((s["planned"], s["attempted"], s["ready_attempts"], s["fresh_attempts"],
+                          s["unique_fresh"], s["aligned"], s["aligned_before_an_entry"]), (3, 3, 3, 3, 2, 2, 1))
+        self.assertEqual(s["query_states"], {"duplicate_sampled_tick": 1, "scored": 2})
+        self.assertEqual(s["arms"]["bounded"]["all_aligned"], {
+            "scored": 2, "top1": 1, "top3": 2, "top5": 2, "stages": {"near_top5": 2}})
+        self.assertEqual(s["arms"]["exhaustive"]["before_an_entry"]["top1"], 0)
+        self.assertNotIn("--skip-build", calls[0][0])
+        self.assertNotIn("--sequence-audit-min-cm", calls[0][0])
+        for (args, timeout), expected in zip(calls[1:], ("1200", "2000")):
+            self.assertIn("--skip-build", args)
+            self.assertEqual(args[args.index("--sequence-audit-min-cm") + 1], expected)
+            self.assertLessEqual(timeout, audit.MULTI_PROBE_BUDGET_S)
+        safe_text = json.dumps(s) + " ".join(audit._multi_report_lines(s))
+        for private in ("private-fixture", "1600", "415", "500", "motionMs", "endpoints"):
+            self.assertNotIn(private, safe_text)
+
+    def test_stale_no_ready_and_unaligned_are_not_rank_misses(self):
+        stale = self.entry(700)
+        stale["magneticSampleMs"] = 10
+        missing = self.entry(800)
+        missing.pop("audit")
+        result, _ = self.run_multi([missing, stale, self.entry(1200)], [])
+        self.assertEqual((result["attempted"], result["ready_attempts"], result["fresh_attempts"],
+                          result["unique_fresh"], result["aligned"]), (3, 2, 1, 1, 0))
+        self.assertEqual(result["query_states"],
+                         {"no_fresh_sample_alignment": 1, "no_ready_query": 1, "no_visual_alignment": 1})
+        self.assertEqual(result["arms"]["bounded"]["all_aligned"]["scored"], 0)
+
+    def test_budget_is_cumulative_and_missing_distance_is_invalid(self):
+        distance_too_small = self.entry(1600)
+        distance_too_small["audit"]["distanceCm"] = 1199
+        s, calls = self.run_multi([self.entry(), distance_too_small],
+                                  [(500, (0, 0))], clock=(100, 110, 170, 221))
+        self.assertEqual([timeout for _, timeout in calls], [110, 50])
+        self.assertEqual(s["query_states"],
+                         {"budget_not_attempted": 1, "invalid_probe_distance": 1, "scored": 1})
+        self.assertEqual((s["attempted"], s["ready_attempts"]), (2, 1))
+        s, calls = self.run_multi(["time out"], [], clock=(100, 110, 222))
+        self.assertEqual(s["query_states"], {"budget_not_attempted": 2, "timed_out": 1})
+        self.assertEqual((s["attempted"], s["ready_attempts"]), (1, 0))
+
+
+    def test_missing_evaluator_support_is_not_rank_failure(self):
+        report, calls = self.run_multi(["missing output"], [])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(report["unavailable"], "evaluator_unavailable")
+        self.assertEqual(report["query_states"], {"evaluator_not_attempted": 2, "evaluator_unavailable": 1})
+        self.assertEqual((report["planned"], report["attempted"], report["ready_attempts"]), (3, 1, 0))
+        self.assertIn("Probe unavailable", " ".join(audit._multi_report_lines(report)))
 
 
 if __name__ == "__main__":

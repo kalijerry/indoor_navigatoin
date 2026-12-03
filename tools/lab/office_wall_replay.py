@@ -21,8 +21,6 @@ import zipfile
 
 
 HEADING = "### Office-v1 paired replay (camera off; report only)"
-# This targeted extra is a regression input, not part of the frozen office-v1 cohort.
-DOOR_REGRESSION_SESSION = "mag_20261202_173445_files"
 PRIVATE_ENV = {"HPASS_URL", "HPASS_KEY"}
 REPLAY_JUMP_REASONS = {"cluster_switch", "challenger_relocation", "recovery_after_lost",
                        "reacquisition", "coast_reanchor", "wall_stall_reanchor", "wall_stall_sidestep",
@@ -121,10 +119,8 @@ def download_dev(root, extra_live=()):
         try:
             archive_bytes = get("/api/sessions/" + urllib.parse.quote(name + ".zip", safe=""))
         except DatasetAccessDenied:
-            if name != DOOR_REGRESSION_SESSION:
-                raise
-            # Keep the established cohorts measurable if CI cannot access the new fixture.
-            # Do not expand the credential scope or retry with a different token.
+            # Keep the established dev cohort measurable. No retries or broader
+            # credentials; a partial extra cohort cannot identify a unique fixture.
             continue
         dst = root / "extra" / name
         dst.mkdir(parents=True)
@@ -138,7 +134,7 @@ def download_dev(root, extra_live=()):
         if not (dst / "imu.csv").is_file():
             raise ReplayError("An extra live archive is missing replay inputs.")
         extra.append(dst)
-    return map_path, survey, live, extra
+    return map_path, survey, live, extra, map_id
 
 
 def published_ui_summary(sessions):
@@ -270,7 +266,7 @@ def moving_plateaus(rows, truth):
             yield start, end
 
 
-def visual_stats(tracks, references, door_tracks=None):
+def visual_stats(tracks, references, door_tracks=None, *, fixture_name=None):
     """Score only time-aligned map truth, never fit the reference to the estimate."""
     errors, truth_tracks = [], set()
     possible = 0
@@ -288,7 +284,7 @@ def visual_stats(tracks, references, door_tracks=None):
                 possible += 1
                 if shown is not None:
                     errors.append(math.dist(shown, actual) / 100)
-        if session == DOOR_REGRESSION_SESSION:
+        if session == fixture_name:
             regression["runs"] += 1
             regression["matched_ticks"] += sum(p is not None for p in truth)
             regression["reported_ticks"] += sum(p is not None and row[1] is not None
@@ -350,7 +346,105 @@ def labeled_entry_times(reference, polygon):
     return entries
 
 
-def labeled_entry_regression(baseline, candidate, reference, polygon, entries=None):
+def select_door_fixture(live, extra, reviews, polygon, map_id):
+    """Resolve one eligible authorized recording in memory, without exporting identifiers."""
+    if polygon is None:
+        return None, (), "room geometry unavailable"
+    matches = []
+    for session in live + extra:
+        reference = reviews.get(session, ())
+        if not reference:
+            continue
+        if session in extra:
+            # Unlike dev, extra sessions have no manifest map ID and provenance.
+            # review.csv contains map-absolute truth; bind it to this exact map
+            # rather than guessing from coordinate overlap alone.
+            try:
+                meta = json.loads((session / "meta.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict) or not map_id or meta.get("map_id") != map_id:
+                continue
+        if entries := labeled_entry_times(reference, polygon):
+            matches.append((session, entries))
+    if not matches:
+        return None, (), "no authorized map-aligned visual room transition"
+    if len(matches) != 1:
+        return None, (), "multiple authorized visual room fixtures"
+    session, entries = matches[0]
+    if sum(other.name == session.name for other in live + extra) != 1:
+        return None, (), "ambiguous recording labels"
+    return session, entries, None
+
+
+def first_room_crossing(segment, polygon):
+    """First pair of reported points transitioning into the room, in input order."""
+    for (previous_t, previous), (time, point) in zip(segment, segment[1:]):
+        if not point_in_polygon(previous, polygon) and point_in_polygon(point, polygon):
+            return previous_t, previous, time, point
+    return None
+
+
+def crossing_rejection(crossing, reference, times, polygon, entry):
+    """Mutually exclusive checks, never an inference about filter internals."""
+    previous_t, previous, time, point = crossing
+    if time < entry:
+        return "before_visual_entry"
+    if not 0 < time - previous_t <= 500:
+        return "reporting_gap"
+    if not math.dist(previous, point) <= 300:
+        return "jump_over_3m"
+    truth = visual_point(reference, times, time)
+    if truth is None:
+        return "truth_gap"
+    if not point_in_polygon(truth, polygon):
+        return "truth_outside_room"
+    if not math.dist(point, truth) <= 200:
+        return "error_over_2m"
+    return "matched"
+
+
+def strict_room_crossing(rows, reference, times, polygon, entry, lookahead=False, on_reporting_gap=None):
+    """Return the unchanged acceptance outcome, observability, and one symptom."""
+    start, deadline = entry - 1000, entry + 3000
+    segment = [(t, point) for _, point, t, _ in rows
+               if t is not None and start <= t <= deadline and point is not None]
+    if not any(t < entry for t, _ in segment):
+        return False, "no_pre_entry_report"
+    observed = any(t >= entry and (truth := visual_point(reference, times, t)) is not None
+                   and point_in_polygon(truth, polygon) for t, _ in segment)
+    if point_in_polygon(segment[0][1], polygon):
+        return observed, "first_report_already_inside"
+    if pair := first_room_crossing(segment, polygon):
+        outcome = crossing_rejection(pair, reference, times, polygon, entry)
+        if outcome == "reporting_gap" and on_reporting_gap is not None:
+            on_reporting_gap(pair[0], pair[2])
+        return observed, outcome
+    if not observed:
+        return False, "no_aligned_post_entry_report"
+    # The full natural replay may run past the acceptance deadline. Inspect
+    # only a continuously truth-observed continuation of this same visit.
+    # Never extend/re-run the cropped experiment to obtain this symptom.
+    if lookahead:
+        previous_t = entry
+        visit_end = deadline
+        for t, truth in reference[bisect_left(times, entry) + 1:]:
+            if t > entry + 6000 or t - previous_t > 500 or not point_in_polygon(truth, polygon):
+                break
+            visit_end = t
+            previous_t = t
+        later = [(t, point) for _, point, t, _ in rows
+                 if t is not None and deadline < t <= visit_end and point is not None]
+        if (pair := first_room_crossing(segment[-1:] + later, polygon)) is not None:
+            if crossing_rejection(pair, reference, times, polygon, entry) == "matched":
+                return observed, "late_aligned_crossing"
+    continuous = (deadline - segment[-1][0] <= 500
+                  and all(0 < t - previous_t <= 500 for (previous_t, _), (t, _) in zip(segment, segment[1:])))
+    return observed, "no_crossing_continuously_outside" if continuous else "no_crossing_sparse_reports"
+
+
+def labeled_entry_regression(baseline, candidate, reference, polygon, entries=None, lookahead=True,
+                             on_reporting_gap=None):
     """Compare entry against map-aligned truth. Only counts, never times, leave CI."""
     if polygon is None:
         return None
@@ -363,7 +457,11 @@ def labeled_entry_regression(baseline, candidate, reference, polygon, entries=No
     for label, tracks in (("baseline", baseline), ("candidate", candidate)):
         matched = observed = ever_near = prior_observed = 0
         approach_errors = []
-        for rows in tracks.values():
+        outcomes = Counter()
+        for key, rows in tracks.items():
+            def record_gap(start, end):
+                on_reporting_gap(key, start, end)
+
             for entry in entries:
                 # Truth is consulted only here, after blind replay. Measure
                 # same-time error on the last aligned report in the preceding
@@ -382,31 +480,13 @@ def labeled_entry_regression(baseline, candidate, reference, polygon, entries=No
                     stamp, error = prior[-1]
                     if entry - stamp <= 1000:
                         approach_errors.append(error)
-                # Three seconds after visual entry: must publish inside the room,
-                # near aligned ground truth, without arrival via a >3 m jump.
-                segment = [(r[2], r[1]) for r in rows if r[2] is not None
-                           and entry - 1000 <= r[2] <= entry + 3000 and r[1] is not None]
-                approach = [point for time, point in segment if time < entry]
-                if not approach:
-                    continue
-                if any(time >= entry and (p := visual_point(reference, times, time)) is not None
-                       and point_in_polygon(p, polygon) for time, _ in segment):
-                    observed += 1
-                # Examine the first crossing itself. An in-room update after
-                # a jump or reporting gap can never retroactively pass entry.
-                if point_in_polygon(segment[0][1], polygon):
-                    continue
-                for (previous_t, previous), (time, point) in zip(segment, segment[1:]):
-                    if point_in_polygon(previous, polygon) or not point_in_polygon(point, polygon):
-                        continue
-                    truth = visual_point(reference, times, time)
-                    if (time >= entry and 0 < time - previous_t <= 500
-                            and math.dist(previous, point) <= 300
-                            and truth is not None and point_in_polygon(truth, polygon)
-                            and math.dist(point, truth) <= 200):
-                        matched += 1
-                    break
+                is_observed, outcome = strict_room_crossing(rows, reference, times, polygon, entry, lookahead,
+                                                            record_gap if on_reporting_gap is not None else None)
+                observed += is_observed
+                matched += outcome == "matched"
+                outcomes[outcome] += 1
         result[label] = {"matched": matched, "observed": observed, "eligible": len(entries) * len(tracks),
+                         "crossing_outcomes": dict(sorted(outcomes.items())),
                          "approach": {
                              "scored": len(approach_errors),
                              "median_m": statistics.median(approach_errors) if approach_errors else None,
@@ -448,8 +528,175 @@ def prepare_entry_control(session, reference, polygon, target):
     return len(entries), windows
 
 
-def score_entry_control(track, windows, reference, polygon, seeds, seeded):
-    tracks = {}
+CADENCE_FIELDS = ("session", "run", "t_ms", "published", "reference_available", "estimate_present")
+
+
+CADENCE_ROOM_FIELDS = ("room_top_mass", "room_second_mass", "shared_door_near")
+CADENCE_SEAM_FIELDS = ("shared_open_seam",)
+ROOM_PAIR_EXPLORATORY_MASS = 0.85
+
+
+def cadence_room_state(row):
+    """Optional telemetry failures cannot erase otherwise valid cadence data."""
+    try:
+        top, second = (float(row[name]) if row[name] != "" else None for name in CADENCE_ROOM_FIELDS[:2])
+        door = row["shared_door_near"]
+        seam = row.get("shared_open_seam", "")
+        if (any(m is not None and (not math.isfinite(m) or not 0 <= m <= 1) for m in (top, second))
+                or (second is not None and (top is None or second > top or math.fsum((top, second)) > 1 + 1e-9))
+                or any(field not in {"", "0", "1"} for field in (door, seam))
+                or ((door or seam) and (second is None or second <= 0))):
+            return None
+        return top, second, (door == "1" if door else None), (seam == "1" if seam else None)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_entry_cadence(path, windows, seeds):
+    tracks, room_states = {}, {}
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        fields = tuple(reader.fieldnames or ())
+        if fields not in {CADENCE_FIELDS, CADENCE_FIELDS + CADENCE_ROOM_FIELDS,
+                          CADENCE_FIELDS + CADENCE_ROOM_FIELDS + CADENCE_SEAM_FIELDS}:
+            raise ReplayError("Invalid entry-cadence columns.")
+        has_room_fields = len(fields) > len(CADENCE_FIELDS)
+        for row in reader:
+            key = row["session"], int(row["run"])
+            if key[0] not in windows or not 1 <= key[1] <= seeds:
+                raise ReplayError("Unmatched entry-cadence track.")
+            stamp = int(row["t_ms"]) - windows[key[0]][1]
+            flags = tuple(row[field] for field in CADENCE_FIELDS[3:])
+            if any(flag not in {"0", "1"} for flag in flags) or (flags[0] == "1" and flags[2] == "0"):
+                raise ReplayError("Invalid entry-cadence state.")
+            tracks.setdefault(key, {}).setdefault(stamp, []).append(tuple(flag == "1" for flag in flags))
+            if has_room_fields:
+                room_states.setdefault(key, {})[stamp] = cadence_room_state(row)
+    return tracks, room_states if has_room_fields else None
+
+
+def crop_input_times(fixtures, name, offset):
+    with (fixtures / name / "imu.csv").open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.reader(stream)
+        header = next(rows, [])
+        if not header or header[0] != "t_ms":
+            raise ReplayError("Invalid entry-control IMU columns.")
+        return [int(row[0]) - offset for row in rows if row]
+
+
+def entry_cadence_summary(path, fixtures, windows, seeds, gaps, track_flags, reference=()):
+    """Only examine ticks strictly between the exact rejected crossing reports."""
+    summary = {"reporting_gaps": len(gaps), "diagnosed_gaps": 0, "gap_kinds": {}, "interior_ticks": {}, "unpublished_convergence": {}}
+    try:
+        cadence, room_states = load_entry_cadence(path, windows, seeds)
+    except FileNotFoundError:
+        return {**summary, "unavailable": "no cadence CSV"}
+    except (OSError, TypeError, ValueError, KeyError, ReplayError, csv.Error):
+        return {**summary, "unavailable": "invalid cadence CSV"}
+    if not cadence:
+        return {**summary, "unavailable": "empty cadence CSV"}
+    counts, tick_counts, convergence, posterior = Counter(), Counter(), Counter(), Counter()
+    ref_times = [t for t, _ in reference]
+    # Tick states are mutually exclusive except the explicit additionally
+    # missing-reference count, which annotates unpublished/absent estimates.
+    input_times = {}
+    for key, (start, end) in gaps.items():
+        if end <= start:
+            counts["duplicate_report_time" if end == start else "non_forward_report_time"] += 1
+            continue
+        cadence_track, ordinary_track = cadence.get(key, {}), track_flags[key]
+        endpoint_state = [(True, True, True)]
+        # An absent reported endpoint invalidates coverage claims for this gap.
+        if any(cadence_track.get(t) != endpoint_state for t in (start, end)):
+            counts["missing_or_ambiguous_endpoints"] += 1
+            continue
+        between = {t: flags for t, flags in cadence_track.items() if start < t < end}
+        ordinary = {t: states for t, states in ordinary_track.items() if start < t < end}
+        if (any(len(flags) != 1 for flags in between.values())
+                or any(len(states) != 1 for states in ordinary.values())
+                or not ordinary.keys() <= between.keys()
+                or any((ordinary[t][0][0] if t in ordinary else None)
+                       != (str(int(flags[0][0])) if flags[0][1] else None)
+                       for t, flags in between.items())
+                or any(flags[0][0] and flags[0][1] for flags in between.values())):
+            counts["track_cadence_disagree"] += 1
+            continue
+        if between:
+            counts["intermediate_fusion_ticks"] += 1
+            for t, [(published, ref_available, estimate_present)] in between.items():
+                if published:
+                    tick_counts["published_but_reference_gated"] += 1
+                else:
+                    tick_counts["unpublished_estimate" if estimate_present else "no_estimate"] += 1
+                    if not ref_available:
+                        tick_counts["also_missing_reference"] += 1
+                    if estimate_present:
+                        # In this evaluator, published = converged && !roomOnly.
+                        # Only a joined, finite estimate with a valid convergence
+                        # flag can identify the converged-but-room-only case.
+                        state = "convergence_state_unknown"
+                        if ref_available:
+                            _, converged, estimate = ordinary[t][0]
+                            if estimate is not None and converged in {"0", "1"}:
+                                state = "room_only" if converged == "1" else "unconverged"
+                        convergence[state] += 1
+                        if state == "room_only" and room_states is not None:
+                            posterior["room_only_ticks"] += 1
+                            room_state = room_states.get(key, {}).get(t)
+                            if room_state is None:
+                                posterior["invalid_room_fields"] += 1
+                                top = second = near_door = open_seam = None
+                            else:
+                                top, second, near_door, open_seam = room_state
+                            paired = top is not None and second is not None and second > 0
+                            enough = paired and math.fsum((top, second)) + 1e-9 >= ROOM_PAIR_EXPLORATORY_MASS
+                            posterior["pair_present" if paired else "pair_unavailable"] += 1
+                            if paired:
+                                posterior["pair_mass_ge_85pct" if enough else "pair_mass_below_85pct"] += 1
+                            door_key = {True: "shared_door_near", False: "shared_door_not_near",
+                                        None: "shared_door_unknown"}[near_door]
+                            posterior[door_key] += 1
+                            seam_key = {True: "shared_open_seam", False: "no_shared_open_seam",
+                                        None: "shared_open_seam_unknown"}[open_seam]
+                            posterior[seam_key] += 1
+                            both = enough and near_door is True
+                            if both:
+                                posterior["pair_mass_and_near_door"] += 1
+                            actual = visual_point(reference, ref_times, t)
+                            if actual is not None:
+                                posterior["visual_aligned"] += 1
+                                within = math.dist(estimate, actual) <= 200
+                                posterior["visual_within_2m"] += within
+                                if both:
+                                    posterior["pair_mass_and_near_door_visual_aligned"] += 1
+                                    posterior["pair_mass_and_near_door_visual_within_2m"] += within
+        else:
+            name = key[0]
+            if name not in input_times:
+                try:
+                    input_times[name] = (crop_input_times(fixtures, name, windows[name][1])
+                                         if fixtures is not None else None)
+                except (OSError, ValueError, ReplayError, csv.Error):
+                    input_times[name] = None
+            imu = input_times[name]
+            if not imu or min(imu) > start or max(imu) < end:
+                counts["no_fusion_ticks_imu_unknown"] += 1
+            elif any(start < t < end for t in imu):
+                counts["no_fusion_ticks_despite_imu_csv_rows"] += 1
+            else:
+                counts["no_intermediate_imu_csv_rows"] += 1
+    unknown = counts["missing_or_ambiguous_endpoints"] + counts["track_cadence_disagree"]
+    result = {**summary, "diagnosed_gaps": sum(counts.values()) - unknown,
+            "gap_kinds": {name: count for name, count in sorted(counts.items()) if count},
+            "interior_ticks": dict(sorted(tick_counts.items())),
+            "unpublished_convergence": dict(sorted(convergence.items()))}
+    if room_states is not None:
+        result["room_only_posterior"] = dict(sorted(posterior.items()))
+    return result
+
+
+def score_entry_control(track, windows, reference, polygon, seeds, seeded, cadence=None, fixtures=None):
+    tracks, track_flags, gaps, proxy_tracks = {}, {}, {}, {}
     with track.open(encoding="utf-8", newline="") as stream:
         for row in csv.DictReader(stream):
             key = row["session"], int(row["run"])
@@ -458,6 +705,18 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded):
             if not seeded and (row["ref_x"] or row["ref_y"]):
                 raise ReplayError("Unexpected reference data in unseeded entry control.")
             t = int(row["t_ms"]) - windows[key[0]][1]
+            if cadence is not None:
+                try:
+                    estimate = tuple(float(row.get(field)) for field in ("est_x", "est_y"))
+                    if not all(map(math.isfinite, estimate)):
+                        estimate = None
+                except (TypeError, ValueError):
+                    estimate = None
+                converged = row.get("converged")
+                track_flags.setdefault(key, {}).setdefault(t, []).append((row["published"], converged, estimate))
+                # The app-dot proxy intentionally includes converged room-only
+                # rows. It is not a phone trace and never supplies acceptance.
+                proxy_tracks.setdefault(key, []).append((None, estimate if converged == "1" else None, t, ""))
             point = None
             if row["published"] == "1" and row["est_x"] and row["est_y"]:
                 xy = float(row["est_x"]), float(row["est_y"])
@@ -467,9 +726,26 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded):
     result = {"matched": 0, "observed": 0, "eligible": len(windows) * seeds,
               "output_tracks": len(tracks), "recent_aligned": 0, "recent_within_2m": 0}
     times = [t for t, _ in reference]
+    outcomes, proxy_outcomes = Counter(), Counter()
+    if missing := result["eligible"] - result["output_tracks"]:
+        proxy_outcomes["no_output_track"] = missing
+        outcomes["no_output_track"] = missing
+    proxy_observed = 0
     for name, (entry, _) in windows.items():
+        if cadence is not None:
+            for key, rows in proxy_tracks.items():
+                if key[0] == name:
+                    observed, outcome = strict_room_crossing(sorted(rows, key=lambda row: row[2]),
+                                                             reference, times, polygon, entry)
+                    proxy_outcomes[outcome] += 1
+                    proxy_observed += observed
         group = {key: sorted(rows, key=lambda row: row[2]) for key, rows in tracks.items() if key[0] == name}
-        counts = labeled_entry_regression(group, {}, reference, polygon, entries=[entry])["baseline"]
+        def collect_gap(key, start, end):
+            gaps[key] = (start, end)
+
+        counts = labeled_entry_regression(group, {}, reference, polygon, entries=[entry], lookahead=False,
+                                          on_reporting_gap=collect_gap if cadence is not None else None)["baseline"]
+        outcomes.update(counts["crossing_outcomes"])
         for key in ("matched", "observed"):
             result[key] += counts[key]
         for rows in group.values():
@@ -482,28 +758,44 @@ def score_entry_control(track, windows, reference, polygon, seeds, seeded):
                     result["recent_aligned"] += 1
                     result["recent_within_2m"] += int(math.dist(point, truth) <= 200)
                     break
+    result["crossing_outcomes"] = dict(sorted(outcomes.items()))
+    if cadence is not None:
+        result["cadence"] = entry_cadence_summary(cadence, fixtures, windows, seeds, gaps, track_flags, reference)
+        if "room_only_posterior" in result["cadence"]:
+            result["converged_dot_proxy"] = {
+                "eligible": result["eligible"], "matched": proxy_outcomes.get("matched", 0),
+                "observed": proxy_observed, "crossing_outcomes": dict(sorted(proxy_outcomes.items())),
+            }
     if not tracks:
         result["unavailable"] = "no evaluator tracks"
     return result
 
 
 def run_entry_control(swift, package, scratch, root, variant, map_path, survey, fixtures,
-                      windows, reference, polygon, seeds, env):
+                      windows, reference, polygon, seeds, env, cadence_diagnostics=False):
     result = {}
     for label, flags in (
         ("unseeded", ["--no-reference"]),
         ("known-start", ["--oracle-start", "--start-heading", "unknown", "--no-tracking-calibration"]),
     ):
         track = root / f"entry-control-{variant}-{label}.csv"
+        cadence = (root / f"entry-cadence-{variant}-{label}.csv"
+                   if cadence_diagnostics and variant == "candidate" and label == "known-start" else None)
         with (root / f"entry-control-{variant}-{label}.log").open("w", encoding="utf-8") as log:
             command = [swift, "run", "-c", "release", "--package-path", str(package), *scratch,
                        "hpass-eval", "--map", str(map_path), "--build", ",".join(map(str, survey)),
                        "--test", ",".join(str(fixtures / name) for name in windows),
                        "--map-build", "production", "--motion", "pdr-imu", "--no-ble", "--no-cold-compass",
                        "--rooms", "--carry-motion", "--runs", str(seeds), "--track-out", str(track), *flags]
-            process = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+            args = command + (["--cadence-out", str(cadence)] if cadence is not None else [])
+            process = subprocess.run(args, env=env, stdout=log, stderr=subprocess.STDOUT)
+            if process.returncode and cadence is not None:
+                # Optional diagnostic failure must not suppress the original control arm.
+                cadence.unlink(missing_ok=True)
+                process = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
         result[label] = ({"unavailable": "evaluator failed"} if process.returncode else
-                         score_entry_control(track, windows, reference, polygon, seeds, label == "known-start"))
+                         score_entry_control(track, windows, reference, polygon, seeds, label == "known-start",
+                                             cadence=cadence, fixtures=fixtures))
     return result
 
 
@@ -543,7 +835,7 @@ def paired_door_regression(baseline, candidate, reference, diagnostics=None):
     return result
 
 
-def aggregate(path, expected, references=None, door_tracks=None, door_diagnostics=None):
+def aggregate(path, expected, references=None, door_tracks=None, door_diagnostics=None, *, fixture_name=None):
     tracks = {}
     coast_states = {}
     motion_states = {}
@@ -577,7 +869,7 @@ def aggregate(path, expected, references=None, door_tracks=None, door_diagnostic
             reason = row.get("jump_reason")
             if reason not in REPLAY_JUMP_REASONS:
                 reason = "unattributed" if has_jump_reasons else "unavailable"
-            if door_diagnostics is not None and key[0] == DOOR_REGRESSION_SESSION and t:
+            if door_diagnostics is not None and key[0] == fixture_name and t:
                 phase = row.get("display_recovery")
                 if phase in {"local_support", "waiting_motion", "no_safe_mode", "local_probe", "recovered"}:
                     door_diagnostics.setdefault(key, []).append((int(t), phase))
@@ -648,7 +940,7 @@ def aggregate(path, expected, references=None, door_tracks=None, door_diagnostic
             paired_pdr_cm += sum(math.dist(odometry[k], odometry[k + 1]) for k in range(i, j))
     heading_spread.sort()
     return {"jumps_gt_3m": sum(jumps.values()), "jump_reasons": dict(jumps),
-            "visual": visual_stats(tracks, references or {}, door_tracks),
+            "visual": visual_stats(tracks, references or {}, door_tracks, fixture_name=fixture_name),
             "jump_reasons_available": has_jump_reasons, "jumps_after_reporting_gap": gap_jumps,
             "median_heading_spread_deg": statistics.median(heading_spread) if heading_spread else None,
             "p90_heading_spread_deg": heading_spread[round(0.9 * (len(heading_spread) - 1))] if heading_spread else None,
@@ -678,6 +970,14 @@ def source_tree(commit, repo, dst, env):
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
         archive.extractall(dst)
     return dst / "ios/HPASSKit"
+
+
+def format_crossing_outcomes(counts):
+    outcomes = counts.get("crossing_outcomes")
+    if not outcomes:
+        return None
+    return "  Entry scoring outcomes (not causes): " + ", ".join(
+        f"`{outcome}`: {count}" for outcome, count in sorted(outcomes.items())) + "."
 
 
 def markdown(result):
@@ -761,8 +1061,11 @@ def markdown(result):
             share_text = "unavailable" if share is None else f"{share:.1%}"
             distance_text = "unavailable" if distance is None else f"{distance:.2f}"
             lines.append(f"| {name.title()} | {share_text} | {distance_text} |")
-    if result.get("door_regression_missing"):
-        lines.append("\nTargeted door fixture unavailable with the configured dataset access; regression not verified.")
+    if missing := result.get("extra_live_unavailable"):
+        lines.append(f"\nExtra cohort is partial: {missing} requested recordings unavailable with existing access. "
+                     "Do not compare it as the full cohort.")
+    if reason := result.get("door_regression_unavailable"):
+        lines.append(f"\nTargeted door fixture unavailable ({reason}); regression not verified.")
     if paired := result.get("paired_door_regression"):
         lines.append(f'\nPaired door fixture: {paired["reproduced"]} baseline moving plateaus; '
                      f'{paired["cleared"]} cleared, {paired["unresolved"]} unresolved, '
@@ -793,11 +1096,25 @@ def markdown(result):
                              f'({a["scored"]}/{counts["eligible"]} recent); '
                              f'{a["within_1_5m"]} within 1.5 m, {a["over_3_5m"]} over 3.5 m; '
                              f'{a["ever_within_2m"]}/{a["prior_observed"]} ever within 2 m before entry.')
+                if outcomes := format_crossing_outcomes(counts):
+                    lines.append(outcomes)
+    if recorded := result.get("recorded_ui_entry"):
+        lines.append('\nRecorded phone blue dot (independent diagnostic; may include assisted fixes; not cold-start acceptance).')
+        if not recorded["available"]:
+            lines.append(f'- Unavailable: `{recorded["reason"]}`.')
+        else:
+            lines.append(f'- Visual entries: {recorded["entries"]}; a logged hidden/excluded tick cannot bridge a crossing.')
+            for label, counts in recorded["streams"].items():
+                lines.append(f'- {label}: {counts["matched"]}/{counts["eligible"]} matched; '
+                             f'{counts["observed"]} observable.')
+                if outcomes := format_crossing_outcomes(counts):
+                    lines.append(outcomes)
     if control := result.get("entry_control"):
         lines.append('\nKnown-start doorway control (diagnostic only, not acceptance): '
                      'identical cropped IMU inputs, unknown heading, no forced loss or video; '
                      'known-start also selects a distinct tracking profile.')
-        lines.append(f'- Eligible crops: {control["crops"]}/{control["visual_entries"]} visual entries.')
+        lines.append(f'- Eligible crops: {control["crops"]}/{control["visual_entries"]} visual entries; '
+                     'cropped output ends at the three-second deadline, so later crossing is unobserved.')
         if control.get("unavailable"):
             lines.append(f'- Unavailable: {control["unavailable"]}.')
         for variant, arms in control.get("variants", {}).items():
@@ -810,6 +1127,27 @@ def markdown(result):
                                  f'{counts["observed"]} observable; {counts["output_tracks"]} output tracks; '
                                  f'{counts["recent_within_2m"]}/{counts["recent_aligned"]} '
                                  'last aligned pre-entry reports within 2 m.')
+                if outcomes := format_crossing_outcomes(counts):
+                    lines.append(outcomes)
+                if cadence := counts.get("cadence"):
+                    lines.append(f'  Reporting-gap cadence: {cadence["diagnosed_gaps"]}/'
+                                 f'{cadence["reporting_gaps"]} classified (pre-reference Fusion outputs only; '
+                                 'IMU CSV rows do not prove sensor samples were accepted).')
+                    if cadence.get("unavailable"):
+                        lines.append(f'  Cadence unavailable: {cadence["unavailable"]}.')
+                    for title, column in (("Gap classifications", "gap_kinds"),
+                                          ("Intermediate Fusion tick states", "interior_ticks"),
+                                          ("Unpublished estimates by convergence", "unpublished_convergence"),
+                                          ("Room-only posterior (exploratory; not acceptance)",
+                                           "room_only_posterior")):
+                        if states := cadence[column]:
+                            lines.append(f"  {title}: " + ", ".join(
+                                f"`{state}`: {count}" for state, count in states.items()) + ".")
+                if proxy := counts.get("converged_dot_proxy"):
+                    lines.append(f'  Converged-dot proxy (includes room-only; not phone evidence or acceptance): '
+                                 f'{proxy["matched"]}/{proxy["eligible"]} matched; {proxy["observed"]} observable.')
+                    if outcomes := format_crossing_outcomes(proxy):
+                        lines.append(outcomes)
     if audit := result.get("cold_audit"):
         from office_cold_audit import report_lines
 
@@ -842,9 +1180,9 @@ def main(argv=None):
                         help="File listing extra live session names (one per line, # comments) replayed and reported separately.")
     parser.add_argument("--prepare-only", action="store_true", help="Check access to every dev input without compiling Swift.")
     parser.add_argument("--entry-control", action="store_true",
-                        help="Also report a cropped known-position/unknown-heading doorway diagnostic.")
+                        help="Report a cropped known-position/unknown-heading doorway diagnostic, including candidate cadence.")
     parser.add_argument("--cold-audit", action="store_true",
-                        help="Also report actual cold fixes and an independent magnetic proposal diagnostic.")
+                        help="Also report actual cold fixes and up to three bounded passive magnetic probes per revision.")
     args = parser.parse_args(argv)
     if args.runs <= 0:
         parser.error("--runs must be positive.")
@@ -864,15 +1202,15 @@ def main(argv=None):
                     line = line.split("#", 1)[0].strip()
                     if line:
                         extra_names.append(line)
-            map_path, survey, live, extra = download_dev(root, extra_names)
+            map_path, survey, live, extra, map_id = download_dev(root, extra_names)
         except DatasetAccessDenied:
             if args.format != "markdown":
                 raise
             print(f"\n{HEADING}\n\nskipped: no access")
             return
         result = {"dataset": "office-v1", "dev_survey": len(survey), "dev_live": len(live), "extra_live": len(extra)}
-        if DOOR_REGRESSION_SESSION in extra_names and not any(p.name == DOOR_REGRESSION_SESSION for p in extra):
-            result["door_regression_missing"] = True
+        if len(extra) < len(extra_names):
+            result["extra_live_unavailable"] = len(extra_names) - len(extra)
         if not args.prepare_only:
             result["recorded_ui"] = published_ui_summary(live)
             if extra:
@@ -882,29 +1220,34 @@ def main(argv=None):
             result["runs_per_session"] = args.runs
             if args.candidate_worktree:
                 result["candidate_worktree"] = True
-            visual = {session.name: visual_reference(session) for session in live + extra}
+            reviews = {session: visual_reference(session) for session in live + extra}
+            visual = {session.name: reference for session, reference in reviews.items()}
+            polygon = door_entry_polygon(map_path)
+            if result.get("extra_live_unavailable"):
+                fixture, entries, reason = None, (), "extra cohort access incomplete"
+            else:
+                fixture, entries, reason = select_door_fixture(live, extra, reviews, polygon, map_id)
+            if reason:
+                result["door_regression_unavailable"] = reason
+            fixture_name = fixture.name if fixture is not None else None
+            fixture_ref = reviews.get(fixture, ())
             if args.cold_audit:
                 from office_cold_audit import natural_report, sidecar_report
 
                 audit = result["cold_audit"] = {"baseline": None, "candidate": None}
-                audit_ref = visual.get(DOOR_REGRESSION_SESSION, [])
-                audit_entries = labeled_entry_times(audit_ref, door_entry_polygon(map_path))
             control_windows = {}
             if args.entry_control:
                 control = result["entry_control"] = {"visual_entries": 0, "crops": 0, "variants": {}}
-                control_session = next((p for p in live + extra if p.name == DOOR_REGRESSION_SESSION), None)
-                control_polygon = door_entry_polygon(map_path)
-                control_ref = visual.get(DOOR_REGRESSION_SESSION, [])
                 control_fixtures = root / "entry-control-fixtures"
-                if control_session is not None:
+                if fixture is not None:
                     try:
                         control["visual_entries"], control_windows = prepare_entry_control(
-                            control_session, control_ref, control_polygon, control_fixtures)
+                            fixture, fixture_ref, polygon, control_fixtures)
                     except (OSError, ValueError, StopIteration):
                         control["unavailable"] = "fixture preparation failed"
                     control["crops"] = len(control_windows)
                 if not control_windows and "unavailable" not in control:
-                    control["unavailable"] = "no eligible aligned crop"
+                    control["unavailable"] = reason or "no eligible aligned crop"
             door_tracks = {"baseline": {}, "candidate": {}}
             candidate_door_diagnostics = {}
             for name, ref in (("baseline", args.baseline), ("candidate", args.candidate)):
@@ -918,7 +1261,6 @@ def main(argv=None):
                 except subprocess.CalledProcessError:
                     raise ReplayError(f"Could not archive the {name} HPASSKit revision.") from None
                 result[name + "_commit"] = commit
-                audit_target = None
                 for prefix, tests in (("", live), ("extra_", extra)):
                     if not tests:
                         continue
@@ -926,11 +1268,9 @@ def main(argv=None):
                     scratch = ["--scratch-path", str(root / "worktree-build")] if use_worktree else []
                     swift_prefix = [swift, "run", "-c", "release", "--package-path", str(package), *scratch, "hpass-eval"]
                     capture = []
-                    if args.cold_audit and audit_entries and audit_target is None:
-                        audit_target = next((session for session in tests if session.name == DOOR_REGRESSION_SESSION), None)
-                        if audit_target is not None:
-                            audit_track = root / f"cold-{name}-track.csv"
-                            capture = ["--track-out", str(audit_track)]
+                    if args.cold_audit and fixture in tests:
+                        audit_track = root / f"cold-{name}-track.csv"
+                        capture = ["--track-out", str(audit_track)]
                     with (root / (prefix + name + ".log")).open("w", encoding="utf-8") as log:
                         process = subprocess.run([*swift_prefix, "--map", str(map_path), "--build", ",".join(map(str, survey)),
                             "--test", ",".join(map(str, tests)), "--map-build", "production", "--motion", "pdr-imu",
@@ -940,17 +1280,17 @@ def main(argv=None):
                             raise ReplayError(f"{name} hpass-eval failed (exit {process.returncode}).")
                     result[prefix + name] = aggregate(
                         track, {(p.name, run) for p in tests for run in range(1, args.runs + 1)}, visual, door_tracks[name],
-                        candidate_door_diagnostics if name == "candidate" else None)
+                        candidate_door_diagnostics if name == "candidate" else None, fixture_name=fixture_name)
                     if capture:
                         audit_root = root / f"cold-{name}"
                         audit_root.mkdir()
                         try:
-                            natural = natural_report(audit_track, audit_target.name, args.runs, audit_ref, audit_entries)
+                            natural = natural_report(audit_track, fixture_name, args.runs, fixture_ref, entries)
                         except (OSError, ValueError, KeyError, TypeError, csv.Error):
                             continue  # Diagnostic data must not invalidate the paired report.
                         try:
-                            sidecar = sidecar_report(swift_prefix, map_path, survey, audit_target, audit_ref, env,
-                                                     audit_root, audit_entries)
+                            sidecar = sidecar_report(swift_prefix, map_path, survey, fixture, fixture_ref, env,
+                                                     audit_root, entries, multi_query=True)
                         except (OSError, ValueError, KeyError, TypeError):
                             sidecar = {"status": "invalid_diagnostic_output"}
                         audit[name] = {"natural": natural, "sidecar": sidecar}
@@ -958,16 +1298,23 @@ def main(argv=None):
                     try:
                         control["variants"][name] = run_entry_control(
                             swift, package, scratch, root, name, map_path, survey, control_fixtures,
-                            control_windows, control_ref, control_polygon, args.runs, env)
+                            control_windows, fixture_ref, polygon, args.runs, env,
+                            cadence_diagnostics=True)
                     except (OSError, ValueError, KeyError, ReplayError):
                         control["unavailable"] = "one or more control arms emitted invalid tracks"
-            if any(p.name == DOOR_REGRESSION_SESSION for p in live + extra):
+            if fixture is not None:
                 result["paired_door_regression"] = paired_door_regression(
-                    door_tracks["baseline"], door_tracks["candidate"], visual[DOOR_REGRESSION_SESSION],
+                    door_tracks["baseline"], door_tracks["candidate"], fixture_ref,
                     candidate_door_diagnostics)
                 result["labeled_entry"] = labeled_entry_regression(
-                    door_tracks["baseline"], door_tracks["candidate"], visual[DOOR_REGRESSION_SESSION],
-                    door_entry_polygon(map_path))
+                    door_tracks["baseline"], door_tracks["candidate"], fixture_ref,
+                    polygon)
+                if args.entry_control:
+                    from office_recorded_ui_entry import recorded_ui_entry
+
+                    result["recorded_ui_entry"] = recorded_ui_entry(
+                        fixture, fixture_ref, polygon, entry_times=labeled_entry_times,
+                        strict_crossing=strict_room_crossing, first_crossing=first_room_crossing)
         print(markdown(result) if args.format == "markdown" else json.dumps(result, indent=2))
 
 

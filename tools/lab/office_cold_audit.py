@@ -1,4 +1,5 @@
 """Private CI post-scoring. Only counts, distance summaries and fixed labels are returned."""
+from collections import Counter
 import csv
 import json
 import math
@@ -6,11 +7,16 @@ from pathlib import Path
 import statistics
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 
 
 NEAR_CM = 200.0
 FAR_CM = 350.0
 MAX_GAP_MS = 500
+# Fixed before inspecting the private recording: the first ready window at or
+# after each IMU distance, not necessarily at the distance itself.
+MULTI_PROBE_MIN_CM = (0, 1200, 2000)
+MULTI_PROBE_BUDGET_S = 120
 
 
 class AuditError(ValueError):
@@ -134,13 +140,22 @@ def _arm(arm, actual, mapped):
 
 def score_sidecar(data, session_name, reference, entry_timestamps):
     """One seed, first ready sequence at its sampled motion timestamp. Never natural mode lineage."""
+    return _score_sidecar(data, session_name, reference, entry_timestamps)
+
+
+def _score_sidecar(data, session_name, reference, entry_timestamps, seen=None, minimum_cm=0):
     from office_wall_replay import visual_point
+
     if not isinstance(data, list) or len(data) != 1 or data[0].get("session") != session_name:
         raise AuditError("Incomplete or unexpected sequence audit.")
     entry = data[0]
     audit = entry.get("audit")
     if audit is None:
         return {"status": "no_ready_query"}
+    if minimum_cm:
+        distance = audit.get("distanceCm")
+        if not isinstance(distance, (float, int)) or not math.isfinite(distance) or distance < minimum_cm:
+            return {"status": "invalid_probe_distance"}
     stamp = entry.get("observationMs")
     magnetic = entry.get("magneticSampleMs")
     if not isinstance(stamp, int) or not isinstance(magnetic, int) or not 0 <= stamp - magnetic <= 250:
@@ -149,37 +164,128 @@ def score_sidecar(data, session_name, reference, entry_timestamps):
     samples = audit.get("samples") or []
     if not samples or samples[-1].get("motionMs") != stamp or samples[-1].get("magneticMs") != magnetic:
         return {"status": "no_fresh_sample_alignment"}
+    # Higher distance thresholds can independently select the same ready window.
+    if seen is not None and stamp in seen:
+        return {"status": "duplicate_sampled_tick"}
     timing = {"later_entries": sum(t > stamp for t in entry_timestamps), "entries": len(entry_timestamps)}
     truth = visual_point(reference, [t for t, _ in reference], stamp)
     if truth is None:
-        return {"status": "no_visual_alignment", **timing}
-    mapped = {_xy(p["x"], p["y"]) for p in audit["mappedEndpoints"]}
-    return {"status": "scored", **timing, **{key: _arm(audit[key], truth, mapped) for key in ("bounded", "exhaustive")}}
+        result = {"status": "no_visual_alignment", **timing}
+    else:
+        mapped = {_xy(p["x"], p["y"]) for p in audit["mappedEndpoints"]}
+        result = {"status": "scored", **timing, **{key: _arm(audit[key], truth, mapped)
+                                                 for key in ("bounded", "exhaustive")}}
+    if seen is not None:
+        seen.add(stamp)
+    return result
+
+
+def _run_sidecar(prefix, flags, audit_path, target_session, reference, entry_timestamps,
+                 env, timeout, minimum_cm=0, seen=None):
+    distance_flags = ["--sequence-audit-min-cm", str(minimum_cm)] if minimum_cm else []
+    try:
+        result = subprocess.run([*prefix, *flags, "--sequence-audit-out", str(audit_path), *distance_flags],
+                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"status": "timed_out"}
+    except OSError:
+        return {"status": "evaluator_unavailable"}
+    if result.returncode or not audit_path.is_file():
+        return {"status": "evaluator_unavailable"}
+    try:
+        with audit_path.open(encoding="utf-8") as stream:
+            return _score_sidecar(json.load(stream), target_session.name, reference, entry_timestamps, seen, minimum_cm)
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
+        return {"status": "invalid_sidecar"}
+
+
+def _cached_swift_prefix(prefix):
+    # The first probe keeps the caller's build behavior. Later ones reuse that
+    # executable with the identical package, configuration and scratch path.
+    if len(prefix) >= 3 and Path(prefix[0]).name == "swift" and prefix[1] == "run" and "--skip-build" not in prefix:
+        return [*prefix[:2], "--skip-build", *prefix[2:]]
+    return prefix
+
+
+def _arm_totals(probes, key):
+    return {"scored": len(probes),
+            **{metric: sum(p[key][metric] for p in probes) for metric in ("top1", "top3", "top5")},
+            "stages": dict(sorted(Counter(p[key]["stage"] for p in probes).items()))}
+
+
+def _multi_sidecar(prefix, flags, work, target_session, reference, entry_timestamps, env):
+    seen, probes = set(), []
+    states = Counter()
+    deadline = time.monotonic() + MULTI_PROBE_BUDGET_S
+    cached = prefix
+    for index, minimum_cm in enumerate(MULTI_PROBE_MIN_CM):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            states["budget_not_attempted"] += len(MULTI_PROBE_MIN_CM) - index
+            break
+        probe = _run_sidecar(cached, flags, work / f"query-{index}.json", target_session, reference,
+                             entry_timestamps, env, remaining, minimum_cm=minimum_cm, seen=seen)
+        status = probe["status"]
+        states[status] += 1
+        if status == "scored":
+            probes.append(probe)
+        if index == 0 and status == "evaluator_unavailable":
+            # An archived evaluator may not accept/write the core audit output.
+            # Keep its natural result and do not interpret absent probes as misses.
+            states["evaluator_not_attempted"] += len(MULTI_PROBE_MIN_CM) - 1
+            break
+        if status in {"scored", "no_ready_query", "no_visual_alignment", "no_fresh_sample_alignment"}:
+            cached = _cached_swift_prefix(prefix)
+    before = [p for p in probes if p["later_entries"]]
+    # Fresh attempts include repeats, whether or not truth could be aligned.
+    fresh = states["scored"] + states["no_visual_alignment"] + states["duplicate_sampled_tick"]
+    unavailable = {"unavailable": "evaluator_unavailable"} if states["evaluator_not_attempted"] else {}
+    return {"status": "multi_query", "planned": len(MULTI_PROBE_MIN_CM), **unavailable,
+            "attempted": len(MULTI_PROBE_MIN_CM) - states["budget_not_attempted"] - states["evaluator_not_attempted"],
+            "ready_attempts": fresh + states["no_fresh_sample_alignment"],
+            "fresh_attempts": fresh,
+            "unique_fresh": fresh - states["duplicate_sampled_tick"],
+            "aligned": len(probes), "aligned_before_an_entry": len(before),
+            "query_states": dict(sorted(states.items())),
+            "arms": {key: {"all_aligned": _arm_totals(probes, key), "before_an_entry": _arm_totals(before, key)}
+                     for key in ("bounded", "exhaustive")}}
 
 
 def sidecar_report(swift_command_prefix, map_path, survey_dirs, target_session, reference, env, private_root,
-                   entry_timestamps):
-    """Prefix is the already-built executable, or existing swift-run invocation INCLUDING hpass-eval."""
+                   entry_timestamps, *, multi_query=False):
+    """Opt-in multi-probe uses one seed and a shared runtime budget; default remains one query."""
     with TemporaryDirectory(prefix="cold-audit-", dir=private_root) as tmp:
-        audit_path = Path(tmp) / "query.json"
         flags = ["--map", str(map_path), "--build", ",".join(map(str, survey_dirs)), "--test", str(target_session),
                  "--map-build", "production", "--motion", "pdr-imu", "--no-reference", "--no-ble", "--rooms",
-                 "--carry-motion", "--blind-track", "--cold-sequence", "0", "--runs", "1",
-                 "--sequence-audit-out", str(audit_path)]
+                 "--carry-motion", "--blind-track", "--cold-sequence", "0", "--runs", "1"]
         # Never capture or publish command output or private audit contents.
         clean_env = {k: v for k, v in env.items() if k not in {"HPASS_URL", "HPASS_KEY"}}
-        try:
-            result = subprocess.run([*swift_command_prefix, *flags], env=clean_env, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=600)
-        except subprocess.TimeoutExpired:
-            return {"status": "timed_out"}
-        if result.returncode or not audit_path.is_file():
-            return {"status": "evaluator_unavailable"}
-        try:
-            with audit_path.open(encoding="utf-8") as f:
-                return score_sidecar(json.load(f), target_session.name, reference, entry_timestamps)
-        except (ValueError, KeyError, TypeError, AttributeError, OSError):
-            return {"status": "invalid_sidecar"}
+        root = Path(tmp)
+        if multi_query:
+            return _multi_sidecar(swift_command_prefix, flags, root, target_session, reference, entry_timestamps, clean_env)
+        return _run_sidecar(swift_command_prefix, flags, root / "query.json", target_session, reference,
+                            entry_timestamps, clean_env, 600)
+
+
+def _multi_report_lines(sidecar):
+    summary = ("Passive magnetic sequence probes (one seed, correlated windows; 2 m endpoint proximity, "
+               "not natural particle survival or same-corridor proof): "
+               f"{sidecar['attempted']}/{sidecar['planned']} attempted; {sidecar['ready_attempts']} ready, "
+               f"{sidecar['fresh_attempts']} fresh, {sidecar['unique_fresh']} unique fresh, "
+               f"{sidecar['aligned']} truth-aligned, {sidecar['aligned_before_an_entry']} truth-aligned "
+               "before at least one labeled entry.")
+    states = ", ".join(f"{key}: {count}" for key, count in sidecar["query_states"].items())
+    lines = [summary, f"  Query outcomes: {states}."]
+    if sidecar.get("unavailable"):
+        return lines + ["  Probe unavailable: evaluator did not provide a usable audit output."]
+    for key, subsets in sidecar["arms"].items():
+        for scope, stats in subsets.items():
+            stages = ", ".join(f"{stage}: {count}" for stage, count in stats["stages"].items()) or "none"
+            lines.append(f"  {key} ({scope}): near at top 1/3/5: "
+                         f"{stats['top1']}/{stats['top3']}/{stats['top5']} across {stats['scored']} aligned queries; "
+                         f"stages: {stages}.")
+    return lines
 
 
 def report_lines(natural, sidecar):
@@ -192,9 +298,11 @@ def report_lines(natural, sidecar):
          f"Ever observed within 2 m: {natural['runs_ever_scored_near']}/{natural['runs']}; median time from first "
          f"replay tick to first observed near point (successful seeds only): {norm(natural['first_observed_near_median_s'])} s."),
         ("Pre-entry classifications (entries × seeds): " + ", ".join(f"{k}: {v}" for k, v in cases.items()) + "."),
-        ("Separate first-ready magnetic sequence probe (one seed, 2 m endpoint proximity, not natural "
-         "particle survival or same-corridor proof): " + sidecar["status"] + "."),
     ]
+    if sidecar["status"] == "multi_query":
+        return lines + _multi_report_lines(sidecar)
+    lines.append("Separate first-ready magnetic sequence probe (one seed, 2 m endpoint proximity, not natural "
+                 "particle survival or same-corridor proof): " + sidecar["status"] + ".")
     if "later_entries" in sidecar:
         lines.append(f"  Probe strictly preceded {sidecar['later_entries']}/{sidecar['entries']} labeled entries.")
     if sidecar["status"] == "scored":
