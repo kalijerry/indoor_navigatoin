@@ -658,9 +658,17 @@ NAMES = {"median_cm": "中位", "p75_cm": "P75", "p90_cm": "P90", "wrong_fix": "
          "first_fix_m": "首次定位", "fixed_share": "定到率", "within2m": "≤2 m"}
 
 
+def baseline_metrics(row: dict, runs: int) -> dict | None:
+    """Use only a matching seed count when a scenario defines separate references."""
+    if "by_seed_count" not in row:
+        return row.get("metrics")
+    return row["by_seed_count"].get(str(runs), {}).get("metrics")
+
+
 def build_report(res: dict, baseline: dict | None, suite: dict) -> tuple[str, bool]:
     """返回 (markdown, 是否有退步)。"""
-    base_map = {r["id"]: r.get("metrics") for r in (baseline or {}).get("results", [])}
+    base_rows = {r["id"]: r for r in (baseline or {}).get("results", [])}
+    base_map = {sid: baseline_metrics(row, res["runs"]) for sid, row in base_rows.items()}
     rows, notes = [], []
     regressed = False
     targets = suite["ladder"][-1]
@@ -688,6 +696,12 @@ def build_report(res: dict, baseline: dict | None, suite: dict) -> tuple[str, bo
             verdict = "🟢 改善：" + "，".join(f"{NAMES[k]} {_fmt(k, b)}→{_fmt(k, c)}" for k, b, c in cmp_["improvements"])
         else:
             verdict = "⚪ 持平"
+        if "by_seed_count" in base_rows.get(r["id"], {}):
+            if base_map[r["id"]] is None:
+                regressed |= bool(r.get("gate"))
+                verdict = f"⚠️ 缺少 {res['runs']} 种子基线，不能判断回归"
+            else:
+                verdict += f"（{res['runs']} 种子基线）"
         if cmp_.get("changes"):
             verdict += "（目标不看：" + "，".join(f"{NAMES[k]} {_fmt(k, b)}→{_fmt(k, c)}" for k, b, c in cmp_["changes"]) + "）"
         gap = []
@@ -847,6 +861,21 @@ def main(argv=None):
         if a.require_private and not any(r["id"].startswith("private/") for r in keep["results"]):
             print("未更新基线：没有自采场景的成功结果。请检查 CI 数据权限和回放报告。", file=sys.stderr)
             return 1
+        if a.out.is_file():
+            previous = json.loads(a.out.read_text(encoding="utf-8"))
+            fresh = {row["id"]: row for row in keep["results"]}
+            for old in previous.get("results", []):
+                if "by_seed_count" not in old:
+                    continue
+                row = fresh.get(old["id"])
+                if row is None:
+                    # A partial refresh must not delete a configured gate reference.
+                    keep["results"].append(old)
+                    continue
+                profiles = dict(old["by_seed_count"])
+                profiles[str(res["runs"])] = {**{k: v for k, v in row.items() if k != "id"},
+                                              "commit": res.get("commit")}
+                keep["results"][keep["results"].index(row)] = {"id": old["id"], "by_seed_count": profiles}
         a.out.write_text(json.dumps(keep, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         print(f"基线已写入 {a.out}（{len(keep['results'])} 个场景）")
     return 0
