@@ -627,6 +627,108 @@ final class WallMotionTests: XCTestCase {
         XCTAssertFalse(walk.wallMotionIsClear(from: center + normal * 95, to: center - normal * 95))
     }
 
+    private func doorMap(sealed: Bool) -> WalkableMap {
+        let wall = MapRect(center: center, width: 1500, thickness: 10, rotationDeg: 0)
+        let door = MapRect(center: center, width: 100, thickness: 12, rotationDeg: 0)
+        let units = [
+            MapUnit(id: "R2", polygon: [Point2(0, 400), Point2(1500, 400), floor[2], floor[3]]),
+            MapUnit(id: "R3", polygon: [floor[0], floor[1], Point2(1500, 400), Point2(0, 400)])
+        ]
+        let shelf = ShelfRect(code: "fixture", x: sealed ? 750 : 650, y: 400,
+                              width: sealed ? 180 : 120, height: 60, rotation: 0)
+        return WalkableMap(units: units, doors: [door], walls: [wall], obstacles: [shelf],
+                           widthCm: 1500, heightCm: 800)
+    }
+
+    func testVisualPriorThenPDRRecapturesThroughDoorOrWithholdsAtSealedDoor() {
+        for (sealed, interruptEvidence) in [(false, false), (true, false), (false, true)] {
+            let w = doorMap(sealed: sealed)
+            let start = Point2(837.5, 462.5), cloud = Point2(837.5, 365)
+            let l = localizer(w, at: start, cornerRecovery: true)
+            l.applyPositionPrior(start, sigmaCm: 50, weight: 1)
+            // The posterior has made the turn. Only seed it once: all subsequent motion
+            // and observations go through the ordinary step -> estimate publication path.
+            l.setParticleCloudForTesting { _ in cloud }
+            let delta = Point2(0, -50)
+            let f = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
+            var last = start
+            XCTAssertFalse(w.wallMotionIsClear(from: start, to: cloud))
+            for tick in 1...6 {
+                let e = l.step(delta: delta, feature: f, magneticReadingFresh: !(interruptEvidence && tick == 4))
+                XCTAssertTrue(w.wallMotionIsClear(from: last, to: e.position))
+                XCTAssertLessThanOrEqual(e.position.distance(to: last), 300)
+                XCTAssertTrue(l.externalPriorApplied)
+                XCTAssertFalse(l.challengerActive)
+                XCTAssertEqual(l.globalFallbackCount, 0)
+                if tick < 5 || interruptEvidence {
+                    XCTAssertEqual(e.position, start)
+                    XCTAssertTrue(e.converged)
+                    XCTAssertNil(e.positionChange)
+                } else if sealed {
+                    XCTAssertFalse(e.converged, "没有合法的局部路线不能继续报旧点，也不能穿家具找回")
+                    XCTAssertEqual(e.position, start)
+                } else {
+                    XCTAssertTrue(e.converged)
+                    XCTAssertEqual(e.positionChange, .wallStallReanchor)
+                    if tick == 6 {
+                        XCTAssertEqual(w.rooms?.roomId(at: e.position), "R3")
+                        XCTAssertLessThanOrEqual(e.position.distance(to: l.particleMean), 100)
+                    }
+                }
+                last = e.position
+            }
+            if sealed {
+                // Regained support in the original room resumes reporting, not a
+                // silent global cold start on the opposite side of the furniture.
+                l.setParticleCloudForTesting { _ in start }
+                let side = Point2(50, 0)
+                XCTAssertFalse(l.step(delta: side, feature: f).converged)
+                let back = l.step(delta: side, feature: f)
+                XCTAssertTrue(back.converged)
+                XCTAssertEqual(back.positionChange, .wallStallReanchor)
+                XCTAssertEqual(w.rooms?.roomId(at: back.position), "R2")
+                XCTAssertTrue(w.wallMotionIsClear(from: last, to: back.position))
+                XCTAssertTrue(l.externalPriorApplied)
+                XCTAssertEqual(l.globalFallbackCount, 0)
+            }
+        }
+    }
+
+    func testWithheldPDRFixCanRecoverFromReachableSupportBelowGlobalPeak() throws {
+        let w = doorMap(sealed: true), rooms = try XCTUnwrap(w.rooms)
+        let start = Point2(1000, 437.5), away = Point2(1000, 337.5)
+        let l = localizer(w, at: start)
+        l.config.localRecovery = true
+        l.config.updateDistanceCm = 1
+        l.setParticleCloudForTesting { _ in away }
+        let f = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
+        // Three rejected windows; 2 m since the first. Both initial poses are walkable.
+        XCTAssertTrue(w.isWalkable(start) && w.isWalkable(away))
+        for dy in [-25.0, -100, -100] { l.step(delta: Point2(0, dy), feature: f) }
+        XCTAssertFalse(l.isConverged)
+        XCTAssertFalse(l.externalPriorApplied)
+        let home = try XCTUnwrap(rooms.roomIndex(at: start))
+        XCTAssertEqual(l.roomMasses(in: rooms)[home], 0.2, accuracy: 1e-7)
+        let side = Point2(10, 0)
+        XCTAssertFalse(l.step(delta: side, feature: f).converged, "Proposals alone are not a fix")
+
+        // A compact, visible 45% mode returns while the stronger 55% is across the wall.
+        // An intervening stale window breaks confirmation; the next two fresh ones suffice.
+        l.setParticleCloudForTesting { $0 % 20 < 9 ? start : Point2(1000, 100) }
+        for fresh in [true, false, true] {
+            let e = l.step(delta: side, feature: f, magneticReadingFresh: fresh)
+            XCTAssertFalse(e.converged)
+            XCTAssertEqual(e.position, start)
+        }
+        let back = l.step(delta: side, feature: f)
+        XCTAssertTrue(back.converged)
+        XCTAssertEqual(back.positionChange, .wallStallReanchor)
+        XCTAssertLessThan(back.position.distance(to: start + side * 4), 1e-7)
+        XCTAssertTrue(w.wallMotionIsClear(from: start, to: back.position))
+        XCTAssertEqual(l.lostCount, 0)
+        XCTAssertEqual(l.globalFallbackCount, 0)
+    }
+
     func testRealDoorRemainsTraversableButWallDoesNot() {
         let wall = MapRect(center: center, width: 1400, thickness: 10, rotationDeg: 0)
         let door = MapRect(center: center, width: 100, thickness: 12, rotationDeg: 0)

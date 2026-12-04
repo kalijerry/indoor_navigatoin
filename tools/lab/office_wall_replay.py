@@ -136,6 +136,7 @@ def published_ui_summary(sessions):
         if not path.is_file():
             continue
         before = ticks
+        last_position = None
         with path.open(newline="", encoding="utf-8") as stream:
             for row in csv.DictReader(stream):
                 ticks += 1
@@ -144,8 +145,13 @@ def published_ui_summary(sessions):
                 state = row["loc_state"]
                 states[state if state in known_states else "unknown"] += 1
                 reason = row["jump_reason"]
-                if reason:
+                position = (float(row["x_cm"]), float(row["y_cm"])) if row["x_cm"] and row["y_cm"] else None
+                # Every adoption is now labelled, even without a >3 m displayed jump.
+                if reason and (reason != "challenger_relocation" or
+                               (position and last_position and math.dist(position, last_position) > 300)):
                     jumps[reason if reason in known_reasons else "unknown"] += 1
+                if position is not None:
+                    last_position = position
         files += ticks > before
     if not ticks:
         return None  # Old or header-only logs are missing observations, not zero jumps.

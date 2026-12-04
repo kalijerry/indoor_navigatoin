@@ -2072,9 +2072,11 @@ final class MagneticEngine: ObservableObject {
         case .tracking: state = coasting ? "coasting" : "tracking"
         case .lost: state = "lost"
         }
+        // Adoption is a hypothesis change even if this particular rendered delta is small.
         var jump = ""
         if let p = position {
-            if let last = lastLoggedPosition, last.distance(to: p) > 300 { jump = reason ?? "unknown" }
+            if reason == MagneticPositionChange.challengerRelocation.rawValue
+                || lastLoggedPosition.map({ $0.distance(to: p) > 300 }) == true { jump = reason ?? "unknown" }
             lastLoggedPosition = p
         }
         writer.append(["\(tMs)", position.map { Fmt.f($0.x, 1) } ?? "", position.map { Fmt.f($0.y, 1) } ?? "",
@@ -2218,7 +2220,8 @@ final class MagneticEngine: ObservableObject {
         // 显示平滑：小步移动取一半，蓝点连续滑动而不是一跳一跳；大跳（滤波切到别的簇、手动修正）直接到位
         let shown: Point2
         // 已做逐段几何校验的计步轨迹不再二次插值：显示点落后时，跨两段的弦可能切过墙角。
-        if est?.wallMotionConstrained != true, let prev = position, prev.distance(to: p) < 300 {
+        if est?.wallMotionConstrained != true, est?.positionChange != .challengerRelocation,
+           let prev = position, prev.distance(to: p) < 300 {
             shown = prev + (p - prev) * 0.5
         } else {
             shown = p
