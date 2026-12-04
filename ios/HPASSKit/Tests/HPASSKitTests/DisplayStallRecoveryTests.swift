@@ -90,7 +90,7 @@ final class DisplayStallRecoveryTests: XCTestCase {
         XCTAssertNil(sparse.point)
     }
 
-    private func makeTracker(map: WalkableMap, start: Point2) -> MagneticLocalizer {
+    private func makeTracker(map: WalkableMap, start: Point2, freeze: Bool = false) -> MagneticLocalizer {
         let feature = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
         let sigma = MagneticFeature(total: 2, vertical: 2, horizontal: 2)
         let field = MagneticFieldMap(widthCm: 1500, heightCm: 800, cellCm: 50,
@@ -98,6 +98,7 @@ final class DisplayStallRecoveryTests: XCTestCase {
         var config = MagneticConfig()
         config.wallTangentMotion = true
         config.wallStallRecovery = true
+        config.stationaryFreeze = freeze
         config.sustainedClusterEvidence = true
         config.roomConstraints = true
         config.initialHeadingBiasSigmaDeg = 0
@@ -136,6 +137,22 @@ final class DisplayStallRecoveryTests: XCTestCase {
                 XCTAssertEqual(poll.position.distance(to: previous), 0, accuracy: 1e-6)
             }
         }
+    }
+
+    func testConfirmedFreezeWithoutPollingCancelsPendingRejectedStrides() {
+        let start = Point2(810, 455), target = Point2(725, 345), stride = Point2(0, -60)
+        let tracker = makeTracker(map: roomMap(open: true), start: start, freeze: true)
+        func rejectedStride() -> MagneticEstimate {
+            tracker.setParticleCloudForTesting { $0.isMultiple(of: 3) ? target - stride : Point2(850, 385) }
+            return tracker.step(delta: stride, feature: nil)
+        }
+        XCTAssertNil(rejectedStride().positionChange)
+        XCTAssertNil(rejectedStride().positionChange)
+        XCTAssertTrue(tracker.freezeStationary())
+        tracker.releaseStationaryFreeze()
+        XCTAssertNil(rejectedStride().positionChange)
+        XCTAssertNil(rejectedStride().positionChange)
+        XCTAssertEqual(rejectedStride().positionChange, .displayStallLocalRecovery)
     }
 
     func testMotionlessPollsDoNotEraseRejectedStridesOrTriggerRecovery() {
@@ -212,6 +229,17 @@ final class DisplayStallRecoveryTests: XCTestCase {
         XCTAssertTrue(blocked(at(-15, 12), at(15, 12)))
         XCTAssertFalse(blocked(at(-16, 20), at(-16, -20)))
         XCTAssertTrue(blocked(at(35, 20), at(35, -20)))
+    }
+
+    func testDoorApertureStraddlingTwoCollinearWallEnds() {
+        let left = MapRect(center: Point2(-70, 0), width: 100, thickness: 10, rotationDeg: 0)
+        let right = MapRect(center: Point2(70, 0), width: 100, thickness: 10, rotationDeg: 0)
+        let door = MapRect(center: .zero, width: 60, thickness: 10, rotationDeg: 0)
+        let blocked = DisplayRecoverySolids(polygons: [], walls: [left, right], doors: [door],
+            config: .init()).near(.zero, radius: 150)
+        for x in [-35.0, -25, 0, 25, 35] {
+            XCTAssertEqual(blocked(Point2(x, -20), Point2(x, 20)), abs(x) > 30)
+        }
     }
 
     func testPolygonBoundaryAndInteriorCannotBeUsedAsRecoveryChords() {

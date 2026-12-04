@@ -3611,6 +3611,9 @@ public final class MagneticLocalizer {
         if spread > config.stationaryFreezeSpreadCm {
             rescaleParticles(centers: centers, factor: config.stationaryFreezeSpreadCm / spread)
         }
+        // A confirmed stop breaks the run of blocked walking even if an API
+        // client does not call step() between this freeze and its release.
+        displayStall = DisplayStallRecovery()
         stationaryFrozen = true
         straightHeadingMotion = StraightHeadingMotion()
         frozenBuffer.removeAll()

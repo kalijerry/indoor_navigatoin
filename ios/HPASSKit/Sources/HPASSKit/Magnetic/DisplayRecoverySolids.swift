@@ -104,8 +104,12 @@ struct DisplayRecoverySolids {
                 // strip (allow the measured thickness of the door itself).
                 let normalExtent = wall.halfDepth + max(0, door.thickness) / 2
                 let jambDrift = abs(opening.u.dot(wall.v)) * door.width / 2
+                // The physical door can straddle the ends of two collinear
+                // wall segments. Their measured longitudinal intervals must
+                // overlap; the door centre need not be inside both segments.
+                let alongExtent = abs(opening.u.dot(wall.u)) * opening.halfWidth
                 guard opening.halfWidth > 0,
-                      abs(offset.dot(wall.u)) <= wall.halfWidth,
+                      abs(offset.dot(wall.u)) <= wall.halfWidth + alongExtent,
                       abs(offset.dot(wall.v)) + jambDrift <= normalExtent + 1e-7,
                       abs(opening.u.dot(wall.u)) > abs(opening.u.dot(wall.v)) else { return nil }
                 return opening
