@@ -2877,22 +2877,53 @@ public final class MagneticLocalizer {
     /// When the global peak is across a wall, look at the posterior that can actually
     /// back a local report. A single 20% probe cannot establish this support by itself.
     private func supportedLocalWallFix(_ w: WalkableMap, from previous: Point2) -> Point2? {
-        var mass = 0.0, sum = Point2.zero, squared = 0.0
+        struct Support {
+            var mass = 0.0, sum = Point2.zero, squared = 0.0
+            mutating func add(_ d: Point2, _ weight: Double) {
+                mass += weight
+                sum = sum + d * weight
+                squared += d.dot(d) * weight
+            }
+            var mean: Point2 { sum * (1 / mass) }
+        }
+        let minMass = max(0.4, config.keepClusterMinMass), radius = Self.wallProbeRadiusCm
+        func candidate(_ support: Support) -> Point2? {
+            guard support.mass > minMass else { return nil }
+            let offset = support.mean, p = previous + offset
+            guard support.squared / support.mass - offset.dot(offset) <= radius * radius,
+                  offset.length <= 300, field.sample(at: p) != nil,
+                  wallMotionIsClear(w, from: previous, to: p) else { return nil }
+            return p
+        }
+        var all = Support(), reachable: [(offset: Point2, weight: Double)] = []
         for i in xs.indices {
             let p = Point2(xs[i], ys[i]), d = p - previous
             guard d.length <= 300, wallMotionIsClear(w, from: previous, to: p),
                   field.sample(at: p) != nil else { continue }
-            let weight = exp(logw[i]) // normalized by finishMagneticUpdate's scoring/resampling
-            mass += weight
-            sum = sum + d * weight
-            squared += d.dot(d) * weight
+            let weight = exp(logw[i]) // normalized whole-posterior mass, not a local renormalization
+            guard weight.isFinite, weight > 0 else { continue }
+            all.add(d, weight)
+            reachable.append((d, weight))
         }
-        guard mass > max(0.4, config.keepClusterMinMass) else { return nil }
-        let offset = sum * (1 / mass), point = previous + offset
-        guard squared / mass - offset.dot(offset) <= Self.wallProbeRadiusCm * Self.wallProbeRadiusCm,
-              previous.distance(to: point) <= 300, field.sample(at: point) != nil,
-              wallMotionIsClear(w, from: previous, to: point) else { return nil }
-        return point
+        if let p = candidate(all) { return p }
+        guard all.mass > minMass else { return nil }
+
+        // A reachable tail can inflate the RMS of an otherwise compact mode. Take only
+        // one trim about the full mean, never hunt among multiple peaks for a passing one.
+        // A majority of *reachable* mass alone is insufficient: retain the original
+        // absolute PF support floor, compactness, strict visibility and fresh-window gates.
+        let center = all.mean
+        var core = Support()
+        for s in reachable where s.offset.distance(to: center) <= radius {
+            core.add(s.offset, s.weight)
+        }
+        guard core.mass > 1.5 * (all.mass - core.mass), let p = candidate(core) else { return nil }
+        // Individually visible from the anchor does not imply visible from this
+        // new center (e.g., on opposite sides of furniture). Reject a split core.
+        for s in reachable where s.offset.distance(to: center) <= radius {
+            guard wallMotionIsClear(w, from: p, to: previous + s.offset) else { return nil }
+        }
+        return p
     }
 
     /// 收敛与丢失：
