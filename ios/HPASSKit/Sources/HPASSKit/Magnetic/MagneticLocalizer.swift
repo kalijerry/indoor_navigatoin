@@ -885,6 +885,7 @@ public final class MagneticLocalizer {
     /// 后台挑战者一起换。
     public func replaceGeometry(walkable w: WalkableMap?, raycaster rc: ShelfRaycaster?) {
         clearClusterEvidence()
+        duel = ChallengerDuel()  // Support certified on old geometry cannot carry over.
         walkable = w
         cachedWallClearance = nil
         rebuildCorridorHeadingMap()
@@ -2992,16 +2993,42 @@ public final class MagneticLocalizer {
         private var lastCandidate: Point2?
         private var lastWindow: ClosedRange<Int>?
         private var walkedSinceWindowCm = 0.0
+        private var lastGeometryPoint: Point2?
+        private var geometryInterrupted = false
 
         mutating func advance(walkedCm: Double) {
             walkedSinceWindowCm += walkedCm
         }
 
+        mutating func interruptGeometry() {
+            // Missing estimates can hide a crossing; do not credit the first
+            // completed window if part of its candidate route was unobserved.
+            self = Self()
+            geometryInterrupted = true
+        }
+
+        /// Check the observed route, not the chord between the two window endpoints:
+        /// a valid turn at a doorway can have a chord that intersects the wall.
+        mutating func traceGeometry(at point: Point2, walkable: WalkableMap) {
+            if !point.x.isFinite || !point.y.isFinite || !walkable.isWalkable(point) {
+                interruptGeometry()
+                return
+            }
+            if let previous = lastGeometryPoint, previous != point,
+               !walkable.wallMotionIsClear(from: previous, to: point) {
+                interruptGeometry()
+            }
+            lastGeometryPoint = point
+        }
+
         @discardableResult
         mutating func record(gain: Double, window: ClosedRange<Int>?, candidate: Point2) -> Bool {
-            guard let window, gain.isFinite, candidate.x.isFinite, candidate.y.isFinite,
+            let geometryPoint = lastGeometryPoint
+            guard !geometryInterrupted, let window, gain.isFinite, candidate.x.isFinite, candidate.y.isFinite,
                   lastWindow.map({ window.lowerBound > $0.upperBound }) ?? true else {
                 self = Self()
+                // The interrupted window is discarded, but its endpoint is the start of the next one.
+                lastGeometryPoint = geometryPoint
                 return false
             }
             // Do not pool evidence across candidate jumps. Allow for stride uncertainty and
@@ -3009,6 +3036,7 @@ public final class MagneticLocalizer {
             if let previous = lastCandidate,
                candidate.distance(to: previous) > 150 + 2 * walkedSinceWindowCm {
                 self = Self()
+                lastGeometryPoint = geometryPoint
             }
             lastCandidate = candidate
             lastWindow = window
@@ -3118,16 +3146,26 @@ public final class MagneticLocalizer {
         ch.step(delta: delta, feature: feature, trust: trust, magneticReadingFresh: readingFresh,
                 walkingDirection: walkingDirection)
         duel.advance(walkedCm: delta.length)
-        guard ch.hasConverged, !tryingWallLocally else { duel = ChallengerDuel(); return }
+        guard ch.hasConverged, !tryingWallLocally else {
+            if walkable == nil { duel = ChallengerDuel() }
+            else { duel.interruptGeometry() }
+            return
+        }
         let candidate = ch.estimate(reportingUncertainty: false).position
         if candidate.distance(to: estimate(reportingUncertainty: false).position) <= config.coldChallengerSeparationCm {
             spawnChallenger()           // 印证了主滤波器：重新从零搜
             return
         }
+        if let walkable { duel.traceGeometry(at: candidate, walkable: walkable) }
         guard mainUpdated, ch.updateCount != cu else {
             if mainUpdated || ch.updateCount != cu {
                 // Nonmatching windows cannot contribute to the same duel.
-                duel = ChallengerDuel()
+                if let walkable {
+                    duel.interruptGeometry()
+                    duel.traceGeometry(at: candidate, walkable: walkable)
+                } else {
+                    duel = ChallengerDuel()
+                }
             }
             return
         }

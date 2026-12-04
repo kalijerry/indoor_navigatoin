@@ -55,7 +55,7 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(stats["p90_m"], 1.0)
 
     def test_paired_door_requires_reproduced_and_observable_movement(self):
-        name = (replay.DOOR_REGRESSION_SESSION, 1)
+        name = ("fixture-door", 1)
         ref = [(1000 + i * 200, (i * 60, 0)) for i in range(4)]
         def track(positions):
             return [((i * 60, 0), p, stamp, "") for i, ((stamp, _), p) in enumerate(zip(ref, positions))]
@@ -73,7 +73,7 @@ class OfficeWallReplayTests(unittest.TestCase):
         poly = [(0, 0), (400, 0), (400, 400), (0, 400)]
         ref = [(1000 + 200*i, (x, 50)) for i, x in enumerate([-80, -60, -40, 40, 60, 80])]
         def track(positions):
-            return {(replay.DOOR_REGRESSION_SESSION, 1): [
+            return {("fixture-door", 1): [
                 ((0, 0), point, t, "") for (t, _), point in zip(ref, positions)]}
         old = track([(-40, 50)] * len(ref))
         good = track([point for _, point in ref])
@@ -208,6 +208,58 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertEqual(stats["jumps_after_reporting_gap"], 1)
         self.assertEqual(stats["jump_reasons"], {"cluster_switch": 1, "recovery_after_lost": 1, "unattributed": 2})
 
+    def test_pairs_exact_windows_and_keeps_reporting_changes_unresolved(self):
+        def rows(times, points, reason="challenger_relocation"):
+            return [((0, 0), None if p is None else (p, 0), t, reason) for t, p in zip(times, points)]
+        a = {
+            ("private-fixture", 1): rows([100, 200], [0, 400]),
+            ("private-fixture", 2): rows([100, 200], [0, 400]),
+            ("private-fixture", 3): rows([100, 200], [0, 400]),
+            ("private-fixture", 4): rows([100, 200], [0, 400]),
+            ("private-fixture", 5): rows([100, 100], [0, 400]),
+            ("private-fixture", 6): rows([100, 200], [0, 400]),
+            ("separate-run", 1): rows([100, 200], [None, None]),
+        }
+        b = {
+            ("private-fixture", 1): rows([100, 200], [25, 425], "unattributed"),
+            ("private-fixture", 2): rows([100, 200], [0, 300], "unattributed"),
+            ("private-fixture", 3): rows([100, 150, 200], [None, 0, 400], "unattributed"),
+            ("private-fixture", 4): rows([100, 200], [0, None], "unattributed"),
+            ("private-fixture", 5): rows([100, 200], [0, 400], "unattributed"),
+            ("private-fixture", 6): rows([100, 200], [90, 600], "unattributed"),
+            ("separate-run", 1): rows([100, 200], [0, 400], "unattributed"),
+        }
+        report = replay.paired_jump_windows(a, b)
+        self.assertEqual(report["counts"], {
+            "valid_tracks": 6, "invalid_timing_or_position_tracks": 1,
+            "baseline_jumps": 5, "candidate_jumps": 4, "both_jump_on_same_report_window": 2,
+            "baseline_only_on_same_report_window": 1, "baseline_overlapping_jump_window": 1,
+            "candidate_overlapping_jump_window": 1, "baseline_unmatched_window": 1,
+            "candidate_unmatched_window": 1,
+        })
+        self.assertEqual(report["reason_transitions"], [
+            {"baseline": "challenger_relocation", "candidate": "unattributed",
+             "endpoints_within_0_5m": within, "count": 1} for within in (False, True)
+        ])
+        self.assertNotIn("private-fixture", str(report))
+        with self.assertRaisesRegex(replay.ReplayError, "Mismatched"):
+            replay.paired_jump_windows(a, {})
+
+    def test_fixture_is_unique_and_extra_metadata_matches(self):
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = [Path(directory) / name for name in ("entry-a", "entry-b")]
+            for p, mid in ((a, "correct"), (b, "other")):
+                p.mkdir()
+                (p / "meta.json").write_text(json.dumps({"map_id": mid}), encoding="utf-8")
+            polygon = [(0, 0), (100, 0), (100, 100), (0, 100)]
+            ref = [(1000 + i * 200, (x, 20)) for i, x in enumerate([-60, -40, -20, 20, 40, 60])]
+            reviews = {a: ref, b: ref}
+            self.assertEqual(replay.select_door_fixture([], [a, b], reviews, polygon, "correct")[:2],
+                             (a, [1600]))
+            self.assertIsNone(replay.select_door_fixture([], [a, b], reviews, polygon, "wrong")[0])
+            self.assertIsNone(replay.select_door_fixture([b], [a], reviews, polygon, "correct")[0])
+
     def test_missing_secrets_are_a_successful_ci_skip(self):
         output = io.StringIO()
         with patch.dict(os.environ, {"HPASS_URL": "", "HPASS_KEY": ""}), redirect_stdout(output):
@@ -246,7 +298,7 @@ class OfficeWallReplayTests(unittest.TestCase):
         def download(root, extra_live=()):
             self.assertEqual(list(extra_live), ["fixture-private-extra"])
             return (root / "map.json", [root / "fixture-survey"], [root / "fixture-private-live"],
-                    [root / "fixture-private-extra"])
+                    [root / "fixture-private-extra"], "fixture-map")
 
         def git(argv, **kwargs):
             self.assertTrue(replay.PRIVATE_ENV.isdisjoint(kwargs["env"]))
@@ -320,6 +372,8 @@ class OfficeWallReplayTests(unittest.TestCase):
         self.assertIn("| Baseline | unavailable | unavailable |", report)
         self.assertIn("| Candidate | 20.0 / 30.0 (n=3) | 6 / 30 (20.0%) |", report)
         self.assertIn("| Candidate | 100.0% | 1.00 |", report)
+        self.assertIn("Baseline only on the same reported window: 3", report)
+        self.assertIn("Same-window reason: `unavailable` → `challenger_relocation`: 3", report)
         for private in ("fixture-private-live", "fixture-private-extra", "fixture-survey",
                         "fixture-secret", "private Swift diagnostics"):
             self.assertNotIn(private, report)
