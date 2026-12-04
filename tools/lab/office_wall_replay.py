@@ -21,8 +21,6 @@ import zipfile
 
 
 HEADING = "### Office-v1 paired replay (camera off; report only)"
-# This targeted extra is a regression input, not part of the frozen office-v1 cohort.
-DOOR_REGRESSION_SESSION = "mag_20261202_173445_files"
 PRIVATE_ENV = {"HPASS_URL", "HPASS_KEY"}
 REPLAY_JUMP_REASONS = {"cluster_switch", "challenger_relocation", "recovery_after_lost",
                        "reacquisition", "coast_reanchor", "wall_stall_reanchor", "wall_stall_sidestep",
@@ -121,10 +119,8 @@ def download_dev(root, extra_live=()):
         try:
             archive_bytes = get("/api/sessions/" + urllib.parse.quote(name + ".zip", safe=""))
         except DatasetAccessDenied:
-            if name != DOOR_REGRESSION_SESSION:
-                raise
-            # Keep the established cohorts measurable if CI cannot access the new fixture.
-            # Do not expand the credential scope or retry with a different token.
+            # Keep dev measurable, but never identify a fixture from a partial extra cohort.
+            # Do not retry or change the token.
             continue
         dst = root / "extra" / name
         dst.mkdir(parents=True)
@@ -138,7 +134,7 @@ def download_dev(root, extra_live=()):
         if not (dst / "imu.csv").is_file():
             raise ReplayError("An extra live archive is missing replay inputs.")
         extra.append(dst)
-    return map_path, survey, live, extra
+    return map_path, survey, live, extra, map_id
 
 
 def published_ui_summary(sessions):
@@ -270,7 +266,7 @@ def moving_plateaus(rows, truth):
             yield start, end
 
 
-def visual_stats(tracks, references, door_tracks=None):
+def visual_stats(tracks, references, door_tracks=None, door_session=None):
     """Score only time-aligned map truth, never fit the reference to the estimate."""
     errors, truth_tracks = [], set()
     possible = 0
@@ -288,7 +284,7 @@ def visual_stats(tracks, references, door_tracks=None):
                 possible += 1
                 if shown is not None:
                     errors.append(math.dist(shown, actual) / 100)
-        if session == DOOR_REGRESSION_SESSION:
+        if session == door_session:
             regression["runs"] += 1
             regression["matched_ticks"] += sum(p is not None for p in truth)
             regression["reported_ticks"] += sum(p is not None and row[1] is not None
@@ -336,10 +332,9 @@ def point_in_polygon(point, polygon):
     return inside
 
 
-def labeled_entry_regression(baseline, candidate, reference, polygon):
-    """Compare entry against map-aligned truth. Only counts, never times, leave CI."""
+def labeled_entry_times(reference, polygon):
     if polygon is None:
-        return None
+        return []
     inside = [point_in_polygon(point, polygon) for _, point in reference]
     entries = []
     times = [t for t, _ in reference]
@@ -348,6 +343,46 @@ def labeled_entry_regression(baseline, candidate, reference, polygon):
         if (not any(inside[i - 3:i]) and all(inside[i:i + 3])
                 and all(0 < b - a <= 500 for a, b in zip(span, span[1:]))):
             entries.append(times[i])
+    return entries
+
+
+def select_door_fixture(live, extra, reviews, polygon, map_id):
+    """Resolve one eligible authorized recording in memory, without exporting identifiers."""
+    if polygon is None:
+        return None, (), "room geometry unavailable"
+    matches = []
+    for session in live + extra:
+        reference = reviews.get(session, ())
+        if not reference:
+            continue
+        if session in extra:
+            # Unlike dev, extra sessions have no manifest map ID and provenance.
+            # review.csv contains map-absolute truth; bind it to this exact map
+            # rather than guessing from coordinate overlap alone.
+            try:
+                meta = json.loads((session / "meta.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict) or not map_id or meta.get("map_id") != map_id:
+                continue
+        if entries := labeled_entry_times(reference, polygon):
+            matches.append((session, entries))
+    if not matches:
+        return None, (), "no authorized map-aligned visual room transition"
+    if len(matches) != 1:
+        return None, (), "multiple authorized visual room fixtures"
+    session, entries = matches[0]
+    if sum(other.name == session.name for other in live + extra) != 1:
+        return None, (), "ambiguous recording labels"
+    return session, entries, None
+
+
+def labeled_entry_regression(baseline, candidate, reference, polygon):
+    """Compare entry against map-aligned truth. Only counts, never times, leave CI."""
+    if polygon is None:
+        return None
+    entries = labeled_entry_times(reference, polygon)
+    times = [t for t, _ in reference]
     if not entries:
         return {"entries": 0}
     result = {"entries": len(entries)}
@@ -444,7 +479,60 @@ def paired_door_regression(baseline, candidate, reference, diagnostics=None):
     return result
 
 
-def aggregate(path, expected, references=None, door_tracks=None, door_diagnostics=None):
+def paired_jump_windows(baseline, candidate):
+    """Compare replay jumps with the existing convergence/300 cm definition.
+
+    Match only within the same run; overlapping but unequal report windows
+    remain unresolved. Even exact windows establish timing, not causal identity.
+    """
+    if baseline.keys() != candidate.keys():
+        raise ReplayError("Mismatched paired replay run sets.")
+    counts = Counter()
+    transitions = Counter()
+
+    def capture(rows):
+        times = [row[2] for row in rows]
+        if any(t is None for t in times) or any(a >= b for a, b in zip(times, times[1:])):
+            return None
+        fixes = [(t, point, reason) for _, point, t, reason in rows if point is not None]
+        if any(not all(map(math.isfinite, point)) for _, point, _ in fixes):
+            return None
+        return {(a[0], b[0]): (a[1], b[1], b[2] if math.dist(a[1], b[1]) > 300 else None)
+                for a, b in zip(fixes, fixes[1:])}
+
+    for key in baseline:
+        a, b = capture(baseline[key]), capture(candidate[key])
+        if a is None or b is None:
+            counts["invalid_timing_or_position_tracks"] += 1
+            continue
+        counts["valid_tracks"] += 1
+        for label, own, other in (("baseline", a, b), ("candidate", b, a)):
+            other_jumps = [(start, end) for (start, end), (_, _, reason) in other.items() if reason is not None]
+            for (start, end), (a_pos, b_pos, reason) in own.items():
+                if reason is None:
+                    continue
+                counts[f"{label}_jumps"] += 1
+                if (start, end) in other:
+                    other_a, other_b, opposite = other[start, end]
+                    if opposite is None:
+                        counts[f"{label}_only_on_same_report_window"] += 1
+                    elif label == "baseline":
+                        counts["both_jump_on_same_report_window"] += 1
+                        # Similar endpoints are descriptive only; no tolerance is used
+                        # to accept a jump, align truth, or score a doorway crossing.
+                        similar = math.dist(a_pos, other_a) <= 50 and math.dist(b_pos, other_b) <= 50
+                        transitions[reason, opposite, similar] += 1
+                elif any(start < other_end and other_start < end for other_start, other_end in other_jumps):
+                    counts[f"{label}_overlapping_jump_window"] += 1
+                else:
+                    counts[f"{label}_unmatched_window"] += 1
+    return {"counts": dict(counts),
+            "reason_transitions": [{"baseline": a, "candidate": b, "endpoints_within_0_5m": similar, "count": n}
+                                   for (a, b, similar), n in sorted(transitions.items())]}
+
+
+def aggregate(path, expected, references=None, door_tracks=None, door_diagnostics=None, *,
+              door_session=None, jump_tracks=None):
     tracks = {}
     coast_states = {}
     motion_states = {}
@@ -478,7 +566,7 @@ def aggregate(path, expected, references=None, door_tracks=None, door_diagnostic
             reason = row.get("jump_reason")
             if reason not in REPLAY_JUMP_REASONS:
                 reason = "unattributed" if has_jump_reasons else "unavailable"
-            if door_diagnostics is not None and key[0] == DOOR_REGRESSION_SESSION and t:
+            if door_diagnostics is not None and key[0] == door_session and t:
                 phase = row.get("display_recovery")
                 if phase in {"local_support", "waiting_motion", "no_safe_mode", "local_probe", "recovered"}:
                     door_diagnostics.setdefault(key, []).append((int(t), phase))
@@ -496,6 +584,8 @@ def aggregate(path, expected, references=None, door_tracks=None, door_diagnostic
                 coast_states.setdefault(key, []).append(state == "1")
     if tracks.keys() != expected:
         raise ReplayError(f"Incomplete replay: got {len(tracks)} tracks, expected {len(expected)}.")
+    if jump_tracks is not None:
+        jump_tracks.update(tracks)
     jumps = Counter()
     gap_jumps = reported = ticks = tracks_with_fix = 0
     fused_cm, paired_pdr_cm, all_pdr_cm = 0., 0., 0.
@@ -549,7 +639,7 @@ def aggregate(path, expected, references=None, door_tracks=None, door_diagnostic
             paired_pdr_cm += sum(math.dist(odometry[k], odometry[k + 1]) for k in range(i, j))
     heading_spread.sort()
     return {"jumps_gt_3m": sum(jumps.values()), "jump_reasons": dict(jumps),
-            "visual": visual_stats(tracks, references or {}, door_tracks),
+            "visual": visual_stats(tracks, references or {}, door_tracks, door_session),
             "jump_reasons_available": has_jump_reasons, "jumps_after_reporting_gap": gap_jumps,
             "median_heading_spread_deg": statistics.median(heading_spread) if heading_spread else None,
             "p90_heading_spread_deg": heading_spread[round(0.9 * (len(heading_spread) - 1))] if heading_spread else None,
@@ -628,6 +718,21 @@ def markdown(result):
             else:
                 reasons = f'unavailable (older evaluator): {m["jumps_gt_3m"]}'
             lines.append(f'| {name.title()} | {reasons or "none"} | {m["jumps_after_reporting_gap"]} |')
+        if pair := result.get(prefix + "paired_jump_windows"):
+            c = pair["counts"]
+            lines.extend(["", "Paired >3 m jumps (same session, seed and exact report window; not causal attribution):"])
+            lines.append(f'- Both jump: {c.get("both_jump_on_same_report_window", 0)}.')
+            for name in ("baseline", "candidate"):
+                lines.append(f'- {name.title()} only on the same reported window: '
+                             f'{c.get(name + "_only_on_same_report_window", 0)}; '
+                             f'overlapping jump on a different window: {c.get(name + "_overlapping_jump_window", 0)}; '
+                             f'unmatched: {c.get(name + "_unmatched_window", 0)}.')
+            lines.append(f'- Compared tracks: {c.get("valid_tracks", 0)}; '
+                         f'excluded invalid tracks: {c.get("invalid_timing_or_position_tracks", 0)}.')
+            for t in pair["reason_transitions"]:
+                endpoints = "both endpoints within 0.5 m" if t["endpoints_within_0_5m"] else "different endpoints"
+                lines.append(f'- Same-window reason: `{t["baseline"]}` → `{t["candidate"]}`: '
+                             f'{t["count"]} ({endpoints}).')
         lines.extend(["", "| Revision | Particle heading spread p50 / p90 (°) | Wall / boundary hits per particle proposal |",
                       "|---|---:|---:|"])
         for name in ("baseline", "candidate"):
@@ -662,8 +767,10 @@ def markdown(result):
             share_text = "unavailable" if share is None else f"{share:.1%}"
             distance_text = "unavailable" if distance is None else f"{distance:.2f}"
             lines.append(f"| {name.title()} | {share_text} | {distance_text} |")
+    if missing := result.get("extra_live_missing"):
+        lines.append(f"\nExtra live cohort incomplete: {missing} configured sessions unavailable.")
     if result.get("door_regression_missing"):
-        lines.append("\nTargeted door fixture unavailable with the configured dataset access; regression not verified.")
+        lines.append("\nNo uniquely eligible targeted door fixture from the complete configured inputs; regression not verified.")
     if paired := result.get("paired_door_regression"):
         lines.append(f'\nPaired door fixture: {paired["reproduced"]} baseline moving plateaus; '
                      f'{paired["cleared"]} cleared, {paired["unresolved"]} unresolved, '
@@ -734,15 +841,13 @@ def main(argv=None):
                     line = line.split("#", 1)[0].strip()
                     if line:
                         extra_names.append(line)
-            map_path, survey, live, extra = download_dev(root, extra_names)
+            map_path, survey, live, extra, map_id = download_dev(root, extra_names)
         except DatasetAccessDenied:
             if args.format != "markdown":
                 raise
             print(f"\n{HEADING}\n\nskipped: no access")
             return
         result = {"dataset": "office-v1", "dev_survey": len(survey), "dev_live": len(live), "extra_live": len(extra)}
-        if DOOR_REGRESSION_SESSION in extra_names and not any(p.name == DOOR_REGRESSION_SESSION for p in extra):
-            result["door_regression_missing"] = True
         if not args.prepare_only:
             result["recorded_ui"] = published_ui_summary(live)
             if extra:
@@ -752,7 +857,15 @@ def main(argv=None):
             result["runs_per_session"] = args.runs
             if args.candidate_worktree:
                 result["candidate_worktree"] = True
-            visual = {session.name: visual_reference(session) for session in live + extra}
+            reviews = {session: visual_reference(session) for session in live + extra}
+            polygon = door_entry_polygon(map_path)
+            fixture, _, _ = select_door_fixture(live, extra, reviews, polygon, map_id)
+            if len(extra) != len(extra_names):
+                result["extra_live_missing"] = len(extra_names) - len(extra)
+                fixture = None
+            result["door_regression_missing"] = fixture is None
+            visual = {session.name: review for session, review in reviews.items()}
+            jump_tracks = {}
             door_tracks = {"baseline": {}, "candidate": {}}
             candidate_door_diagnostics = {}
             for name, ref in (("baseline", args.baseline), ("candidate", args.candidate)):
@@ -779,16 +892,21 @@ def main(argv=None):
                             "--odo-out", str(track)], env=env, stdout=log, stderr=subprocess.STDOUT)
                         if process.returncode:
                             raise ReplayError(f"{name} hpass-eval failed (exit {process.returncode}).")
+                    trace = jump_tracks[prefix, name] = {}
                     result[prefix + name] = aggregate(
                         track, {(p.name, run) for p in tests for run in range(1, args.runs + 1)}, visual, door_tracks[name],
-                        candidate_door_diagnostics if name == "candidate" else None)
-            if any(p.name == DOOR_REGRESSION_SESSION for p in live + extra):
+                        candidate_door_diagnostics if name == "candidate" else None,
+                        door_session=fixture.name if fixture else None, jump_tracks=trace)
+            for prefix in ("", "extra_"):
+                if (prefix, "baseline") in jump_tracks:
+                    result[prefix + "paired_jump_windows"] = paired_jump_windows(
+                        jump_tracks[prefix, "baseline"], jump_tracks[prefix, "candidate"])
+            if fixture is not None:
                 result["paired_door_regression"] = paired_door_regression(
-                    door_tracks["baseline"], door_tracks["candidate"], visual[DOOR_REGRESSION_SESSION],
+                    door_tracks["baseline"], door_tracks["candidate"], reviews[fixture],
                     candidate_door_diagnostics)
                 result["labeled_entry"] = labeled_entry_regression(
-                    door_tracks["baseline"], door_tracks["candidate"], visual[DOOR_REGRESSION_SESSION],
-                    door_entry_polygon(map_path))
+                    door_tracks["baseline"], door_tracks["candidate"], reviews[fixture], polygon)
         print(markdown(result) if args.format == "markdown" else json.dumps(result, indent=2))
 
 
