@@ -65,3 +65,18 @@ public struct MagObservationGate {
         staleCount = 0
     }
 }
+
+/// A raw sensor timestamp is independent evidence at most once per localizer.
+/// Query only at a real localizer step, not on an IMU tick with no fusion output.
+/// The caller checks feature eligibility (including age) before passing the timestamp.
+public struct RawMagneticDelivery {
+    private var lastDeliveredMs: Int64?
+
+    public init() {}
+
+    public mutating func take(_ eligibleSampleMs: Int64?, for output: FusionOutput?) -> Bool {
+        guard output != nil, let t = eligibleSampleMs, lastDeliveredMs.map({ t > $0 }) ?? true else { return false }
+        lastDeliveredMs = t
+        return true
+    }
+}

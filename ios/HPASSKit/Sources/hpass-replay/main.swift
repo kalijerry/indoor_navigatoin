@@ -118,6 +118,8 @@ let mapSource: String = arg("--magmap").flatMap { try? Data(contentsOf: URL(file
 let useRaw = mapSource == "raw" && !rawMag.isEmpty && !CommandLine.arguments.contains("--calibrated")
 let biasTracker = RawBiasTracker()
 var featIdx = 0
+var liveRawGate = MagObservationGate()
+var rawDelivery = RawMagneticDelivery()
 /// 处理一个 IMU 样本，返回最新特征。raw 模式：特征按原始磁力计的时刻逐个算，重力方向来自加速度。
 /// 模拟「反方向走」时手机偏置误差带来的水平分量偏差（µT）。
 let bhOffset = arg("--bh-offset").flatMap(Double.init) ?? 0
@@ -134,10 +136,20 @@ func featureStepRaw(_ s: IMUSample) -> MagneticFeature? {
     if let r = rawMag.isEmpty ? nil : rawMag[min(rawIdx, rawMag.count - 1)], abs(r.t - s.tMs) <= 20 {
         biasTracker.add(tMs: s.tMs, raw: r.v, calibrated: (s.mx, s.my, s.mz))
     }
-    guard biasTracker.isReady else { return extractor.process(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs) }
+    guard biasTracker.isReady else {
+        if liveProfile { return extractor.processNew(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs) }
+        return extractor.process(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs)
+    }
     var f: MagneticFeature?
     while featIdx < rawMag.count && rawMag[featIdx].t <= s.tMs {
-        if let m = biasTracker.corrected(rawMag[featIdx].v) { f = extractor.process(magnetic: m, tMs: rawMag[featIdx].t) }
+        let row = rawMag[featIdx]
+        if let m = biasTracker.corrected(row.v) {
+            if liveProfile {
+                if let new = extractor.processNew(magnetic: m, tMs: row.t), liveRawGate.offer(new, tMs: row.t) {
+                    f = new
+                }
+            } else { f = extractor.process(magnetic: m, tMs: row.t) }
+        }
         featIdx += 1
     }
     return f
@@ -288,8 +300,15 @@ if useVIO {
         if let loc = localizer, loc.config.stationaryFreeze {
             loc.feedStationary(&freeze, tMs: o.tMs, still: !o.isMoving, stepCount: o.stepCount)
         }
+        // Match the live raw adapter: use the last eligible real row, even
+        // when it arrived on a previous, non-output IMU tick.
+        func takeFreshEvidence() -> Bool {
+            guard liveProfile && useRaw else { return true }
+            guard biasTracker.isReady else { return fresh != nil }
+            return rawDelivery.take(liveRawGate.current(at: s.tMs) == nil ? nil : liveRawGate.latest?.tMs, for: o)
+        }
         let est = localizer?.step(delta: delta, feature: feat, trust: trustNow,
-                                  magneticReadingFresh: !liveProfile || !useRaw || fresh != nil,
+                                  magneticReadingFresh: takeFreshEvidence(),
                                   walkingDirection: o.walkingDirection)
         record(o.tMs, o.position, est, pdrHeading: o.headingRad)
     }
