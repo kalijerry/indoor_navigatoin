@@ -729,6 +729,52 @@ final class WallMotionTests: XCTestCase {
         XCTAssertEqual(l.globalFallbackCount, 0)
     }
 
+    func testWithheldFixDistinguishesADominantLocalModeFromTwoReachableAlternatives() {
+        // A sealed partition, a known publisher, and actual localizer updates. All points
+        // are synthetic. Only the posterior is controlled, not the reporting decision.
+        let cases = [(9, 3, true), (12, 5, true), (9, 9, false), (7, 2, false), (2, 1, false)]
+        for (modeSlots, tailSlots, recover) in cases {
+            let w = doorMap(sealed: true)
+            let start = Point2(1000, 437.5), otherSide = Point2(1000, 100)
+            let l = localizer(w, at: start)
+            l.config.localRecovery = true
+            l.config.updateDistanceCm = 1
+            l.config.reportRoom = true
+            let f = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
+            l.setParticleCloudForTesting { _ in Point2(1000, 337.5) }
+            for dy in [-25.0, -100, -100] { l.step(delta: Point2(0, dy), feature: f) }
+            XCTAssertFalse(l.isConverged)
+            let mode = start - Point2(55, 0), tail = start + Point2(225, 0)
+            XCTAssertTrue(w.wallMotionIsClear(from: start, to: mode))
+            XCTAssertTrue(w.wallMotionIsClear(from: start, to: tail))
+            XCTAssertFalse(w.wallMotionIsClear(from: start, to: otherSide))
+            // In the positive control, 45% of the whole PF is one reachable compact
+            // mode, 15% is a separated reachable tail, and 40% is across the wall.
+            // The next control has enough mass in the original room for a precise report.
+            // Negative controls: an equal split, a 35% mode that clears only a LOCAL
+            // fraction threshold, and an 85% mode physically across the sealed wall.
+            l.setParticleCloudForTesting { i in
+                let slot = i % 20
+                return slot < modeSlots ? mode : (slot < modeSlots + tailSlots ? tail : otherSide)
+            }
+            let stride = Point2(1, 0)
+            for fresh in [true, false, true] {
+                XCTAssertFalse(l.step(delta: stride, feature: f, magneticReadingFresh: fresh).converged)
+            }
+            let result = l.step(delta: stride, feature: f)
+            XCTAssertEqual(result.converged, recover, "mode=\(modeSlots)/20, tail=\(tailSlots)/20")
+            XCTAssertEqual(result.positionChange, recover ? .wallStallReanchor : nil)
+            if recover {
+                XCTAssertEqual(result.roomOnly, modeSlots == 9)  // keep the ordinary room-only gate
+                XCTAssertLessThan(result.position.distance(to: mode + stride * 4), 1)
+                XCTAssertTrue(w.wallMotionIsClear(from: start, to: result.position))
+            } else {
+                XCTAssertEqual(result.position, start)
+            }
+            XCTAssertEqual(l.globalFallbackCount, 0)
+        }
+    }
+
     func testRealDoorRemainsTraversableButWallDoesNot() {
         let wall = MapRect(center: center, width: 1400, thickness: 10, rotationDeg: 0)
         let door = MapRect(center: center, width: 100, thickness: 12, rotationDeg: 0)
