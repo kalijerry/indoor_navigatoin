@@ -42,8 +42,7 @@ private final class MagPipeline {
     var latest: MagneticFeature?
     /// raw 模式下磁力计特征的新鲜度门（NAV-005）：磁力计停了 / 回调被拖住 / 时间戳乱序时，旧特征不再当成新的磁场证据
     var magGate = MagObservationGate()
-    var lastUsedRawMagSequence: Int?
-    var lastUsedFallbackRawMs: Int64?
+    var rawDelivery = RawMagneticDelivery()
     var calSamples: [MagneticFieldBuilder.TimedFeature] = []
     var lastCalSampleMs: Int64 = 0
 
@@ -1749,8 +1748,7 @@ final class MagneticEngine: ObservableObject {
             pipe.extractor.reset()
             pipe.latest = nil
             pipe.magGate.reset()
-            pipe.lastUsedRawMagSequence = nil
-            pipe.lastUsedFallbackRawMs = nil
+            pipe.rawDelivery = RawMagneticDelivery()
             pipe.calSamples = []
             pipe.lastCalSampleMs = 0
             pipe.lastPublishMs = 0
@@ -1798,7 +1796,7 @@ final class MagneticEngine: ObservableObject {
                     pipe.magBias.addRaw(tMs: t, v)
                     // raw 模式：特征按原始磁力计的时刻算（重力方向来自加速度），不受 iOS 重新校准影响
                     if pipe.useRawMag, let m = pipe.biasTracker.corrected(v) ?? pipe.magBias.corrected(v) {
-                        if let f = pipe.extractor.process(magnetic: m, tMs: t) {
+                        if let f = pipe.extractor.processNew(magnetic: m, tMs: t) {
                             pipe.latest = f
                             pipe.magGate.offer(f, tMs: t)
                         }
@@ -1880,7 +1878,10 @@ final class MagneticEngine: ObservableObject {
         // v4：真四元数 + 陀螺辅助重力；mx..mz 写上面这个「校准后」磁场
         pipe.imuWriter?.append(s.csvLineV4(mag: m, magAcc: magAcc))
         let feat: MagneticFeature?
-        var magneticReadingFresh = true
+        // IMU runs faster than fusion. Do not spend a raw reading on a tick
+        // that never reaches loc.step (including disabled live tracking).
+        var usesRawEvidence = false
+        var eligibleRawMs: Int64?
         // 「原始 − 校准」一直攒（地图不是 raw 也攒）：结束时没有本机存档就存下来，下次定位用固定偏置（MagBiasStore.liveMinSeconds）
         if s.magValid, let r = pipe.lastRaw, let rt = pipe.lastRawT, abs(rt - s.tMs) <= 30 {
             pipe.biasTracker.add(tMs: s.tMs, raw: r, calibrated: s.mag)
@@ -1890,9 +1891,8 @@ final class MagneticEngine: ObservableObject {
             if pipe.biasTracker.isReady || pipe.magBias.bias != nil {
                 // 只用 100 ms 以内的原始磁力计特征；磁力计停了这一刻就只靠计步（原来直接拿 pipe.latest，旧的会一直被重复用）
                 feat = pipe.magGate.current(at: s.tMs)
-                let sequence = pipe.magGate.latest?.sequence
-                magneticReadingFresh = feat != nil && sequence != pipe.lastUsedRawMagSequence
-                if magneticReadingFresh { pipe.lastUsedRawMagSequence = sequence }
+                usesRawEvidence = true
+                eligibleRawMs = feat == nil ? nil : pipe.magGate.latest?.tMs
             } else if s.magValid {
                 // 偏置还没估出来（开始的前几秒）：先用校准后磁场
                 feat = pipe.extractor.process(magnetic: s.mag, tMs: s.tMs)
@@ -1901,16 +1901,19 @@ final class MagneticEngine: ObservableObject {
                 feat = nil
             }
         } else if magCal != nil {
-            feat = pipe.extractor.process(sample)
+            feat = s.magValid ? pipe.extractor.process(sample) : pipe.extractor.processNew(sample)
             pipe.latest = feat
             if !s.magValid {
-                magneticReadingFresh = pipe.lastRawT != pipe.lastUsedFallbackRawMs
-                pipe.lastUsedFallbackRawMs = pipe.lastRawT
+                usesRawEvidence = true
+                eligibleRawMs = feat == nil ? nil : pipe.lastRawT
             }
         } else {
             // 还没有可用的磁场（没有偏置存档、在线拟合也还没成）：只用计步 + 地图
             pipe.extractor.updateGravity(sample)
             feat = nil
+        }
+        func takeFreshEvidence(for out: FusionOutput) -> Bool {
+            usesRawEvidence ? pipe.rawDelivery.take(eligibleRawMs, for: out) : feat != nil
         }
         pipe.magAccuracy = magAcc
         // raw 模式下系统重新校准不影响读数，可信度只看精度和总强度
@@ -1960,7 +1963,7 @@ final class MagneticEngine: ObservableObject {
                     loc.feedStationary(&pipe.freezeDet, tMs: out.tMs, still: !out.isMoving, stepCount: out.stepCount)
                 }
                 let e = loc.step(delta: delta, feature: feat, trust: pipe.trustNow, lateral: lat,
-                                 magneticReadingFresh: magneticReadingFresh, walkingDirection: out.walkingDirection)
+                                 magneticReadingFresh: takeFreshEvidence(for: out), walkingDirection: out.walkingDirection)
                 pipe.calibrator.step(deltaCm: delta.length, engine: fusion, localizer: loc)
                 est = e
                 shown = e.position
@@ -1985,7 +1988,7 @@ final class MagneticEngine: ObservableObject {
             bleTick(pipe: pipe, tMs: s.tMs, loc: loc)
             loc.setOdometry(.pdr)
             let est = loc.step(delta: delta, feature: feat, trust: pipe.trustNow,
-                               magneticReadingFresh: magneticReadingFresh, walkingDirection: out.walkingDirection)
+                               magneticReadingFresh: takeFreshEvidence(for: out), walkingDirection: out.walkingDirection)
             pipe.calibrator.step(deltaCm: delta.length, engine: fusion, localizer: loc)
             pipe.estimate = est
             pipe.lastShown = est.position
