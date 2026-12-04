@@ -112,6 +112,18 @@ struct WallMotionFaces {
         }
     }
 
+    private let furnitureBounds: [(body: ShelfRect, radius: Double)]
+
+    /// Conservative broad phase: every checked chord has both endpoints in
+    /// this disk. Rotation cannot place a body beyond its half-diagonal.
+    func furniture(near center: Point2, radiusCm: Double) -> [ShelfRect] {
+        furnitureBounds.compactMap { item in
+            let dx = item.body.x - center.x, dy = item.body.y - center.y
+            let bound = radiusCm + item.radius
+            return dx * dx + dy * dy <= bound * bound ? item.body : nil
+        }
+    }
+
     private let solids: [Face]
     private let outlines: [Face]
 
@@ -134,6 +146,7 @@ struct WallMotionFaces {
             let y = Point2(-sin(r), cos(r)) * (height / 2 + margin)
             return [center - x - y, center + x - y, center + x + y, center - x + y]
         }
+        furnitureBounds = furniture.map { ($0, hypot($0.width, $0.height) / 2) }
         solids = faces(walls.map { rect($0.center, $0.width, $0.thickness, $0.rotationDeg, wallMargin) }, as: .wall)
             + faces(furniture.map { rect(Point2($0.x, $0.y), $0.width, $0.height, $0.rotation, furnitureMargin) }, as: .furniture)
             + faces(obstaclePolygons, as: .unknown)

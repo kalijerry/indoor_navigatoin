@@ -1437,10 +1437,15 @@ public final class MagneticLocalizer {
         }
         handOffCoastIfReady(hasFreshReading: freshFeature != nil)
         var e = estimate()
-        let displayPosterior = displayStallPosterior(for: e)
-        let displayStalled = displayPosterior.exhausted
+        // The PDR feed emits sensor-only polls between real strides. On those
+        // polls no anchor motion was attempted, so a cleared per-step rejection
+        // flag is not evidence that a previously blocked stride succeeded.
+        let heldPoll = displayStall.waitingForStride && dist == 0 && !e.displayGeometryRejected
+            && updateCount == updatesBefore && lastTrackedPosition == e.position && e.converged
+        let displayPosterior = displayStallPosterior(for: e, checkHeldAnchor: heldPoll)
+        let displayStalled = e.displayGeometryRejected && displayPosterior.exhausted
         let displayTimedOut = displayStall.observe(at: e.position, walkedCm: dist,
-                                                   rejected: e.displayGeometryRejected, exhausted: displayStalled)
+            rejected: e.displayGeometryRejected || heldPoll, exhausted: displayPosterior.exhausted)
         var displayStatus: String? = e.displayGeometryRejected ? "local_support" : nil
         if displayStalled {
             displayStatus = displayTimedOut ? "no_safe_mode" : "waiting_motion"
@@ -1736,18 +1741,27 @@ public final class MagneticLocalizer {
         field.contains(b) && map.wallMotionIsClear(from: a, to: b)
     }
 
-    private func displayStallPosterior(for estimate: MagneticEstimate) -> DisplayStallRecovery.Posterior {
+    private func displayStallPosterior(for estimate: MagneticEstimate, checkHeldAnchor: Bool = false)
+        -> DisplayStallRecovery.Posterior {
         guard config.wallStallRecovery, !externalPriorApplied, !stationaryFrozen,
-              estimate.displayGeometryRejected, positionChange == nil,
+              (estimate.displayGeometryRejected || checkHeldAnchor), positionChange == nil,
               let w = activeWallMotionMap, let largest = logw.max(), largest.isFinite
         else { return DisplayStallRecovery.Posterior() }
         let report = estimate.position
+        let last = lastTrackedPosition ?? report
+        // Raster cell centres can miss a thin physical object. Apply an exact
+        // body veto in addition to (never instead of) the normal wall/door gates.
+        let reach = max(DisplayStallRecovery.maximumCorrectionCm, last.distance(to: report))
+        let furniture = w.wallMotionFaces?.furniture(near: report, radiusCm: reach) ?? []
+        func clear(_ a: Point2, _ b: Point2) -> Bool {
+            w.wallMotionIsClear(from: a, to: b)
+                && !furniture.contains { RouteGeometry.segment(a, b, intersects: $0, insetCm: 0) }
+        }
         let particles = xs.indices.map { (Point2(xs[$0], ys[$0]), exp(logw[$0] - largest)) }
         return DisplayStallRecovery.posterior(around: report, particles: particles, contains: { p in
             field.contains(p) && w.isWalkable(p)
         }, clear: { a, b in
-            w.wallMotionIsClear(from: a, to: b)
-                && (self.lastTrackedPosition.map { w.wallMotionIsClear(from: $0, to: b) } ?? true)
+            clear(a, b) && (last == a || clear(last, b))
         }, minimumLocalMass: config.keepClusterMinMass)
     }
 

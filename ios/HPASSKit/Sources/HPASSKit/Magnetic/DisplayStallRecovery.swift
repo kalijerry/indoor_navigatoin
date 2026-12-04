@@ -12,6 +12,8 @@ struct DisplayStallRecovery {
     private var blockedWalkCm = 0.0
     private var blockedSteps = 0
 
+    var waitingForStride: Bool { origin != nil }
+
     struct Posterior {
         var exhausted = false
         var point: Point2?
