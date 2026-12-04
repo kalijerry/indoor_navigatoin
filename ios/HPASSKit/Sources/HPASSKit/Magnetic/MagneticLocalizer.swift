@@ -1753,8 +1753,9 @@ public final class MagneticLocalizer {
         // body veto in addition to (never instead of) the normal wall/door gates.
         let reach = max(DisplayStallRecovery.maximumCorrectionCm, last.distance(to: report))
         let furniture = w.wallMotionFaces?.furniture(near: report, radiusCm: reach) ?? []
+        let blocked = w.rooms?.displayRecoverySolids.near(report, radius: reach)
         func clear(_ a: Point2, _ b: Point2) -> Bool {
-            w.wallMotionIsClear(from: a, to: b)
+            w.wallMotionIsClear(from: a, to: b) && blocked?(a, b) != true
                 && !furniture.contains { RouteGeometry.segment(a, b, intersects: $0, insetCm: 0) }
         }
         let particles = xs.indices.map { (Point2(xs[$0], ys[$0]), exp(logw[$0] - largest)) }

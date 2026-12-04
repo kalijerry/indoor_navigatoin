@@ -45,6 +45,7 @@ public final class RoomGraph {
     public let doors: [MapRect]
     let walls: [MapRect]
     let wallMotionFaces: WallMotionFaces
+    let displayRecoverySolids: DisplayRecoverySolids
 
     private var label: [Int32]       // 房间编号，-1 = 不在任何房间里（墙缝、地图外、不可走单元）
     private var door: [Int32]        // 门编号，-1 = 不是门洞
@@ -67,6 +68,8 @@ public final class RoomGraph {
         rooms = walkUnits
         self.doors = doors
         self.walls = walls
+        let blockPolys = units.filter { $0.polygon.count >= 3 && !$0.isWalkable }.map(\.polygon) + obstaclePolygons.filter { $0.count >= 3 }
+        displayRecoverySolids = DisplayRecoverySolids(polygons: blockPolys, walls: walls, doors: doors, config: config)
         wallMotionFaces = WallMotionFaces(floor: walkUnits.map(\.polygon), walls: walls, furniture: obstacles,
             obstaclePolygons: units.filter { !$0.isWalkable }.map(\.polygon) + obstaclePolygons,
             wallMargin: config.wallMarginCm, furnitureMargin: config.furnitureMarginCm)
@@ -78,7 +81,6 @@ public final class RoomGraph {
             }
         }
         // 2. 不可走单元、obstaclePolygons
-        let blockPolys = units.filter { $0.polygon.count >= 3 && !$0.isWalkable }.map(\.polygon) + obstaclePolygons.filter { $0.count >= 3 }
         for poly in blockPolys {
             forCells(in: bbox(poly)) { k, p in
                 if pointInPolygon(p, poly) { open[k] = false; label[k] = -1 }

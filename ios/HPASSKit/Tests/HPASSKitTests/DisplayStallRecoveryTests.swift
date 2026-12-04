@@ -4,19 +4,22 @@ import XCTest
 final class DisplayStallRecoveryTests: XCTestCase {
     private let report = Point2(750, 455)
 
-    private func roomMap(open: Bool, obstructed: Bool = false) -> WalkableMap {
+    private func roomMap(open: Bool, obstructed: Bool = false, blockedUnit: Bool = false,
+                         obstaclePolygon: Bool = false) -> WalkableMap {
         let center = Point2(750, 400)
-        let units = [
+        let thin = [Point2(720, 397), Point2(799, 397), Point2(799, 403), Point2(720, 403)]
+        var units = [
             MapUnit(id: "hall", category: "room",
                     polygon: [Point2(0, 400), Point2(1500, 400), Point2(1500, 800), Point2(0, 800)]),
             MapUnit(id: "R3", category: "room",
                     polygon: [Point2(0, 0), Point2(1500, 0), Point2(1500, 400), Point2(0, 400)])
         ]
+        if blockedUnit { units.append(MapUnit(id: "solid", category: "structure", polygon: thin)) }
         return WalkableMap(units: units,
                            doors: open ? [MapRect(center: center, width: 100, thickness: 12, rotationDeg: 0)] : [],
                            walls: [MapRect(center: center, width: 1400, thickness: 10, rotationDeg: 0)],
                            obstacles: obstructed ? [ShelfRect(code: "fixture", x: 750, y: 400,
-                               width: 100, height: 24, rotation: 0)] : [], widthCm: 1500, heightCm: 800)
+                               width: 100, height: 24, rotation: 0)] : [], obstaclePolygons: obstaclePolygon ? [thin] : [], widthCm: 1500, heightCm: 800)
     }
 
     private func posterior(_ particles: [(Point2, Double)], open: Bool = true)
@@ -170,6 +173,56 @@ final class DisplayStallRecoveryTests: XCTestCase {
         XCTAssertTrue(map.wallMotionIsClear(from: Point2(810, 455), to: Point2(725, 345)))
         attemptDoorPassage(map: map, shouldRecover: false, polls: 0)
         attemptDoorPassage(map: map, shouldRecover: false, polls: 3)
+    }
+
+    func testClosedBodiesInsideRasterDoorCannotBeReacquiredThrough() {
+        for map in [roomMap(open: true, blockedUnit: true), roomMap(open: true, obstaclePolygon: true)] {
+            XCTAssertTrue(map.wallMotionIsClear(from: Point2(810, 455), to: Point2(725, 345)))
+            attemptDoorPassage(map: map, shouldRecover: false, polls: 0)
+        }
+    }
+
+    func testPhysicalJambAndEntireWallThicknessRemainAuthoritative() throws {
+        let wall = MapRect(center: Point2(750, 400), width: 1400, thickness: 10, rotationDeg: 0)
+        let door = MapRect(center: wall.center, width: 80, thickness: 12, rotationDeg: 0)
+        let units = [MapUnit(id: "room", category: "room", polygon: [
+            Point2(0, 0), Point2(1500, 0), Point2(1500, 800), Point2(0, 800)])]
+        let map = WalkableMap(units: units, doors: [door], walls: [wall], obstacles: [],
+                              widthCm: 1500, heightCm: 800)
+        let blocked = try XCTUnwrap(map.rooms).displayRecoverySolids.near(wall.center, radius: 150)
+        // The raster corridor extends to x=800, beyond the raw x=790 jamb.
+        XCTAssertTrue(map.wallMotionIsClear(from: Point2(795, 445), to: Point2(795, 355)))
+        XCTAssertTrue(blocked(Point2(795, 445), Point2(795, 355)))
+        XCTAssertTrue(blocked(Point2(790, 445), Point2(790, 355))) // touches the jamb
+        XCTAssertFalse(blocked(Point2(750, 445), Point2(750, 355)))
+        // The middle of this slanted crossing is inside the aperture but its
+        // entry into the actual wall is outside. A midpoint-only veto is unsafe.
+        XCTAssertTrue(blocked(Point2(823, 440), Point2(755, 360)))
+    }
+
+    func testRotatedSolidWallAndUnrelatedPerpendicularWallInsideDoorRaster() {
+        let center = Point2(200, 200), angle = 37.0
+        let axes = RouteGeometry.rectAxes(rotationDeg: angle)
+        func at(_ x: Double, _ y: Double) -> Point2 { center + axes.u * x + axes.v * y }
+        let wall = MapRect(center: center, width: 250, thickness: 2, rotationDeg: angle)
+        let door = MapRect(center: center, width: 60, thickness: 8, rotationDeg: angle)
+        let solid = MapRect(center: at(0, 16), width: 45, thickness: 2, rotationDeg: angle + 90)
+        let blocked = DisplayRecoverySolids(polygons: [], walls: [wall, solid], doors: [door],
+            config: .init()).near(center, radius: 150)
+        XCTAssertTrue(blocked(at(-15, 12), at(15, 12)))
+        XCTAssertFalse(blocked(at(-16, 20), at(-16, -20)))
+        XCTAssertTrue(blocked(at(35, 20), at(35, -20)))
+    }
+
+    func testPolygonBoundaryAndInteriorCannotBeUsedAsRecoveryChords() {
+        let poly = [Point2(0, 0), Point2(10, 0), Point2(10, 10), Point2(0, 10)]
+        let blocked = DisplayRecoverySolids(polygons: [poly], walls: [], doors: [],
+            config: .init()).near(Point2(0, 0), radius: 150)
+        XCTAssertTrue(blocked(Point2(4, 4), Point2(4, 4)))
+        XCTAssertTrue(blocked(Point2(5, 0), Point2(5, 0)))
+        XCTAssertTrue(blocked(Point2(-5, 0), Point2(15, 0)))
+        XCTAssertTrue(blocked(Point2(-5, -5), Point2(0, 0)))
+        XCTAssertFalse(blocked(Point2(-5, -1), Point2(15, -1)))
     }
 
     func testTrackerResumesAtReachableDoorModeAfterRepeatedRejectedReports() throws {
