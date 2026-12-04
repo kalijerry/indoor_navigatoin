@@ -613,9 +613,17 @@ public final class MagneticLocalizer {
     private var magneticWindowHasFreshEvidence = false
     // Local observation ordinals are synchronized when the challenger is spawned.
     // A duel only compares identical, non-overlapping accumulation spans.
+    struct MagneticEvidenceWindow: Equatable {
+        let steps: ClosedRange<Int>
+        // Ordinals of the actual observations with positive weight. The caller
+        // marks held samples non-fresh, even when fed into another motion step.
+        let sources: ClosedRange<Int>
+    }
     private var magneticObservationStep = 0
+    private var lastMagneticSourceStep = 0
     private var magneticWindowStartStep: Int?
-    private var completedFreshMagneticWindow: ClosedRange<Int>?
+    private var magneticWindowSources: ClosedRange<Int>?
+    private(set) var completedFreshMagneticWindow: MagneticEvidenceWindow?
     private var coldEvidence = ClusterEvidence()
     private var switchEvidence = ClusterEvidence()
     private var positionChange: MagneticPositionChange?
@@ -983,6 +991,8 @@ public final class MagneticLocalizer {
         clearClusterEvidence()
         magneticWindowHasFreshEvidence = false
         magneticObservationStep = 0
+        lastMagneticSourceStep = 0
+        magneticWindowSources = nil
         magneticWindowStartStep = nil
         completedFreshMagneticWindow = nil
         positionChange = nil
@@ -1321,6 +1331,7 @@ public final class MagneticLocalizer {
                      walkingDirection: WalkingDirectionMotion? = nil) -> MagneticEstimate {
         positionChange = nil
         magneticObservationStep += 1
+        if feature != nil && magneticReadingFresh { lastMagneticSourceStep = magneticObservationStep }
         completedFreshMagneticWindow = nil
         lastWallHits = nil
         lastWallMotion = nil
@@ -1399,6 +1410,9 @@ public final class MagneticLocalizer {
            config.correlatedLikelihood == nil || (f.vertical.isFinite && f.horizontal.isFinite && trust.isFinite) {
             let t = min(max(trust, 0), 1)
             if magneticWindowStartStep == nil { magneticWindowStartStep = magneticObservationStep }
+            if t > 0 {
+                magneticWindowSources = (magneticWindowSources?.lowerBound ?? lastMagneticSourceStep)...lastMagneticSourceStep
+            }
             featureSum = featureSum + f * t
             trustSum += t
             featureCount += 1
@@ -1417,8 +1431,8 @@ public final class MagneticLocalizer {
             if firstDue { firstUpdateDone = true }
             // 特征按可信度加权平均；整体似然再乘以平均可信度
             if trustSum > 1e-6 && (coastDistanceCm == nil || coastHasCoverage) {
-                if magneticWindowHasFreshEvidence, let start = magneticWindowStartStep {
-                    completedFreshMagneticWindow = start...magneticObservationStep
+                if magneticWindowHasFreshEvidence, let start = magneticWindowStartStep, let sources = magneticWindowSources {
+                    completedFreshMagneticWindow = MagneticEvidenceWindow(steps: start...magneticObservationStep, sources: sources)
                 }
                 update(feature: featureSum * (1 / trustSum), trust: trustSum / Double(featureCount))
             } else if coastDistanceCm != nil {
@@ -1432,7 +1446,7 @@ public final class MagneticLocalizer {
         if config.coldChallenger || challenger != nil {
             runChallenger(delta: stationaryFrozen ? .zero : delta, feature: duelFeature, trust: trust,
                           mainUpdated: updateCount != updatesBefore,
-                          readingFresh: freshFeature != nil,
+                          readingFresh: magneticReadingFresh,
                           walkingDirection: walkingDirection)
         }
         handOffCoastIfReady(hasFreshReading: freshFeature != nil)
@@ -1485,6 +1499,7 @@ public final class MagneticLocalizer {
         trustSum = 0
         magneticWindowHasFreshEvidence = false
         magneticWindowStartStep = nil
+        magneticWindowSources = nil
     }
 
     private func clearClusterEvidence() {
@@ -2992,6 +3007,7 @@ public final class MagneticLocalizer {
         private var supportingWindows = 0
         private var lastCandidate: Point2?
         private var lastWindow: ClosedRange<Int>?
+        private var lastScoredSourceEnd: Int?
         private var walkedSinceWindowCm = 0.0
         private var lastGeometryPoint: Point2?
         private var geometryInterrupted = false
@@ -3022,10 +3038,10 @@ public final class MagneticLocalizer {
         }
 
         @discardableResult
-        mutating func record(gain: Double, window: ClosedRange<Int>?, candidate: Point2) -> Bool {
+        mutating func record(gain: Double, window: MagneticEvidenceWindow?, candidate: Point2) -> Bool {
             let geometryPoint = lastGeometryPoint
             guard !geometryInterrupted, let window, gain.isFinite, candidate.x.isFinite, candidate.y.isFinite,
-                  lastWindow.map({ window.lowerBound > $0.upperBound }) ?? true else {
+                  lastWindow.map({ window.steps.lowerBound > $0.upperBound }) ?? true else {
                 self = Self()
                 // The interrupted window is discarded, but its endpoint is the start of the next one.
                 lastGeometryPoint = geometryPoint
@@ -3039,8 +3055,19 @@ public final class MagneticLocalizer {
                 lastGeometryPoint = geometryPoint
             }
             lastCandidate = candidate
-            lastWindow = window
+            lastWindow = window.steps
             walkedSinceWindowCm = 0
+            if let end = lastScoredSourceEnd, window.sources.lowerBound <= end {
+                // A held reading crosses the score boundary. Never credit this
+                // window; do keep the route, so the next disjoint window can
+                // corroborate even if adjacent pairs normally share a reading.
+                if gain < 0 {
+                    self = Self()
+                    lastGeometryPoint = geometryPoint
+                }
+                return false
+            }
+            lastScoredSourceEnd = window.sources.upperBound
             logRatio += gain
             bestGain = max(bestGain, gain)
             if gain > 0 { supportingWindows += 1 }
@@ -3126,7 +3153,9 @@ public final class MagneticLocalizer {
         ch.trustSum = trustSum
         ch.magneticWindowHasFreshEvidence = magneticWindowHasFreshEvidence
         ch.magneticObservationStep = magneticObservationStep
+        ch.lastMagneticSourceStep = lastMagneticSourceStep
         ch.magneticWindowStartStep = magneticWindowStartStep
+        ch.magneticWindowSources = magneticWindowSources
         ch.firstUpdateDone = true
         challenger = ch
         duel = ChallengerDuel()

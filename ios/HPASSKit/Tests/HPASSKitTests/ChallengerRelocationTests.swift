@@ -1,6 +1,14 @@
 import XCTest
 @testable import HPASSKit
 
+extension MagneticLocalizer.ChallengerDuel {
+    // Existing duel fixtures present one distinct physical reading per motion tick.
+    @discardableResult
+    mutating func record(gain: Double, window: ClosedRange<Int>, candidate: Point2) -> Bool {
+        record(gain: gain, window: .init(steps: window, sources: window), candidate: candidate)
+    }
+}
+
 final class ChallengerRelocationTests: XCTestCase {
     private func dividedFloor() -> WalkableMap {
         let near = MapUnit(id: "near", category: "room", polygon: [
@@ -14,6 +22,62 @@ final class ChallengerRelocationTests: XCTestCase {
         let door = MapRect(center: center, width: 100, thickness: 12, rotationDeg: 0)
         return WalkableMap(units: [near, far], doors: [door], walls: [wall], obstacles: [],
                            widthCm: 1500, heightCm: 800)
+    }
+
+    func testScoredWindowsSharingAHeldSensorSampleCannotCorroborate() throws {
+        let a = MagneticFeature(total: 48, vertical: -32, horizontal: 36)
+        let b = MagneticFeature(total: 47, vertical: -31, horizontal: 35)
+        let count = 20 * 20
+        let field = MagneticFieldMap(widthCm: 1000, heightCm: 1000, cellCm: 50,
+                                     cells: Array(repeating: a, count: count),
+                                     sigmas: Array(repeating: MagneticFeature(total: 2, vertical: 2, horizontal: 2), count: count))
+        var config = MagneticConfig()
+        config.updateDistanceCm = 20
+        config.particleCount = 64
+        let loc = MagneticLocalizer(field: field, walkable: nil, config: config, seed: 9)
+        let point = Point2(200, 200)
+        loc.reset(start: point, spreadCm: 0)
+        func tick(_ feature: MagneticFeature, fresh: Bool, trust: Double = 1) -> MagneticLocalizer.MagneticEvidenceWindow? {
+            loc.step(delta: Point2(10, 0), feature: feature, trust: trust, magneticReadingFresh: fresh)
+            return loc.completedFreshMagneticWindow
+        }
+
+        // First score includes A; next score is an average of held A and fresh B.
+        // Motion tick numbers are disjoint but these scores are not independent.
+        XCTAssertNil(tick(a, fresh: true))
+        let first = try XCTUnwrap(tick(a, fresh: false))
+        XCTAssertNil(tick(a, fresh: false))
+        let second = try XCTUnwrap(tick(b, fresh: true))
+        XCTAssertFalse(first.steps.overlaps(second.steps))
+        XCTAssertTrue(first.sources.overlaps(second.sources))
+        var duel = MagneticLocalizer.ChallengerDuel()
+        XCTAssertTrue(duel.record(gain: 10, window: first, candidate: point))
+        XCTAssertFalse(duel.record(gain: 10, window: second, candidate: point))
+        XCTAssertFalse(duel.supportsRelocation(threshold: log(100), corroborate: true))
+
+        // A fresh read may have the exact same vector. A zero-weight held sample
+        // at the next boundary contributed no magnetic value to that next score.
+        XCTAssertNil(tick(b, fresh: true))
+        let third = try XCTUnwrap(tick(b, fresh: false))
+        XCTAssertNil(tick(b, fresh: false, trust: 0))
+        let fourth = try XCTUnwrap(tick(b, fresh: true))
+        XCTAssertFalse(third.sources.overlaps(fourth.sources))
+        XCTAssertTrue(duel.record(gain: 10, window: third, candidate: point))
+        XCTAssertTrue(duel.supportsRelocation(threshold: log(100), corroborate: true),
+                      "a mixed spacer must not permanently starve a valid relocation")
+        var clean = MagneticLocalizer.ChallengerDuel()
+        XCTAssertTrue(clean.record(gain: 10, window: third, candidate: point))
+        XCTAssertTrue(clean.record(gain: 10, window: fourth, candidate: point))
+        XCTAssertTrue(clean.supportsRelocation(threshold: log(100), corroborate: true))
+    }
+
+    func testContradictorySharedWindowClearsSupportEvenThoughItCannotBeScoredAgain() {
+        let point = Point2(10, 10)
+        var duel = MagneticLocalizer.ChallengerDuel()
+        XCTAssertTrue(duel.record(gain: 12, window: .init(steps: 1...2, sources: 1...2), candidate: point))
+        XCTAssertFalse(duel.record(gain: -1, window: .init(steps: 3...4, sources: 2...4), candidate: point))
+        XCTAssertTrue(duel.record(gain: 12, window: .init(steps: 5...6, sources: 4...6), candidate: point))
+        XCTAssertFalse(duel.supportsRelocation(threshold: log(100), corroborate: true))
     }
 
     func testKnownSealedWallVetoesAnOtherwiseStrongTwoWindowDuel() {
