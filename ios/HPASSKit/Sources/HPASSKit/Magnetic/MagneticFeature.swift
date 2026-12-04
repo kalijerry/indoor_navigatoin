@@ -93,10 +93,15 @@ public final class MagneticFeatureExtractor {
 
     /// 用当前的重力方向，把一个磁场读数（设备坐标系，µT）变成特征。要先调用过 `updateGravity` / `setUp`。
     public func process(magnetic m3: (Double, Double, Double), tMs: Int64) -> MagneticFeature? {
+        processNew(magnetic: m3, tMs: tMs) ?? smoothed
+    }
+
+    /// Unlike the sample-and-hold API, invalid input is not a new magnetic reading.
+    public func processNew(magnetic m3: (Double, Double, Double), tMs: Int64) -> MagneticFeature? {
         let m = FusionVec3(m3.0, m3.1, m3.2)
-        guard let u = up, m.norm.isFinite, m.norm > 1.0 else { return smoothed }
+        guard let u = up, m.norm.isFinite, m.norm > 1.0 else { return nil }
         let un = u.normalized
-        guard un.norm > 0.5 else { return smoothed }
+        guard un.norm > 0.5 else { return nil }
         var dt = 0.0
         if let last = lastTMs { dt = Double(tMs - last) / 1000.0 }
         lastTMs = tMs
@@ -113,10 +118,15 @@ public final class MagneticFeatureExtractor {
     }
 
     public func process(_ s: IMUSample) -> MagneticFeature? {
+        processNew(s) ?? smoothed
+    }
+
+    /// Use when the caller must distinguish a new reading from a held feature.
+    public func processNew(_ s: IMUSample) -> MagneticFeature? {
         let a = FusionVec3(s.ax, s.ay, s.az)
         let m = FusionVec3(s.mx, s.my, s.mz)
         let sampleUp = useSampleGravity ? s.upFromSample : nil
-        guard m.norm.isFinite, m.norm > 1.0, sampleUp != nil || (a.norm.isFinite && a.norm > 1.0) else { return smoothed }
+        guard m.norm.isFinite, m.norm > 1.0, sampleUp != nil || (a.norm.isFinite && a.norm > 1.0) else { return nil }
 
         var dt = 0.0
         if let last = lastTMs { dt = Double(s.tMs - last) / 1000.0 }
@@ -139,7 +149,7 @@ public final class MagneticFeatureExtractor {
         up = u
         gravityT = s.tMs
         let un = u.normalized
-        guard un.norm > 0.5 else { return smoothed }
+        guard un.norm > 0.5 else { return nil }
 
         let b = m.norm
         let bz = m.dot(un)
