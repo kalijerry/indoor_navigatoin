@@ -145,6 +145,11 @@ public struct MagneticConfig {
     public var wallTangentMotion = false
     /// 小场地 PDR：迎面卡在墙角时，允许一次同侧、有前向净空的局部重锚。
     public var wallCornerRecovery = false
+    /// 发布点被墙挡在 A 房、粒子后验已经整体进了相邻的 B 房（经门 / 无墙分界）时，把发布点挪到 B 房的粒子中心。
+    public var roomFollowReanchor = false
+    /// 发布点转弯顶墙（不是擦墙）连续 2 次：沿墙两侧 2.5 m 内找能朝新方向走过去的门洞 / 缺口（可以进隔壁房间），
+    /// 按粒子在墙的哪一侧决定往哪边找，把发布点挪到缺口前。人转弯基本都在门口转，顶墙多半是沿走廊方向差了一两米。
+    public var wallDoorSeek = false
     /// 持续迎面受阻、仅一侧能绕过墙端时，受阻粒子用后续 PDR 距离逐拍走向那条路线。
     public var wallCornerPassMotion = false
     /// Repeated head-on contact: test nearby pose/heading hypotheses without moving the report.
@@ -1344,8 +1349,10 @@ public final class MagneticLocalizer {
             if coastDistanceCm == nil, let c = committed {
                 let p = c + meanMotion
                 if let w = activeWallMotionMap {
+                    doorSeekFired = false
                     advanceWallAnchor(w, from: c, toward: p, dist: dist)
-                    evidenceMotion = (committed ?? c) - c
+                    // 找门洞挪过去的那段是改发布点，不是走过的路
+                    evidenceMotion = doorSeekFired ? .zero : (committed ?? c) - c
                 } else if !config.sustainedClusterEvidence || !hasConverged || isOrdinaryCorrectionClear(from: c, to: p) {
                     committed = p
                 }
@@ -1427,6 +1434,7 @@ public final class MagneticLocalizer {
         }
         handOffCoastIfReady(hasFreshReading: freshFeature != nil)
         var e = estimate()
+        if roomFollowIfPosteriorLeft(dist: dist) { e = estimate() }
         if let w = activeWallMotionMap, coastDistanceCm == nil, !externalPriorApplied, dist > 0,
            updateReportedWallStall(w, position: e.position, dist: dist) {
             loseTrack()
@@ -1739,6 +1747,29 @@ public final class MagneticLocalizer {
             }
         } else {
             committed = p
+        }
+        // 发布点这一步几乎没动（被墙顶住）：沿墙找门洞。用全部粒子的 PDR 意图方向，锚点附近的粒子可能已经走光了。
+        // 沿墙滑开不算前进：只看沿 PDR 意图方向走了多少
+        let forwardCm = intendedCourse.length >= 1
+            ? ((committed ?? c) - c).dot(intendedCourse * (1 / intendedCourse.length)) : dist
+        if config.wallDoorSeek, !externalPriorApplied, forwardCm < 0.35 * dist,
+           let q = doorSeekTarget(w, from: c, course: intendedCourse) {
+            lastWallMotion?.lateralAttempted = true
+            wallObstructedThisStep = true
+            // 顶在同一面墙下的粒子也是同一个沿墙方向的误差：一起平移到门前（路径要通），别的粒子不动
+            let offset = q - c
+            for i in xs.indices {
+                let p = Point2(xs[i], ys[i])
+                guard p.distance(to: c) <= 150, w.wallMotionIsClear(from: p, to: p + offset),
+                      !w.wallMotionIsClear(from: p, to: p + intendedCourse * (100 / intendedCourse.length)) else { continue }
+                xs[i] = p.x + offset.x
+                ys[i] = p.y + offset.y
+            }
+            reanchorAfterWallStall(at: q, reason: .wallStallReanchor)
+            doorSeekFired = true
+            return
+        } else if forwardCm >= 0.35 * dist {
+            doorSeekStreak = 0
         }
         lastWallMotion?.belowGlobalRetryGate = localGrazingBlock && wallBlockedShare < 0.9
         if !externalPriorApplied {
@@ -2087,6 +2118,7 @@ public final class MagneticLocalizer {
         let countWallHits = captureWallHits
         var wallHits = 0
         var courseSum = Point2.zero, courseMass = 0.0
+        var allCourseSum = Point2.zero, allCourseMass = 0.0
         var diagnostic = countWallHits && wallMotion != nil ? WallMotionDiagnostic() : nil
         var diagnosticPrior = -1.0
         let anchor = wallMotion == nil ? nil : committed
@@ -2141,6 +2173,9 @@ public final class MagneticLocalizer {
             let anchorDistance = anchor.map { old.distance(to: $0) } ?? .infinity
             let nearAnchor = anchorDistance <= 150
             let intended = Point2(dx, dy)
+            let courseWeight = exp(logw[i])
+            allCourseSum = allCourseSum + intended * courseWeight
+            allCourseMass += courseWeight
             if nearAnchor {
                 courseSum = courseSum + intended * prior
                 courseMass += prior
@@ -2258,6 +2293,7 @@ public final class MagneticLocalizer {
         if !usedCornerPass || pathSinceResetCm >= (pass?.expiresAtCm ?? 0) { cornerPass = nil }
         let course = courseMass > 0 ? courseSum * (1 / courseMass) : .zero
         wallAnchorCourse = course.length >= 0.5 * dist ? course : nil
+        intendedCourse = allCourseMass > 0 ? allCourseSum * (1 / allCourseMass) : .zero
         // Votes and denominators all use pre-collision weights: a lone survivor
         // must not win just because the hypotheses that hit a wall were penalized.
         wallLaneMinMass = max(0.25 * courseMass, 0.10 * priorMass)
@@ -2477,6 +2513,91 @@ public final class MagneticLocalizer {
         if let point = wallReanchor {
             reanchorAfterWallStall(at: point, reason: .wallStallReanchor)
         }
+    }
+
+    private var roomFollowStreak = 0
+    private var doorSeekStreak = 0
+    private var doorSeekFired = false
+    private var intendedCourse = Point2.zero
+    private static let doorSeekRadiusCm = 250.0
+
+    /// 见 `MagneticConfig.wallDoorSeek`。返回缺口前的点；没把握（两边都有缺口且粒子不偏向一边、或粒子偏向的那边没缺口）就返回 nil。
+    private func doorSeekTarget(_ w: WalkableMap, from c: Point2, course: Point2) -> Point2? {
+        guard course.length >= 1 else { doorSeekStreak = 0; return nil }
+        let contact = w.wallMotionContact(from: c, toward: c + course * (100 / course.length), intended: course)
+        guard contact.obstacle == .wall, let tangent = contact.tangent else { doorSeekStreak = 0; return nil }
+        let u = course * (1 / course.length)
+        var inward = Point2(-tangent.y, tangent.x)
+        if inward.dot(u) < 0 { inward = inward * -1 }
+        // 转向墙的分量要够（≥ 30°），擦着墙走的交给沿墙滑动
+        guard inward.dot(u) >= 0.5 else { doorSeekStreak = 0; return nil }
+        doorSeekStreak += 1
+        guard doorSeekStreak >= 1 else { return nil }
+        let radius = Self.doorSeekRadiusCm
+        let stepCm = w.cellCm * 0.5
+        var found: [Double: Point2] = [:]
+        for sign in [-1.0, 1.0] {
+            var d = stepCm
+            while d <= radius + 1e-6 {
+                let q = c + tangent * (sign * d)
+                if !wallMotionIsClear(w, from: c, to: q) { break }   // 沿墙走不过去（拐角 / 家具）就不再往这边找
+                if field.contains(q), wallMotionIsClear(w, from: q, to: q + inward * 120) { found[sign] = q; break }
+                d += stepCm
+            }
+        }
+        guard !found.isEmpty else { return nil }
+        // 粒子在墙的哪一侧（沿墙方向）
+        let mx = logw.max() ?? 0
+        var side: [Double: Double] = [-1: 0, 1: 0]
+        var total = 0.0
+        for i in xs.indices {
+            let d = Point2(xs[i], ys[i]) - c
+            guard d.length <= 2 * radius else { continue }
+            let wt = exp(logw[i] - mx)
+            total += wt
+            let s = d.dot(tangent)
+            if abs(s) >= stepCm { side[s > 0 ? 1 : -1, default: 0] += wt }
+        }
+        guard total > 0 else { return nil }
+        let pick = found.keys.max { (side[$0] ?? 0) < (side[$1] ?? 0) }!
+        let share = (side[pick] ?? 0) / total
+        // 只有一边有缺口：粒子不明显在另一边就去；两边都有：粒子要明显偏向一边
+        let need = found.count == 1 ? 0.35 : 0.6
+        guard share >= need else { return nil }
+        doorSeekStreak = 0
+        return found[pick]
+    }
+
+    /// 发布点所在房间几乎没有粒子了（≤ 15%），而相邻房间（有门或无墙分界相通）拿到 ≥ 80% 的权重，连续 2 次：
+    /// 说明人已经进了隔壁房间、发布点被墙扣在原地。只在相邻房间之间挪，不做全图重定位。
+    private func roomFollowIfPosteriorLeft(dist: Double) -> Bool {
+        guard config.roomFollowReanchor, hasConverged, dist > 0, coastDistanceCm == nil,
+              let w = activeWallMotionMap, let g = w.rooms, g.hasExplicitUnits,
+              let c = committed, let home = g.roomIndex(at: c) else { roomFollowStreak = 0; return false }
+        let m = roomMasses(in: g)
+        guard let top = m.indices.max(by: { m[$0] < m[$1] }), top != home, m[top] >= 0.8, m[home] <= 0.15,
+              g.neighbours(ofRoom: home).contains(top) else { roomFollowStreak = 0; return false }
+        roomFollowStreak += 1
+        guard roomFollowStreak >= 2 else { return false }
+        let mx = logw.max() ?? 0
+        var sw = 0.0, sx = 0.0, sy = 0.0
+        var best: (w: Double, p: Point2)?
+        for i in xs.indices {
+            let p = Point2(xs[i], ys[i])
+            guard g.roomIndex(at: p) == top else { continue }
+            let wt = exp(logw[i] - mx)
+            sw += wt; sx += wt * p.x; sy += wt * p.y
+            if w.isWalkable(p), best.map({ wt > $0.w }) ?? true { best = (wt, p) }
+        }
+        guard sw > 0 else { return false }
+        var target = Point2(sx / sw, sy / sw)
+        if !(w.isWalkable(target) && g.roomIndex(at: target) == top) {
+            guard let b = best else { return false }
+            target = b.p
+        }
+        roomFollowStreak = 0
+        reanchorAfterWallStall(at: target, reason: .wallStallSidestep)
+        return true
     }
 
     private func reanchorAfterWallStall(at point: Point2, reason: MagneticPositionChange) {
@@ -3053,6 +3174,8 @@ public final class MagneticLocalizer {
         c.wallStallRecovery = false
         c.wallTangentMotion = false
         c.wallCornerRecovery = false
+        c.roomFollowReanchor = false
+        c.wallDoorSeek = false
         c.wallCornerPassMotion = false
         c.wallFlankProposals = false
         c.wallSupportedLaneMotion = false
