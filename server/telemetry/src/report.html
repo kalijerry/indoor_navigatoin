@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>实测分析报告</title>
+<style>
+  /* 白底，手机竖屏优先；不跟系统深色 */
+  :root { --text: #1d2330; --muted: #6b7280; --line: #e5e7eb; --accent: #2563eb; --ok: #15803d; --warn: #b45309; --err: #b91c1c; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: #fff; color: var(--text); font: 15px/1.55 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; -webkit-text-size-adjust: 100%; }
+  main { max-width: 760px; margin: 0 auto; padding: 14px 16px calc(40px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 20px; margin: 4px 0 2px; }
+  h2 { font-size: 16px; margin: 22px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+  .sub { color: var(--muted); font-size: 13px; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+  select, input, button { font: inherit; font-size: 15px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--text); }
+  select { flex: 1; min-width: 0; }
+  button { cursor: pointer; }
+  .verdict { border-radius: 12px; padding: 12px 14px; margin: 12px 0; background: #f8fafc; border: 1px solid var(--line); }
+  .verdict.bad { background: #fef2f2; border-color: #fecaca; }
+  .verdict.warn { background: #fffbeb; border-color: #fde68a; }
+  .verdict.ok { background: #f0fdf4; border-color: #bbf7d0; }
+  .verdict b { font-size: 17px; }
+  .finding { padding: 9px 0; border-bottom: 1px solid var(--line); }
+  .finding:last-child { border-bottom: 0; }
+  .finding .t { font-weight: 600; }
+  .finding .d { color: #374151; font-size: 14px; margin-top: 2px; }
+  .badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px; margin-right: 6px; vertical-align: 1px; color: #fff; }
+  .badge.bad { background: var(--err); } .badge.warn { background: var(--warn); } .badge.ok { background: var(--ok); } .badge.info { background: #6b7280; }
+  .conf { color: var(--muted); font-size: 12px; margin-left: 4px; font-weight: 400; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+  .kpi { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+  .kpi .v { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .kpi .k { color: var(--muted); font-size: 12px; }
+  .kpi.bad .v { color: var(--err); } .kpi.warn .v { color: var(--warn); } .kpi.ok .v { color: var(--ok); }
+  svg { width: 100%; height: auto; display: block; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .legend i { display: inline-block; width: 16px; height: 3px; vertical-align: 3px; margin-right: 4px; border-radius: 2px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  td, th { border-bottom: 1px solid var(--line); padding: 5px 4px; text-align: left; vertical-align: top; }
+  td.tm { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; width: 1%; }
+  tr.bad td { color: var(--err); } tr.warn td { color: var(--warn); }
+  #status { color: var(--muted); font-size: 13px; }
+  .err { color: var(--err); }
+  a { color: var(--accent); }
+  .foot { color: var(--muted); font-size: 12px; margin-top: 24px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>实测分析报告</h1>
+  <div class="sub">实时定位会话上传后，在这里看一次跑得怎么样，以及系统给出的初步推测。数据全在手机浏览器里算，打开就是最新一次。</div>
+  <div class="bar" id="loginBar" hidden>
+    <input id="token" type="password" placeholder="后台口令" style="flex:1">
+    <button id="login">打开</button>
+  </div>
+  <div class="bar">
+    <select id="pick"></select>
+    <button id="reload" title="刷新列表">↻</button>
+  </div>
+  <div id="status">载入中…</div>
+  <div id="out"></div>
+  <div class="foot">规则推测，不是结论：有视觉真值（review.csv）时可信得多；没有真值的会话只能看蓝点自身的跳变、卡墙和磁场范围。<a href="/">← 看板</a> · <a href="/admin">后台</a></div>
+</main>
+<script>
+// ==== 分析（纯函数；test/report.test.mjs 也跑这一段） BEGIN
+const RULES = {
+  jumpM: 2.0,          // 一拍里蓝点动了这么多、且比计步多出 1.5 m 以上 → 跳变
+  jumpExcessM: 1.5,
+  stuckSteps: 6,       // 走了这么多步、蓝点动不到 stuckMoveM → 卡住
+  stuckMoveM: 0.8,
+  lockBadM: 3.0,       // 首锁误差超过这个算锁错
+  errBadM: 3.0,        // 有真值时 P90 超过这个算差
+  fieldMarginUT: 8,    // 现场 |B| 比地图最大值还高这么多 → 地图里没有这种磁场
+};
+
+// ---- zip / 地图包解析（浏览器和 Node 22 都有 DecompressionStream）----
+async function inflateRaw(u8) {
+  const s = new Blob([u8]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
+async function unzip(buf) {
+  const u8 = new Uint8Array(buf), dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let eocd = -1;
+  for (let i = u8.length - 22; i >= Math.max(0, u8.length - 66000); i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw new Error("不是 zip");
+  const n = dv.getUint16(eocd + 10, true);
+  let p = dv.getUint32(eocd + 16, true);
+  const out = {}, dec = new TextDecoder();
+  for (let k = 0; k < n; k++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true);
+    const nl = dv.getUint16(p + 28, true), el = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true);
+    const lho = dv.getUint32(p + 42, true);
+    const name = dec.decode(u8.subarray(p + 46, p + 46 + nl));
+    p += 46 + nl + el + cl;
+    if (name.endsWith("/")) continue;
+    const start = lho + 30 + dv.getUint16(lho + 26, true) + dv.getUint16(lho + 28, true);
+    const raw = u8.subarray(start, start + csize);
+    const data = method === 0 ? raw : method === 8 ? await inflateRaw(raw) : null;
+    if (data) out[name.split("/").pop()] = data;
+  }
+  return out;
+}
+function parseCSV(text) {
+  const lines = text.split(/\r?\n/).filter((l) => l.length);
+  if (!lines.length) return [];
+  const head = lines[0].split(",");
+  return lines.slice(1).map((l) => {
+    const c = l.split(","), o = {};
+    head.forEach((h, i) => { const v = c[i]; o[h] = v === undefined || v === "" ? null : (isNaN(+v) ? v : +v); });
+    return o;
+  });
+}
+// 地图包 .hpmp：raw deflate，"HPMP" + u16 版本 + 段（u32 长度 + 内容）：说明、地图、磁场、…
+async function parsePackageField(buf) {
+  const u8 = await inflateRaw(new Uint8Array(buf)), dv = new DataView(u8.buffer);
+  if (String.fromCharCode(...u8.subarray(0, 4)) !== "HPMP") return null;
+  let p = 6; const sec = [];
+  for (let i = 0; i < 3 && p + 4 <= u8.length; i++) { const n = dv.getUint32(p, true); sec.push([p + 4, n]); p += 4 + n; }
+  const [fo, fl] = sec[2] || [0, 0];
+  if (fl < 16) return null;
+  const w = dv.getFloat32(fo, true), h = dv.getFloat32(fo + 4, true), cell = dv.getFloat32(fo + 8, true), n = dv.getUint32(fo + 12, true);
+  const cols = Math.ceil(w / cell), cells = new Map();
+  let q = fo + 16, min = Infinity, max = -Infinity;
+  for (let i = 0; i < n; i++, q += 16) {
+    const k = dv.getUint32(q, true), tot = dv.getInt16(q + 4, true) / 100;
+    cells.set(k, tot); if (tot < min) min = tot; if (tot > max) max = tot;
+  }
+  return { w, h, cell, cols, cells, min, max, n };
+}
+
+// ---- 小工具 ----
+const hyp = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const median = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const quant = (a, q) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(q * s.length))]; };
+function nearestByT(rows, t, maxDt) {
+  let lo = 0, hi = rows.length - 1;
+  if (hi < 0) return null;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (rows[m].t < t) lo = m + 1; else hi = m; }
+  let best = rows[lo]; if (lo > 0 && Math.abs(rows[lo - 1].t - t) < Math.abs(best.t - t)) best = rows[lo - 1];
+  return Math.abs(best.t - t) <= maxDt ? best : null;
+}
+// 2D 刚体对齐（可带镜像）：src → dst，返回 { f(p), rms }
+function fitRigid(src, dst) {
+  const n = src.length; if (n < 3) return null;
+  const mean = (a) => ({ x: a.reduce((s, p) => s + p.x, 0) / n, y: a.reduce((s, p) => s + p.y, 0) / n });
+  let best = null;
+  for (const flip of [1, -1]) {
+    const S = src.map((p) => ({ x: p.x, y: flip * p.y })), ms = mean(S), md = mean(dst);
+    let a = 0, b = 0;
+    for (let i = 0; i < n; i++) {
+      const sx = S[i].x - ms.x, sy = S[i].y - ms.y, dx = dst[i].x - md.x, dy = dst[i].y - md.y;
+      a += sx * dx + sy * dy; b += sx * dy - sy * dx;
+    }
+    const th = Math.atan2(b, a), c = Math.cos(th), s = Math.sin(th);
+    const f = (p) => { const x = p.x - ms.x, y = flip * p.y - ms.y; return { x: c * x - s * y + md.x, y: s * x + c * y + md.y }; };
+    const rms = Math.sqrt(src.reduce((acc, p, i) => { const q = f(p); return acc + (q.x - dst[i].x) ** 2 + (q.y - dst[i].y) ** 2; }, 0) / n);
+    if (!best || rms < best.rms) best = { f, rms, rotDeg: th * 180 / Math.PI, flip };
+  }
+  return best;
+}
+function segCross(a, b, c, d) {
+  const o = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  const d1 = o(c, d, a), d2 = o(c, d, b), d3 = o(a, b, c), d4 = o(a, b, d);
+  return d1 * d2 < 0 && d3 * d4 < 0;
+}
+function mapWalls(j) {
+  if (j && j.data && j.data.mapElementList) j = j.data;
+  const walls = [], doors = [];
+  for (const e of (j && j.mapElementList) || []) {
+    if (!["MapWall", "MapDoor", "MapWindow", "MapOpening"].includes(e.shapeType)) continue;
+    const r = (+e.rotation || 0) * Math.PI / 180, w = +e.width || 0, cx = +e.x, cy = +e.y;
+    const a = { x: cx - Math.cos(r) * w / 2, y: cy - Math.sin(r) * w / 2 }, b = { x: cx + Math.cos(r) * w / 2, y: cy + Math.sin(r) * w / 2 };
+    (e.shapeType === "MapDoor" || e.shapeType === "MapOpening" ? doors : walls).push({ a, b, type: e.shapeType });
+  }
+  const floor = ((j && j.floorPolygons) || []).map((p) => { const o = []; for (let i = 0; i + 1 < p.length; i += 2) o.push({ x: p[i], y: p[i + 1] }); return o; });
+  const units = ((j && j.units) || []).map((u) => { const o = []; for (let i = 0; i + 1 < (u.polygon || []).length; i += 2) o.push({ x: u.polygon[i], y: u.polygon[i + 1] }); return { id: u.id, poly: o }; });
+  return { walls, doors, floor, units, width: +(j && j.width) || 0, height: +(j && j.height) || 0, name: (j && j.floorName) || "" };
+}
+function inPoly(p, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.y > p.y) !== (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+// ARKit 位姿接成整段真值：ARKit 重定位时坐标系会跳，用跳前跳后两帧的位姿（位置 + 绕竖轴的转角）把各段接到一起，
+// 再用 review.csv 的视觉真值拟合到地图坐标。这样视觉认出房间之前（含首锁那一刻）也有推算真值。
+function arkitTruth(ar, review) {
+  if (ar.length < 20 || review.length < 8) return null;
+  const yaw = (r) => { // 设备姿态绕 ARKit y 轴的转角
+    const { qx, qy, qz, qw } = r; return Math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qy * qy + qx * qx));
+  };
+  const pts = ar.filter((r) => r.tracking > 0).map((r) => ({ t: r.t_ms, x: r.x_m * 100, y: r.z_m * 100, yaw: yaw(r) }));
+  if (pts.length < 20) return null;
+  // 段边界：相邻两帧（<0.25 s）位置跳了 > 30 cm；跳到原点（重置）也算
+  const segOf = new Array(pts.length).fill(0); const breaks = [];
+  for (let i = 1; i < pts.length; i++) {
+    const jump = pts[i].t - pts[i - 1].t < 250 && hyp(pts[i], pts[i - 1]) > 30;
+    if (jump) breaks.push(i);
+    segOf[i] = breaks.length;
+  }
+  // 把前面各段搬到最后一段的坐标系：每个边界处，旧系 → 新系 = 用边界两帧位姿算的刚体变换（同一时刻手机只有一个真实位姿）
+  const S = pts.map((p) => ({ ...p }));
+  for (let b = breaks.length - 1; b >= 0; b--) {
+    const i = breaks[b], before = S[i - 1], after = S[i];
+    const dth = -(after.yaw - before.yaw); // ARKit y 轴转角在 (x,z) 平面里是顺时针，取负
+    const c = Math.cos(dth), s = Math.sin(dth);
+    for (let k = 0; k < i; k++) {
+      const x = S[k].x - before.x, y = S[k].y - before.y;
+      S[k].x = c * x - s * y + after.x; S[k].y = s * x + c * y + after.y; S[k].yaw += after.yaw - before.yaw;
+    }
+  }
+  const src = [], dst = [];
+  for (const r of review) {
+    if (r.truth_x_cm == null) continue;
+    const a = nearestByT(S, r.t, 60); if (!a) continue;
+    src.push(a); dst.push({ x: r.truth_x_cm, y: r.truth_y_cm });
+  }
+  const fit = fitRigid(src, dst);
+  if (!fit || fit.rms > 80) return null;
+  const firstReview = review[0].t;
+  const out = S.map((p) => ({ t: p.t, ...fit.f(p), extrapolated: p.t < firstReview }));
+  return { points: out, rms: fit.rms, breaks: breaks.length };
+}
+
+// ui.csv 的 jump_reason（MagneticPositionChange）
+const JUMP_REASON = {
+  cluster_switch: "粒子换到另一簇（多窗口确认后切换）",
+  challenger_relocation: "后台挑战者滤波器收敛到别处、接管了主滤波器",
+  recovery_after_lost: "丢失后重新找回",
+  reacquisition: "重新捕获",
+  coast_reanchor: "惯导滑行后重新锚定",
+  wall_stall_reanchor: "卡墙后重新锚定",
+  wall_stall_sidestep: "迎面撞墙后侧移",
+};
+function analyze(S) {
+  const meta = S.meta || {}, t0 = meta.start_ms || (S.track[0] && S.track[0].t_ms) || 0;
+  const rel = (t) => (t - t0) / 1000;
+  const track = S.track.map((r) => ({ ...r, t: r.t_ms })).sort((a, b) => a.t - b.t);
+  const ui = S.ui.filter((r) => r.x_cm != null).map((r) => ({ t: r.t_ms, x: r.x_cm, y: r.y_cm, unc: r.unc_cm, state: r.loc_state, jump: r.jump_reason, wall: r.wall_recovery }))
+    .sort((a, b) => a.t - b.t);
+  const review = (S.review || []).filter((r) => r.truth_x_cm != null).map((r) => ({ ...r, t: r.t_ms })).sort((a, b) => a.t - b.t);
+  const map = S.map ? mapWalls(S.map) : null;
+  const logs = (S.logs || []).filter((l) => l.t >= t0 - 2000 && l.t <= (meta.end_ms || Infinity) + 5000).sort((a, b) => a.t - b.t);
+  const stepsAt = (t) => { const r = nearestByT(track, t, 2000); return r ? r.steps : null; };
+  const pdrAt = (t) => { const r = nearestByT(track, t, 1500); return r && r.pdr_x != null ? { x: r.pdr_x, y: r.pdr_y } : null; };
+  const findings = [], events = [];
+  const M = { app: meta.app_version || "", durS: meta.end_ms ? (meta.end_ms - t0) / 1000 : track.length ? rel(track[track.length - 1].t) : 0,
+              steps: track.length ? track[track.length - 1].steps : 0, camera: !!meta.camera, visualFixes: meta.visual_fixes || 0, mapId: meta.map_id || "" };
+
+  // 真值：review.csv（视觉认出房间之后）+ ARKit 接续推算（之前）
+  const at = review.length ? arkitTruth((S.arkit || []).map((r) => ({ ...r })), review) : null;
+  const truth = at ? at.points : review.map((r) => ({ t: r.t, x: r.truth_x_cm, y: r.truth_y_cm, extrapolated: false }));
+  const truthAt = (t) => nearestByT(truth, t, 300);
+  M.truth = review.length ? (at ? "review + ARKit 接续" : "review") : "无";
+
+  // 首锁
+  const lock = ui[0] || null;
+  if (lock) {
+    M.lockS = rel(lock.t); M.lockSteps = stepsAt(lock.t); M.lockUnc = lock.unc;
+    const tr = truthAt(lock.t);
+    if (tr) { M.lockErrM = hyp(lock, tr) / 100; M.lockErrExtrap = tr.extrapolated; }
+    events.push({ t: lock.t, level: "info", text: `首次给出位置 (${lock.x.toFixed(0)}, ${lock.y.toFixed(0)})，${M.lockSteps ?? "?"} 步，不确定度 ${lock.unc ? (lock.unc / 100).toFixed(1) + " m" : "?"}` + (M.lockErrM != null ? `，离真值 ${M.lockErrM.toFixed(1)} m` : "") });
+  }
+
+  // 误差（有真值时）
+  const errs = [];
+  for (const p of ui) { const tr = truthAt(p.t); if (tr) errs.push({ t: p.t, e: hyp(p, tr) / 100, extrap: tr.extrapolated }); }
+  const eAll = errs.map((e) => e.e);
+  if (eAll.length >= 5) {
+    M.errMedM = median(eAll); M.errP90M = quant(eAll, 0.9); M.within2 = eAll.filter((e) => e <= 2).length / eAll.length;
+    const half = errs.length >> 1;
+    M.errEarlyM = median(errs.slice(0, half).map((e) => e.e)); M.errLateM = median(errs.slice(half).map((e) => e.e));
+  }
+  if (meta.review && meta.review.err_median_m != null) M.appReview = meta.review;
+
+  // 跳变：一拍里蓝点动得比计步多很多
+  const jumps = [];
+  for (let i = 1; i < ui.length; i++) {
+    const a = ui[i - 1], b = ui[i], d = hyp(a, b) / 100, dt = (b.t - a.t) / 1000;
+    if (dt > 3 || d < RULES.jumpM) continue;
+    const pa = pdrAt(a.t), pb = pdrAt(b.t), walked = pa && pb ? hyp(pa, pb) / 100 : 0;
+    if (d - walked < RULES.jumpExcessM) continue;
+    const ta = truthAt(a.t), tb = truthAt(b.t);
+    const j = { t: b.t, from: a, to: b, d, walked, reason: b.jump || "" };
+    if (ta && tb) { j.errBefore = hyp(a, ta) / 100; j.errAfter = hyp(b, tb) / 100; }
+    jumps.push(j);
+  }
+  M.jumps = jumps.length; M.maxJumpM = jumps.reduce((m, j) => Math.max(m, j.d), 0);
+  for (const j of jumps) events.push({ t: j.t, level: "bad", text: `蓝点跳 ${j.d.toFixed(1)} m（同期计步 ${j.walked.toFixed(1)} m）` + (j.reason ? `，App 记的原因：${JUMP_REASON[j.reason] || j.reason}` : "") + (j.errBefore != null ? `；跳前离真值 ${j.errBefore.toFixed(1)} m，跳后 ${j.errAfter.toFixed(1)} m` : "") });
+
+  // 卡住：在走（步数在涨）但蓝点几乎不动
+  const stuck = [];
+  if (ui.length) {
+    let i0 = 0;
+    for (let i = 1; i <= ui.length; i++) {
+      const end = i === ui.length || hyp(ui[i], ui[i0]) / 100 > RULES.stuckMoveM;
+      if (!end) continue;
+      const a = ui[i0], b = ui[i - 1], st = (stepsAt(b.t) ?? 0) - (stepsAt(a.t) ?? 0);
+      if (st >= RULES.stuckSteps) {
+        const pa = pdrAt(a.t), pb = pdrAt(b.t), walked = pa && pb ? hyp(pa, pb) / 100 : null;
+        let nearWall = null;
+        if (map && pa && pb) {
+          // 计步方向转到地图上不可靠，只看蓝点周围 1 m 内有没有墙
+          for (const w of map.walls) { const d = distSeg(a, w.a, w.b) / 100; if (nearWall == null || d < nearWall) nearWall = d; }
+        }
+        const tr = truthAt(b.t);
+        stuck.push({ t0: a.t, t1: b.t, at: a, steps: st, walked, nearWall, err: tr ? hyp(b, tr) / 100 : null });
+      }
+      i0 = i;
+    }
+  }
+  M.stuck = stuck.length;
+  for (const s of stuck) events.push({ t: s.t0, level: "warn", text: `走了 ${s.steps} 步（计步 ${s.walked != null ? s.walked.toFixed(1) + " m" : "?"}），蓝点 ${((s.t1 - s.t0) / 1000).toFixed(1)} s 没动` + (s.nearWall != null && s.nearWall < 1 ? `，贴着墙（${s.nearWall.toFixed(1)} m）` : "") + (s.err != null ? `，离真值 ${s.err.toFixed(1)} m` : "") });
+
+  // 穿墙：蓝点相邻两点的连线穿过墙
+  let wallCross = 0;
+  // 门洞处墙和门常常叠着画：交点离门 60 cm 内的不算
+  const nearDoor = (a, b) => map.doors.some((d) => distSeg({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, d.a, d.b) < 60 || distSeg(a, d.a, d.b) < 60 || distSeg(b, d.a, d.b) < 60);
+  if (map) for (let i = 1; i < ui.length; i++) for (const w of map.walls) {
+    if (!segCross(ui[i - 1], ui[i], w.a, w.b) || nearDoor(ui[i - 1], ui[i])) continue;
+    wallCross++; events.push({ t: ui[i].t, level: "warn", text: `蓝点穿墙（${(hyp(ui[i - 1], ui[i]) / 100).toFixed(1)} m 一拍）` }); break;
+  }
+  M.wallCross = wallCross;
+
+  // 计步形状：把计步轨迹刚体对齐到真值（或蓝点），看步长比例和形状误差
+  const pdrPairs = [], fusedPairs = [];
+  for (const r of track) {
+    if (r.pdr_x == null) continue;
+    const tr = truthAt(r.t); if (tr) pdrPairs.push([{ x: r.pdr_x, y: r.pdr_y }, tr]);
+  }
+  for (const p of ui) { const q = pdrAt(p.t); if (q) fusedPairs.push([q, p]); }
+  const ref = pdrPairs.length >= 10 ? pdrPairs : fusedPairs;
+  let pdrFit = null;
+  if (ref.length >= 10) {
+    pdrFit = fitRigid(ref.map((x) => x[0]), ref.map((x) => x[1]));
+    if (pdrFit) {
+      M.pdrShapeM = pdrFit.rms / 100; M.pdrRef = ref === pdrPairs ? "真值" : "蓝点";
+      const len = (a) => a.reduce((s, p, i) => (i ? s + hyp(p, a[i - 1]) : 0), 0);
+      // 步长比例：只在有真值时算（隔 1 s 抽一点，免得抖动拉长路径）
+      if (ref === pdrPairs) {
+        const thin = []; let last = -1e18; for (const [p, t] of pdrPairs) if (t.t - last >= 1000) { thin.push([p, t]); last = t.t; }
+        const lp = len(thin.map((x) => x[0])), lt = len(thin.map((x) => x[1]));
+        if (lt > 300) M.stepScale = lp / lt;
+      }
+    }
+  }
+  // 蓝点路径长 vs 计步路径长（不需要真值）
+  {
+    const thinU = []; let last = -1e18; for (const p of ui) if (p.t - last >= 1000) { thinU.push(p); last = p.t; }
+    const lu = thinU.reduce((s, p, i) => (i ? s + hyp(p, thinU[i - 1]) : 0), 0) / 100;
+    const thinP = thinU.map((p) => pdrAt(p.t)).filter(Boolean);
+    const lp = thinP.reduce((s, p, i) => (i ? s + hyp(p, thinP[i - 1]) : 0), 0) / 100;
+    M.fusedLenM = lu; M.pdrLenM = lp;
+  }
+
+  // 朝向：有真值时，比蓝点和真值每 3 s 的走向
+  if (truth.length) {
+    let flips = 0, n = 0;
+    for (let i = 0; i < ui.length; i++) {
+      const a = ui[i]; const b = ui.find((p) => p.t >= a.t + 3000); if (!b) break;
+      const ta = truthAt(a.t), tb = truthAt(b.t); if (!ta || !tb) continue;
+      const v1 = { x: b.x - a.x, y: b.y - a.y }, v2 = { x: tb.x - ta.x, y: tb.y - ta.y };
+      if (Math.hypot(v1.x, v1.y) < 150 || Math.hypot(v2.x, v2.y) < 150) continue;
+      const cos = (v1.x * v2.x + v1.y * v2.y) / Math.hypot(v1.x, v1.y) / Math.hypot(v2.x, v2.y);
+      n++; if (cos < -0.7) flips++;
+    }
+    M.headingWindows = n; M.headingFlipShare = n ? flips / n : null;
+  }
+
+  // 磁场：现场 |B| 有没有超出地图范围
+  const bt = track.map((r) => r.b_total).filter((v) => v != null);
+  if (bt.length) { M.bMax = Math.max(...bt); M.bMin = Math.min(...bt); }
+  if (S.field) {
+    M.mapBMin = S.field.min; M.mapBMax = S.field.max;
+    const hi = track.filter((r) => r.b_total != null && r.b_total > S.field.max + RULES.fieldMarginUT);
+    M.bOverShare = bt.length ? hi.length / bt.length : 0;
+    M.bOverFirstS = hi.length ? rel(hi[0].t) : null;
+    if (truth.length) { // 真值位置上地图的 |B| vs 现场
+      const d = [];
+      for (const r of track) {
+        const tr = truthAt(r.t); if (!tr || r.b_total == null) continue;
+        const k = Math.floor(tr.y / S.field.cell) * S.field.cols + Math.floor(tr.x / S.field.cell);
+        const v = S.field.cells.get(k); if (v != null) d.push(Math.abs(v - r.b_total));
+      }
+      if (d.length >= 10) { M.fieldResUT = median(d); M.fieldResCover = d.length / track.length; }
+    }
+  }
+
+  // 日志
+  let qualityDrops = 0, changed = null, lost = 0;
+  for (const l of logs) {
+    const m = String(l.msg || "");
+    let lvl = l.level === "warn" ? "warn" : l.level === "error" ? "bad" : null;
+    if (/定位质量 .*→ (degraded|coarse|lost)/.test(m)) { qualityDrops++; if (/→ lost/.test(m)) lost++; lvl = lvl || "info"; }
+    const c = m.match(/可能变了的地方 (\d+) 处/); if (c) changed = +c[1];
+    if (/定位成功|视觉认出|复核结束|跳|挑战|换解|撞墙|墙|丢失|重新搜索|冷启动|首锁/.test(m) || lvl) events.push({ t: l.t, level: lvl || "info", text: `[${l.cat || ""}] ${m}`, log: true });
+  }
+  M.qualityDrops = qualityDrops; M.changedSpots = changed;
+
+  // ---- 初步推测：按严重程度排 ----
+  const F = (level, conf, title, detail) => findings.push({ level, conf, title, detail });
+  const hasTruth = review.length >= 5;
+  if (!lock) F("bad", "高", "全程没给出位置", `冷启动一直在找（${M.durS.toFixed(0)} s，${M.steps} 步）。` + (M.bOverShare > 0.1 ? `现场磁场 ${(M.bOverShare * 100).toFixed(0)}% 时间超出地图范围，匹配不上。` : "可能走的地方地图覆盖不够，或磁场特征太平。"));
+  if (M.lockErrM != null && M.lockErrM > RULES.lockBadM) {
+    const why = [];
+    if (M.lockSteps != null && M.lockSteps < 10) why.push(`只走了 ${M.lockSteps} 步就锁定，证据不够`);
+    if (M.headingFlipShare != null && M.headingFlipShare > 0.3) why.push(`蓝点走向和真实走向相反的时段占 ${(M.headingFlipShare * 100).toFixed(0)}%，像是朝向翻了 180°`);
+    if (M.bOverFirstS != null && M.lockS != null && M.bOverFirstS <= M.lockS + 5) why.push(`首锁前后出现了地图里没有的强磁场（现场最高 ${M.bMax.toFixed(0)} µT，地图最高 ${M.mapBMax.toFixed(0)} µT）`);
+    F("bad", M.lockErrExtrap ? "中" : "高", `首锁锁错了：离真值 ${M.lockErrM.toFixed(1)} m`,
+      (why.length ? "可能原因：" + why.join("；") + "。" : "首锁时有几处地方磁场都对得上，选错了一处。") + (M.lockErrExtrap ? "（首锁时视觉还没认出房间，真值是用 ARKit 轨迹往前接出来的。）" : ""));
+  } else if (M.lockErrM != null) F("ok", M.lockErrExtrap ? "中" : "高", `首锁位置对：离真值 ${M.lockErrM.toFixed(1)} m`, `${M.lockS.toFixed(1)} s、${M.lockSteps ?? "?"} 步锁定。`);
+  if (jumps.length) {
+    const big = jumps.reduce((a, b) => (b.d > a.d ? b : a));
+    const worse = jumps.filter((j) => j.errAfter != null && j.errAfter > j.errBefore + 1).length;
+    const better = jumps.filter((j) => j.errAfter != null && j.errAfter + 1 < j.errBefore).length;
+    const allFix = better === jumps.length;
+    F(allFix ? "warn" : "bad", "高", `蓝点跳了 ${jumps.length} 次，最大 ${big.d.toFixed(1)} m（${rel(big.t).toFixed(1)} s）` + (allFix ? "，都是纠正" : ""),
+      "同一时刻计步只走了 " + big.walked.toFixed(1) + " m，是定位换了一个解，不是人走过去的。" +
+      (big.reason ? `App 记的原因：${JUMP_REASON[big.reason] || big.reason}。` : "") +
+      (jumps.some((j) => j.reason === "challenger_relocation") && !(M.lockErrM <= RULES.lockBadM) ? "挑战者接管通常说明之前锁定的位置是错的。" : "") +
+      (worse || better ? ` 对照真值：${better} 次跳对了（纠正），${worse} 次跳错了。` : " 没有同期真值，判断不了跳前跳后哪个对。"));
+  }
+  if (wallCross) F("warn", "高", `蓝点穿墙 ${wallCross} 次`, "相邻两次显示的连线穿过了地图上的墙，多半是跳变或墙数据有缺口。");
+  if (stuck.length) {
+    const wall = stuck.filter((s) => s.nearWall != null && s.nearWall < 1).length;
+    const longest = stuck.reduce((a, b) => (b.steps > a.steps ? b : a));
+    F("warn", "中", `走着走着蓝点不动 ${stuck.length} 段（最长 ${longest.steps} 步，${rel(longest.t0).toFixed(1)} s 起）`,
+      (wall ? `${wall} 段贴着墙（1 m 内），像是粒子被墙挡住。` : "附近没有墙，可能是静止判定或滤波器不信计步。") +
+      (longest.err != null ? ` 最长那段结束时离真值 ${longest.err.toFixed(1)} m${longest.err > 2 ? "，估计位置和人多半在墙两边" : ""}。` : ""));
+  }
+  if (hasTruth && M.errP90M != null) {
+    const lvl = M.errP90M > RULES.errBadM ? "warn" : "ok";
+    F(lvl, "高", `误差中位 ${M.errMedM.toFixed(1)} m，P90 ${M.errP90M.toFixed(1)} m，2 m 内 ${(M.within2 * 100).toFixed(0)}%`,
+      (M.errLateM != null && M.errLateM > M.errEarlyM * 1.5 && M.errLateM > 1.5 ? `后半段误差（${M.errLateM.toFixed(1)} m）明显比前半段（${M.errEarlyM.toFixed(1)} m）大，越走越偏。` : M.errEarlyM != null && M.errEarlyM > M.errLateM * 1.5 && M.errEarlyM > 1.5 ? `前半段误差（${M.errEarlyM.toFixed(1)} m）大，后半段（${M.errLateM.toFixed(1)} m）纠正回来了。` : "前后半段误差差不多。") +
+      ` 目标：中位 ≤ 1.5 m、P90 ≤ 3 m。`);
+    findings[findings.length - 1].accuracy = true;
+  }
+  if (M.headingFlipShare != null && M.headingFlipShare > 0.3 && !(M.lockErrM > RULES.lockBadM)) F("warn", "中", `走向反了：${(M.headingFlipShare * 100).toFixed(0)}% 的 3 秒窗口蓝点和人走的方向相反`, "陀螺相对航向的初始朝向搜错了 180°。");
+  if (M.stepScale != null && Math.abs(M.stepScale - 1) > 0.15) F("warn", "中", `步长${M.stepScale < 1 ? "偏短" : "偏长"} ${Math.abs(M.stepScale - 1) * 100 | 0}%`, `计步路径长是真实路径的 ${(M.stepScale * 100).toFixed(0)}%。`);
+  if (M.bOverShare > 0.05) F("warn", "中", `现场磁场超出地图范围：最高 ${M.bMax.toFixed(0)} µT，地图最高 ${M.mapBMax.toFixed(0)} µT`, `${(M.bOverShare * 100).toFixed(0)}% 的时间 |B| 比地图里任何格子都大 ${RULES.fieldMarginUT} µT 以上，那一带要么没采过、要么有新的铁磁物体（或手机带了磁性配件）。`);
+  if (M.fieldResUT != null && M.fieldResUT > 6) F("warn", "低", `真值位置上现场 |B| 和地图差 ${M.fieldResUT.toFixed(1)} µT（中位）`, "地图在走过的地方不太可信，或手机偏置没学好。");
+  if (changed != null && changed > 30) F("info", "低", `App 报「可能变了的地方 ${changed} 处」`, "磁场持续对不上地图的格子很多；地图那一带该补采或重采。");
+  if (!hasTruth && lock && M.lockSteps != null && M.lockSteps < 8)
+    F("warn", "低", `首锁只用了 ${M.lockSteps} 步（${M.lockS.toFixed(1)} s），没有真值核对`,
+      "步数这么少时办公室里常有几处磁场都对得上，锁错的风险高。" + (M.bOverFirstS != null && M.bOverFirstS <= M.lockS + 5 ? ` 而且首锁前后就出现了地图里没有的强磁场（${M.bMax.toFixed(0)} µT）。` : ""));
+  if (!hasTruth) F("info", "高", "这次没有视觉真值", M.camera ? "摄像头开着但视觉一直没认出房间（手机放口袋或没对着房间），误差只能靠跳变 / 卡墙推测。" : "摄像头关着；想要真值就用「视觉复核」竖着拿手机走。");
+  if (!findings.some((f) => f.level === "bad" || f.level === "warn")) F("ok", "中", "没看到明显问题", "没有跳变、卡墙、锁错。");
+
+  // 排序：问题 > 有真值时的精度结论 > 注意 > 正常 > 说明
+  const rank = (f) => f.level === "bad" ? 0 : f.accuracy ? 1 : { warn: 2, ok: 3, info: 4 }[f.level];
+  findings.sort((a, b) => rank(a) - rank(b));
+  events.sort((a, b) => a.t - b.t);
+  return { meta, t0, M, findings, events, ui, truth, review, jumps, stuck, track, pdrFit, map, errs, arkit: at };
+}
+function distSeg(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y, L = dx * dx + dy * dy;
+  const t = L ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / L)) : 0;
+  return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+}
+// ==== 分析 END
+
+// ---- 页面 ----
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// App 里点「看分析报告」会把口令放在 #token=…（不发给服务器），存下来后从地址栏去掉
+(function takeHashToken() {
+  const m = location.hash.match(/token=([^&]+)/);
+  if (m) { try { localStorage.setItem("hpassToken", decodeURIComponent(m[1])); } catch (_) {} history.replaceState(null, "", location.pathname + location.search); }
+})();
+const token = () => { try { return localStorage.getItem("hpassToken") || ""; } catch (_) { return ""; } };
+const api = (p) => fetch(p, { headers: { authorization: "Bearer " + token() } });
+const cache = {};
+
+async function loadList() {
+  $("status").textContent = "载入会话列表…";
+  const r = await api("/api/sessions");
+  if (r.status === 401) { $("loginBar").hidden = false; $("status").textContent = "输入后台口令（和看板同一个）"; return; }
+  $("loginBar").hidden = true;
+  const all = (await r.json()).filter((o) => /\/mag_\d{8}_\d{6}/.test(o.key) && !o.archived);
+  const want = new URLSearchParams(location.search).get("s");
+  $("pick").innerHTML = all.slice(0, 60).map((o) => {
+    const n = o.key.slice("sessions/".length).replace(/\.zip$/, "");
+    return `<option value="${esc(n)}">${esc(n.replace(/^mag_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d).*/, "$2-$3 $4:$5:$6"))} · ${(o.size / 1024).toFixed(0)} KB</option>`;
+  }).join("");
+  if (want && all.some((o) => o.key.includes(want))) $("pick").value = all.find((o) => o.key.includes(want)).key.slice(9).replace(/\.zip$/, "");
+  if (!all.length) { $("status").textContent = "还没有实时定位会话（mag_…）。"; return; }
+  await show($("pick").value);
+}
+$("pick").onchange = () => { history.replaceState(null, "", "?s=" + encodeURIComponent($("pick").value)); show($("pick").value); };
+$("reload").onclick = loadList;
+$("login").onclick = () => { try { localStorage.setItem("hpassToken", $("token").value.trim()); } catch (_) {} loadList(); };
+
+async function getJSON(p) { const r = await api(p); return r.ok ? r.json() : null; }
+async function show(name) {
+  $("out").innerHTML = ""; $("status").textContent = "下载会话 " + name + " …";
+  try {
+    const r = await api("/api/sessions/" + encodeURIComponent(name) + ".zip");
+    if (!r.ok) throw new Error("下载失败 HTTP " + r.status);
+    const files = await unzip(await r.arrayBuffer());
+    const txt = (f) => (files[f] ? new TextDecoder().decode(files[f]) : "");
+    const meta = files["meta.json"] ? JSON.parse(txt("meta.json")) : {};
+    $("status").textContent = "取地图和日志…";
+    const mapId = meta.map_id;
+    const [mapJ, field, logs] = await Promise.all([
+      mapId ? (cache["m" + mapId] ??= getJSON("/api/maps/" + encodeURIComponent(mapId))) : null,
+      mapId ? (cache["f" + mapId] ??= api("/api/packages/" + encodeURIComponent(mapId)).then((x) => (x.ok ? x.arrayBuffer().then(parsePackageField) : null)).catch(() => null)) : null,
+      loadLogs(meta),
+    ]);
+    const S = { meta, track: parseCSV(txt("track.csv")), ui: parseCSV(txt("ui.csv")), review: parseCSV(txt("review.csv")),
+                arkit: parseCSV(txt("arkit_pose.csv")), map: mapJ, field, logs };
+    render(name, analyze(S));
+    $("status").textContent = "";
+  } catch (e) { $("status").innerHTML = `<span class="err">${esc(e.message || e)}</span>`; }
+}
+async function loadLogs(meta) {
+  if (!meta.start_ms) return [];
+  const days = new Set([new Date(meta.start_ms).toISOString().slice(0, 10), new Date(meta.end_ms || meta.start_ms).toISOString().slice(0, 10)]);
+  const out = [];
+  for (const d of days) {
+    const list = await getJSON("/api/logs?day=" + d) || [];
+    // 分块按上传时间命名：只取会话期间（前后各留一点）的
+    const keep = list.filter((o) => { const u = Date.parse(o.uploaded); return u >= meta.start_ms - 60000 && u <= (meta.end_ms || meta.start_ms) + 90000; });
+    const texts = await Promise.all(keep.map((o) => api("/api/logs/" + o.key.slice(5)).then((r) => (r.ok ? r.text() : ""))));
+    for (const t of texts) for (const line of t.split("\n")) { try { if (line) out.push(JSON.parse(line)); } catch (_) {} }
+  }
+  return out;
+}
+
+const fmtS = (t, t0) => "+" + ((t - t0) / 1000).toFixed(1) + " s";
+function render(name, R) {
+  const { M, findings, t0 } = R;
+  const head = findings[0];
+  const lvl = head.level === "info" ? "" : head.level;
+  const kpis = [
+    ["版本", M.app || "?"], ["时长", M.durS.toFixed(0) + " s"], ["步数", M.steps],
+    ["首锁", M.lockS != null ? `${M.lockS.toFixed(1)} s · ${M.lockSteps ?? "?"} 步` : "没锁", M.lockS == null ? "bad" : ""],
+    ["首锁误差", M.lockErrM != null ? M.lockErrM.toFixed(1) + " m" + (M.lockErrExtrap ? "*" : "") : M.truth !== "无" ? "—（真值晚于首锁）" : "—", M.lockErrM == null ? "" : M.lockErrM > 3 ? "bad" : "ok"],
+    ["误差中位 / P90", M.errMedM != null ? `${M.errMedM.toFixed(1)} / ${M.errP90M.toFixed(1)} m` : "—", M.errP90M == null ? "" : M.errP90M > 3 ? "warn" : "ok"],
+    ["2 m 内", M.within2 != null ? (M.within2 * 100).toFixed(0) + "%" : "—"],
+    ["跳变", M.jumps + (M.jumps ? `（最大 ${M.maxJumpM.toFixed(1)} m）` : ""), M.jumps ? "bad" : "ok"],
+    ["卡住 / 穿墙", `${M.stuck} / ${M.wallCross}`, M.stuck || M.wallCross ? "warn" : "ok"],
+    ["质量掉档", M.qualityDrops],
+    ["蓝点路程 / 计步路程", `${M.fusedLenM.toFixed(0)} / ${M.pdrLenM.toFixed(0)} m`],
+    ["现场 |B| 最高 / 地图最高", M.bMax != null ? `${M.bMax.toFixed(0)} / ${M.mapBMax != null ? M.mapBMax.toFixed(0) : "?"} µT` : "—", M.bOverShare > 0.05 ? "warn" : ""],
+  ];
+  if (M.stepScale != null) kpis.push(["步长比例（计步 / 真实）", (M.stepScale * 100).toFixed(0) + "%", Math.abs(M.stepScale - 1) > 0.15 ? "warn" : "ok"]);
+  kpis.push(["摄像头 / 视觉修正", `${M.camera ? "开" : "关"} / ${M.visualFixes}`], ["真值", M.truth]);
+  $("out").innerHTML = `
+    <div class="sub">${esc(name)} · ${new Date(t0).toLocaleString("zh-CN")} · 地图 ${esc((R.map && R.map.name) || M.mapId)}</div>
+    <div class="verdict ${lvl}"><div>初步推测</div><b>${esc(head.title)}</b><div class="sub" style="color:#374151">${esc(head.detail)}</div>${(() => { const n = findings.filter((f) => f !== head && (f.level === "bad" || f.level === "warn")).length; return n ? `<div class="sub" style="margin-top:4px">另有 ${n} 条要注意，见下面。</div>` : ""; })()}</div>
+    <h2>发现</h2>
+    ${findings.map((f) => `<div class="finding"><div class="t"><span class="badge ${f.level}">${{ bad: "问题", warn: "注意", ok: "正常", info: "说明" }[f.level]}</span>${esc(f.title)}<span class="conf">把握 ${f.conf}</span></div><div class="d">${esc(f.detail)}</div></div>`).join("")}
+    <h2>关键数字</h2>
+    <div class="grid">${kpis.map(([k, v, c]) => `<div class="kpi ${c || ""}"><div class="v">${esc(v)}</div><div class="k">${esc(k)}</div></div>`).join("")}</div>
+    ${M.lockErrExtrap ? '<div class="sub">* 首锁时视觉还没认出房间，真值是用 ARKit 轨迹往前接出来的。</div>' : ""}
+    ${M.appReview ? `<div class="sub">App 自己算的复核：误差中位 ${M.appReview.err_median_m} m，P90 ${M.appReview.err_p90_m} m，${M.appReview.truth_samples} 个样本。</div>` : ""}
+    <h2>轨迹</h2>
+    ${mapSVG(R)}
+    <div class="legend"><span><i style="background:#16a34a"></i>真值（视觉）</span><span><i style="background:#86efac"></i>真值（ARKit 往前接）</span><span><i style="background:#2563eb"></i>蓝点</span><span><i style="background:#f59e0b"></i>计步形状（对齐后）</span><span>★ 首锁</span><span style="color:#dc2626">✕ 跳变</span><span style="color:#b45309">● 卡住</span></div>
+    <h2>误差随时间</h2>
+    ${timeSVG(R)}
+    <div class="legend"><span><i style="background:#2563eb"></i>离真值（m）</span><span><i style="background:#cbd5e1"></i>App 报的不确定度（m）</span><span><i style="background:#dc2626"></i>跳变</span></div>
+    <h2>时间线</h2>
+    <table>${R.events.map((e) => `<tr class="${e.level}"><td class="tm">${fmtS(e.t, t0)}</td><td>${esc(e.text)}</td></tr>`).join("") || '<tr><td>没有事件</td></tr>'}</table>
+    <div class="foot"><a href="/api/sessions/${encodeURIComponent(name)}.zip" id="dl">下载会话 zip</a></div>`;
+  $("dl").onclick = async (ev) => { ev.preventDefault(); const r = await api(ev.target.getAttribute("href")); const u = URL.createObjectURL(await r.blob()); const a = document.createElement("a"); a.href = u; a.download = name + ".zip"; a.click(); URL.revokeObjectURL(u); };
+}
+function mapSVG(R) {
+  const pts = [...R.ui, ...R.truth];
+  if (!pts.length) return '<div class="sub">没有位置数据。</div>';
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const grow = (p) => { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y); };
+  pts.forEach(grow);
+  if (R.map) for (const poly of R.map.floor) poly.forEach(grow);
+  const pad = 80; x0 -= pad; y0 -= pad; x1 += pad; y1 += pad;
+  const W = x1 - x0, H = y1 - y0, sw = Math.max(W, H) / 300;
+  const path = (a) => a.map((p, i) => `${i ? "L" : "M"}${(p.x - x0).toFixed(0)},${(p.y - y0).toFixed(0)}`).join("");
+  let s = `<svg viewBox="0 0 ${W.toFixed(0)} ${H.toFixed(0)}" style="max-height:70vh;border:1px solid #e5e7eb;border-radius:10px">`;
+  if (R.map) {
+    for (const poly of R.map.floor) s += `<path d="${path(poly)}Z" fill="#f1f5f9"/>`;
+    for (const u of R.map.units) if (u.poly.length) { const c = u.poly.reduce((a, p) => ({ x: a.x + p.x / u.poly.length, y: a.y + p.y / u.poly.length }), { x: 0, y: 0 }); s += `<text x="${(c.x - x0).toFixed(0)}" y="${(c.y - y0).toFixed(0)}" font-size="${sw * 11}" fill="#94a3b8" text-anchor="middle">${esc(u.id)}</text>`; }
+    for (const w of R.map.walls) s += `<path d="${path([w.a, w.b])}" stroke="#374151" stroke-width="${sw * 2.2}" stroke-linecap="round"/>`;
+    for (const w of R.map.doors) s += `<path d="${path([w.a, w.b])}" stroke="#d6a35c" stroke-width="${sw * 2.2}"/>`;
+  }
+  const tv = R.truth.filter((p) => !p.extrapolated), te = R.truth.filter((p) => p.extrapolated);
+  if (te.length) s += `<path d="${path(te)}" fill="none" stroke="#86efac" stroke-width="${sw * 2}"/>`;
+  if (tv.length) s += `<path d="${path(tv)}" fill="none" stroke="#16a34a" stroke-width="${sw * 2}"/>`;
+  if (R.pdrFit) {
+    const pp = R.track.filter((r) => r.pdr_x != null && r.t >= (R.ui[0] ? R.ui[0].t : 0)).map((r) => R.pdrFit.f({ x: r.pdr_x, y: r.pdr_y }));
+    if (pp.length) s += `<path d="${path(pp)}" fill="none" stroke="#f59e0b" stroke-width="${sw * 1.5}" stroke-dasharray="${sw * 5} ${sw * 4}"/>`;
+  }
+  if (R.ui.length) s += `<path d="${path(R.ui)}" fill="none" stroke="#2563eb" stroke-width="${sw * 2}" stroke-linejoin="round"/>`;
+  for (const j of R.jumps) { const p = j.to; s += `<path d="${path([j.from, j.to])}" stroke="#dc2626" stroke-width="${sw * 2}" stroke-dasharray="${sw * 3} ${sw * 3}"/><text x="${(p.x - x0).toFixed(0)}" y="${(p.y - y0).toFixed(0)}" font-size="${sw * 16}" fill="#dc2626" text-anchor="middle" dominant-baseline="central">✕</text>`; }
+  for (const st of R.stuck) s += `<circle cx="${(st.at.x - x0).toFixed(0)}" cy="${(st.at.y - y0).toFixed(0)}" r="${sw * 6}" fill="#b45309" opacity=".8"/>`;
+  if (R.ui[0]) { const p = R.ui[0]; s += `<text x="${(p.x - x0).toFixed(0)}" y="${(p.y - y0).toFixed(0)}" font-size="${sw * 20}" fill="#2563eb" text-anchor="middle" dominant-baseline="central">★</text>`; }
+  if (R.truth[0]) { const p = R.truth[0]; s += `<circle cx="${(p.x - x0).toFixed(0)}" cy="${(p.y - y0).toFixed(0)}" r="${sw * 4}" fill="#16a34a"/>`; }
+  return s + "</svg>";
+}
+function timeSVG(R) {
+  const { t0 } = R, W = 700, H = 260, L = 34, B = 22;
+  const T1 = Math.max(R.M.durS, 1);
+  const unc = R.ui.filter((p) => p.unc != null).map((p) => ({ s: (p.t - t0) / 1000, v: p.unc / 100 }));
+  const err = R.errs.map((e) => ({ s: (e.t - t0) / 1000, v: e.e, ex: e.extrap }));
+  const vmax = Math.min(15, Math.max(3, ...err.map((e) => e.v), ...unc.map((u) => Math.min(u.v, 15))));
+  const X = (s) => L + (W - L - 6) * s / T1, Y = (v) => (H - B) - (H - B - 6) * Math.min(v, vmax) / vmax;
+  const line = (a) => a.map((p, i) => `${i ? "L" : "M"}${X(p.s).toFixed(1)},${Y(p.v).toFixed(1)}`).join("");
+  let s = `<svg viewBox="0 0 ${W} ${H}">`;
+  for (let v = 0; v <= vmax; v += vmax > 8 ? 5 : 1) s += `<line x1="${L}" x2="${W - 6}" y1="${Y(v)}" y2="${Y(v)}" stroke="#eef2f7"/><text x="${L - 4}" y="${Y(v) + 4}" font-size="11" fill="#6b7280" text-anchor="end">${v}</text>`;
+  for (let t = 0; t <= T1; t += T1 > 120 ? 30 : 10) s += `<text x="${X(t)}" y="${H - 6}" font-size="11" fill="#6b7280" text-anchor="middle">${t}s</text>`;
+  s += `<line x1="${L}" x2="${W - 6}" y1="${Y(3)}" y2="${Y(3)}" stroke="#fca5a5" stroke-dasharray="4 3"/>`;
+  if (unc.length) s += `<path d="${line(unc)}" fill="none" stroke="#cbd5e1" stroke-width="2"/>`;
+  if (err.length) s += `<path d="${line(err)}" fill="none" stroke="#2563eb" stroke-width="2"/>`;
+  if (R.M.lockS != null) s += `<line x1="${X(R.M.lockS)}" x2="${X(R.M.lockS)}" y1="6" y2="${H - B}" stroke="#2563eb" stroke-dasharray="2 3"/><text x="${X(R.M.lockS) + 3}" y="16" font-size="11" fill="#2563eb">首锁</text>`;
+  if (R.review.length) { const s0 = (R.review[0].t - t0) / 1000; s += `<line x1="${X(s0)}" x2="${X(s0)}" y1="6" y2="${H - B}" stroke="#16a34a" stroke-dasharray="2 3"/><text x="${X(s0) + 3}" y="30" font-size="11" fill="#16a34a">视觉认出</text>`; }
+  for (const j of R.jumps) s += `<line x1="${X((j.t - t0) / 1000)}" x2="${X((j.t - t0) / 1000)}" y1="6" y2="${H - B}" stroke="#dc2626"/>`;
+  if (!err.length) s += `<text x="${W / 2}" y="${H / 2}" font-size="13" fill="#9ca3af" text-anchor="middle">没有真值，只画不确定度</text>`;
+  return s + "</svg>";
+}
+if (typeof document !== "undefined" && document.getElementById("pick")) loadList();
+</script>
+</body>
+</html>

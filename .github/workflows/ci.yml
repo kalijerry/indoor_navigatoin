@@ -173,6 +173,8 @@ jobs:
           node --check /tmp/index.mjs
           python3 -c "import re;s=open('src/dashboard.html').read();open('/tmp/dash.js','w').write(re.search(r'<script>(.*)</script>',s,re.S).group(1))"
           node --check /tmp/dash.js
+          python3 -c "import re;s=open('src/report.html').read();open('/tmp/report.js','w').write(re.search(r'<script>(.*)</script>',s,re.S).group(1))"
+          node --check /tmp/report.js
       - name: Test route-vector diagnostics
         working-directory: server/telemetry
-        run: node --test test/routes-vector.test.mjs test/read-token.test.mjs
+        run: node --test test/routes-vector.test.mjs test/read-token.test.mjs test/report.test.mjs

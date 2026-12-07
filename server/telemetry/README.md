@@ -43,6 +43,8 @@ Repository access 只选本仓库，Permissions → Actions 选 Read and write�
   - 「设备」：所有记得的设备和最后上线时间；「删除记录」只删看板记住的设备信息和最后位置，R2 里的日志、会话不动，设备再连上会重新出现。
   - 「评估」：评估报告和定位实验室趋势。
   - 建图路线页 `/routes` 从后台进。
+  - 实测分析报告 `/report`（白底、手机优先）：默认打开最新一次实时定位会话（mag_…），在浏览器里解析会话 zip + 地图 + 地图包磁场 + 当时的日志，
+    给出首锁 / 跳变 / 卡墙 / 穿墙 / 走向 / 步长 / 磁场范围等规则推测；有 review.csv 时用 ARKit 轨迹把视觉真值往前接到首锁。App 导航页（连着后台时）和视觉复核页有入口，口令放在 `#token=`。
 
 「下载」只放签名（Ad Hoc）安装包：GitHub Actions 的「iOS Ad Hoc (signed)」跑完自动传上来，用 iPhone 的 Safari 打开看板点「安装到 iPhone」即可（手机要先在开发者网站登记）。未签名包后台不收，只在 CI 运行的 Artifacts 里（见 `docs/sideload.md`）。
 
@@ -82,6 +84,7 @@ npx wrangler dev        # http://localhost:8787
 | GET | `/api/logs?day=YYYY-MM-DD`、`/api/logs/<key>` | 日志分块（NDJSON，每 200 条或 30 秒一块） |
 | POST | `/api/rebuild` | 触发云端建图（map-build.yml），JSON `{"map_id": "...", "force": true}`，map_id 省略 = 全部；要 Worker secret `GH_TOKEN` |
 | PUT/GET | `/api/config/exclude` | 云端建图不用的会话名（JSON 数组），cloud_build.py 每次合并进 EXCLUDE |
+| GET | `/report` | 实测分析报告（手机看，?s=<会话名> 指定会话，不填 = 最新一次） |
 | GET | `/routes` | 建图路线页：每遍采集按拐弯切成段，拖动 / 旋转 / 删除，按磁场一致性着色（见 docs/survey-route-consistency.md） |
 | PUT/GET | `/api/segments/<地图>` | 云端建图导出的路线分段和着色（cloud_build.py 传，路线页读） |
 | PUT/GET | `/api/config/segments/<地图>` | 路线页手动改过的段 `{"edits":[{session,t0Ms,t1Ms,dx,dy,rotDeg,pivotX,pivotY,deleted}]}`，cloud_build.py 传给 hpass-build `--edits` |
