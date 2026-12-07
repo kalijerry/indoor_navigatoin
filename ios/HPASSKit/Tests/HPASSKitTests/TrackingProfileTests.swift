@@ -447,19 +447,27 @@ final class TrackingProfileTests: XCTestCase {
         duel.record(gain: -1, comparable: true)
         duel.record(gain: 12, comparable: true)
         duel.record(gain: 0, comparable: true)
-        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: false))
+        XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: false)) // a single positive window is not enough
         XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true))
         // 换个更大的最优窗口；原来的正证据仍算，负证据也仍算。
         duel.record(gain: -7, comparable: true)
         duel.record(gain: 15, comparable: true)
         XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true)) // 12 - 8 < ln 100
         duel.record(gain: 1, comparable: true)
-        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: true))
+        XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true)) // only two consecutive wins
         XCTAssertEqual(duel.updates, 6)
+        duel.record(gain: 4, comparable: true)
+        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: true))
         // 不可比的窗口打断对决；不能用上轮累积的优势确认后面这一次强读数。
         XCTAssertFalse(duel.record(gain: 20, comparable: false))
         XCTAssertEqual(duel.updates, 0)
         duel.record(gain: 12, comparable: true)
+        XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true))
+
+        // A positive streak must not erase contrary evidence from the C1 duel.
+        duel = MagneticLocalizer.ChallengerDuel()
+        for gain in [-4.0, 8, 3, 3] { duel.record(gain: gain, comparable: true) }
+        XCTAssertTrue(duel.supportsRelocation(threshold: threshold, corroborate: false))
         XCTAssertFalse(duel.supportsRelocation(threshold: threshold, corroborate: true))
     }
 
