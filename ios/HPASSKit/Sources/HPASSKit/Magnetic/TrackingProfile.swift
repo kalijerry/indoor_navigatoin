@@ -244,6 +244,10 @@ public extension MagneticConfig {
             // PDR 冷启动从全图搜索到首锁后都用同一套 C1 似然，主滤波器与后台挑战者的证据可直接比较。
             c.correlatedLikelihood = visualOdometry ? nil : .exploratory
             c.sustainedClusterEvidence = true
+            // 首锁要「只有这一处对得上」且读数不用靠很大的整体偏移才对上（2026-12-07 办公室实测锁错起点；
+            // 办公室留一法：错锁 10/15/20 m 1/2/3 → 0/0/0，首次定位中位 8.2 → 9.3 m）
+            c.coldLockAlternativeRatio = visualOdometry ? 0 : SmallMapColdStart.lockAlternativeRatio
+            c.coldLockMaxBiasUT = visualOdometry ? 0 : SmallMapColdStart.lockMaxBiasUT
             c.coldStartParticleCount = SmallMapColdStart.particleCount
             c.coldChallenger = true
             c.corroborateC1Challenger = !visualOdometry
@@ -280,6 +284,12 @@ public enum SmallMapColdStart {
     public static let particleCount = 24000
     /// 挑战者搜索时的粒子数（常规冷启动的数目：挑战者一直在后台跑，算力按常规冷启动给）
     public static let challengerParticleCount = MagneticConfig().coldStartParticleCount
+    /// 首锁唯一性：簇内权重 ÷ 3 m 外全部权重（`MagneticConfig.coldLockAlternativeRatio`）。
+    /// 办公室留一法扫过 20 / 30 / 50 / 100：20 起错锁就清零，再高只是更晚定到。
+    public static let lockAlternativeRatio: Double = 20
+    /// 首锁残差：簇里估出的整体偏移上限（µT，`MagneticConfig.coldLockMaxBiasUT`）。偏移先验 σ 12 µT；
+    /// 8 / 12 µT 让 10 m 内能定到的少了三成，16 µT 不明显少。
+    public static let lockMaxBiasUT: Double = 16
 }
 
 /// Wi-Fi 冷启动（只有 Android 能扫 Wi-Fi；评估 `--wifi`，场景 public/pdr/cold-wifi）：

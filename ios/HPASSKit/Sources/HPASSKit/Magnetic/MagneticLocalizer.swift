@@ -259,6 +259,14 @@ public struct MagneticConfig {
     public var coldModeSeparationCm: Double = 500
     /// 冷启动时要连续几次更新都满足收敛条件（原有行为 3 次）。
     public var coldMinStreak: Int = 3
+    /// 首锁唯一性（冷启动 / 丢了重找、还没定到时）：簇半径内的粒子权重 ÷ 离簇中心 `coldLockAlternativeSeparationCm`
+    /// 以外的全部粒子权重，至少这么大才算「只有这一处对得上」。0 = 不看。
+    /// 和 `coldModeRatio` 的区别：那个只比远处最重的一个簇，这个把 3 m 外所有地方加起来比（几处各占一点也算没定下来）。
+    public var coldLockAlternativeRatio: Double = 0
+    public var coldLockAlternativeSeparationCm: Double = 300
+    /// 首锁残差（只在相关残差似然 `correlatedLikelihood` 下有）：簇里粒子估出的整体偏移（垂直、水平分量，µT）
+    /// 超过这么多就不锁——读数在这里要靠很大的整体偏移才对得上，说明哪儿都对不上（地图里没有的强磁点、没采过的地方）。0 = 不看。
+    public var coldLockMaxBiasUT: Double = 0
     /// 有效粒子数 / 总粒子数至少这么大才允许定到（粒子太少撑着的「峰」不可信）。0 = 不看。
     public var coldMinEffectiveRatio: Double = 0
     /// 收敛门起作用时地磁似然用的温度（0 = 同 `likelihoodTemperature`）。
@@ -2752,8 +2760,9 @@ public final class MagneticLocalizer {
         lastCenter = e.position
         motionSinceUpdate = .zero
         let unc = e.clusterUncertaintyCm ?? e.uncertaintyCm
-        let good = unc <= config.convergedUncertaintyCm && e.confidence >= config.convergedConfidence
+        var good = unc <= config.convergedUncertaintyCm && e.confidence >= config.convergedConfidence
             && !convergenceBlocked
+        if good && coldStart && !hasConverged && !coldLockFitPasses(at: e.position) { good = false }
         if !hasConverged {
             if magOnlyColdStartSuppressed { convergedStreak = 0; coldEvidence = ClusterEvidence(); return }
             if usesSequenceHandoff, let distance = sequenceHandoffAtCm,
@@ -2823,6 +2832,41 @@ public final class MagneticLocalizer {
             if d2 > outside * outside { alternatives += w }
         }
         return winner > 0 && winner >= 1.5 * alternatives
+    }
+
+    /// 首锁前的唯一性 + 残差检查（`coldLockAlternativeRatio` / `coldLockMaxBiasUT`）。2026-12-07 办公室实测：
+    /// 走 3～5 m 就锁，另外几处同样对得上（或者读数比地图里任何地方都强）也锁了，起点整体偏几米。
+    func coldLockFitPasses(at center: Point2) -> Bool {
+        let ratioGate = config.coldLockAlternativeRatio > 0
+        let biasGate = config.coldLockMaxBiasUT > 0 && residuals.count == xs.count
+        guard ratioGate || biasGate else { return true }
+        let s = coldLockSupport(at: center)
+        if ratioGate && !(s.winner > 0 && s.winner >= config.coldLockAlternativeRatio * s.alternatives) { return false }
+        if biasGate {
+            let limit = config.coldLockMaxBiasUT
+            if !(abs(s.biasVertical) <= limit && abs(s.biasHorizontal) <= limit) { return false }
+        }
+        return true
+    }
+
+    /// 簇半径内的权重、`coldLockAlternativeSeparationCm` 以外的权重，以及簇内按权重平均的整体偏移估计（没有相关残差时为 0）
+    func coldLockSupport(at center: Point2) -> (winner: Double, alternatives: Double, biasVertical: Double, biasHorizontal: Double) {
+        guard let mx = logw.max(), mx.isFinite else { return (0, 0, 0, 0) }
+        let radius = config.clusterRadiusCm
+        let far = config.coldLockAlternativeSeparationCm
+        let hasResiduals = residuals.count == xs.count
+        var winner = 0.0, alternatives = 0.0, sv = 0.0, sh = 0.0
+        for i in xs.indices {
+            let dx = xs[i] - center.x, dy = ys[i] - center.y
+            let d2 = dx * dx + dy * dy
+            let w = exp(logw[i] - mx)
+            if d2 <= radius * radius {
+                winner += w
+                if hasResiduals { sv += w * residuals[i].vertical.biasMean; sh += w * residuals[i].horizontal.biasMean }
+            }
+            if d2 > far * far { alternatives += w }
+        }
+        return (winner, alternatives, winner > 0 ? sv / winner : 0, winner > 0 ? sh / winner : 0)
     }
 
     /// 冷启动收敛门（只在 `coldStartGateActive` 时调用）：走够了路、粒子不是少数几个撑着、
