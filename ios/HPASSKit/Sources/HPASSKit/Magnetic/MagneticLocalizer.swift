@@ -145,6 +145,8 @@ public struct MagneticConfig {
     public var wallTangentMotion = false
     /// 小场地 PDR：迎面卡在墙角时，允许一次同侧、有前向净空的局部重锚。
     public var wallCornerRecovery = false
+    /// 发布点被墙挡在 A 房、粒子后验已经整体进了相邻的 B 房（经门 / 无墙分界）时，把发布点挪到 B 房的粒子中心。
+    public var roomFollowReanchor = false
     /// 持续迎面受阻、仅一侧能绕过墙端时，受阻粒子用后续 PDR 距离逐拍走向那条路线。
     public var wallCornerPassMotion = false
     /// Repeated head-on contact: test nearby pose/heading hypotheses without moving the report.
@@ -1427,6 +1429,7 @@ public final class MagneticLocalizer {
         }
         handOffCoastIfReady(hasFreshReading: freshFeature != nil)
         var e = estimate()
+        if roomFollowIfPosteriorLeft(dist: dist) { e = estimate() }
         if let w = activeWallMotionMap, coastDistanceCm == nil, !externalPriorApplied, dist > 0,
            updateReportedWallStall(w, position: e.position, dist: dist) {
             loseTrack()
@@ -2479,6 +2482,40 @@ public final class MagneticLocalizer {
         }
     }
 
+    private var roomFollowStreak = 0
+
+    /// 发布点所在房间几乎没有粒子了（≤ 15%），而相邻房间（有门或无墙分界相通）拿到 ≥ 80% 的权重，连续 2 次：
+    /// 说明人已经进了隔壁房间、发布点被墙扣在原地。只在相邻房间之间挪，不做全图重定位。
+    private func roomFollowIfPosteriorLeft(dist: Double) -> Bool {
+        guard config.roomFollowReanchor, hasConverged, dist > 0, coastDistanceCm == nil,
+              let w = activeWallMotionMap, let g = w.rooms, g.hasExplicitUnits,
+              let c = committed, let home = g.roomIndex(at: c) else { roomFollowStreak = 0; return false }
+        let m = roomMasses(in: g)
+        guard let top = m.indices.max(by: { m[$0] < m[$1] }), top != home, m[top] >= 0.8, m[home] <= 0.15,
+              g.neighbours(ofRoom: home).contains(top) else { roomFollowStreak = 0; return false }
+        roomFollowStreak += 1
+        guard roomFollowStreak >= 2 else { return false }
+        let mx = logw.max() ?? 0
+        var sw = 0.0, sx = 0.0, sy = 0.0
+        var best: (w: Double, p: Point2)?
+        for i in xs.indices {
+            let p = Point2(xs[i], ys[i])
+            guard g.roomIndex(at: p) == top else { continue }
+            let wt = exp(logw[i] - mx)
+            sw += wt; sx += wt * p.x; sy += wt * p.y
+            if w.isWalkable(p), best.map({ wt > $0.w }) ?? true { best = (wt, p) }
+        }
+        guard sw > 0 else { return false }
+        var target = Point2(sx / sw, sy / sw)
+        if !(w.isWalkable(target) && g.roomIndex(at: target) == top) {
+            guard let b = best else { return false }
+            target = b.p
+        }
+        roomFollowStreak = 0
+        reanchorAfterWallStall(at: target, reason: .wallStallSidestep)
+        return true
+    }
+
     private func reanchorAfterWallStall(at point: Point2, reason: MagneticPositionChange) {
         committed = point
         lastTrackedPosition = point
@@ -3036,6 +3073,7 @@ public final class MagneticLocalizer {
         c.wallStallRecovery = false
         c.wallTangentMotion = false
         c.wallCornerRecovery = false
+        c.roomFollowReanchor = false
         c.wallCornerPassMotion = false
         c.wallFlankProposals = false
         c.wallSupportedLaneMotion = false
