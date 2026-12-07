@@ -2966,18 +2966,35 @@ public final class MagneticLocalizer {
         private(set) var updates = 0
         private(set) var logRatio = 0.0
         private var bestGain = 0.0
+        /// 连续为正的窗口：至少要有多个一致的窗口支持，不能靠单个很有利的窗口接管
+        private var positiveWindows = 0
+        private var streakSum = 0.0, streakMax = 0.0
+        /// 上一次记录时的候选点和主滤波器走过的路程：另一个远峰不能继承已有的胜窗
+        var lastCandidate: Point2?
+        var lastPathCm = 0.0
 
         @discardableResult
         mutating func record(gain: Double, comparable: Bool) -> Bool {
             guard comparable, gain.isFinite else { self = Self(); return false }
             logRatio += gain
             bestGain = max(bestGain, gain)
+            if gain > 0 {
+                positiveWindows += 1
+                streakSum += gain
+                streakMax = max(streakMax, gain)
+            } else {
+                positiveWindows = 0
+                streakSum = 0
+                streakMax = 0
+            }
             updates += 1
             return true
         }
 
         func supportsRelocation(threshold: Double, corroborate: Bool) -> Bool {
-            return logRatio - (corroborate ? bestGain : 0) >= threshold
+            // 至少 3 个连续为正的窗口，并且去掉其中最好的一窗后仍过门限
+            return positiveWindows >= 3 && streakSum - streakMax >= threshold
+                && logRatio - (corroborate ? bestGain : 0) >= threshold
         }
     }
     private var duel = ChallengerDuel()
@@ -3083,10 +3100,21 @@ public final class MagneticLocalizer {
         }
         let corroborate = config.corroborateC1Challenger && config.correlatedLikelihood != nil
         let comparable = lastMappedWeight > 0 && ch.lastMappedWeight >= 0.5 && (!corroborate || mainWindowFresh)
+        // 远处另一个峰不能继承已有的胜窗（只有连续指向同一片区域的窗口才累计）
+        if let last = duel.lastCandidate, last.distance(to: candidate) > 100 + pathSinceResetCm - duel.lastPathCm {
+            duel = ChallengerDuel()
+        }
         guard duel.record(gain: ch.lastLogEvidence - lastLogEvidence, comparable: comparable) else { return }
+        duel.lastCandidate = candidate
+        duel.lastPathCm = pathSinceResetCm
         if duel.updates == 1 { challengerDuels += 1 }
         if duel.supportsRelocation(threshold: config.coldChallengerLogBayesFactor, corroborate: corroborate) && !stationaryFrozen {
-            guard hasRelocationCoverage(at: candidate) else { spawnChallenger(); return }
+            // 接管前检查：从上一个发布点到候选的线段必须是合法路径（不穿墙、不跨无门的房间）
+            guard hasRelocationCoverage(at: candidate),
+                  walkable?.wallMotionIsClear(from: lastTrackedPosition ?? candidate, to: candidate) ?? true else {
+                spawnChallenger()
+                return
+            }
             adopt(ch, candidate: candidate)
             challengerSwaps += 1
             spawnChallenger()
