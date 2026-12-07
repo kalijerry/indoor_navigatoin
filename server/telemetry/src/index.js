@@ -9,6 +9,7 @@
 // - GET  /api/devices            Hub 记得的全部设备；DELETE /api/devices/<名字> 删掉一台设备的记录（日志、会话不动）
 // - PUT  /api/maps/<id>          上传地图 JSON（看板画地图用）；GET /api/maps/<id>
 // - PUT  /api/reports/<名字>.json 上传评估报告（hpass-eval 的 --json）；GET /api/reports 列表
+// - GET  /report                 实测分析报告（白底、手机优先）：在浏览器里解析最新的实时定位会话，给出跳变 / 卡墙 / 首锁等初步推测
 // - GET  /routes                 建图路线分段编辑页（拖动 / 旋转 / 删除每段，按磁场一致性着色）
 // - GET|PUT /api/segments/<地图>  云端建图导出的路线分段（cloud_build.py 传）
 // - GET|PUT /api/config/segments/<地图>  看板上手动改过的段（cloud_build.py 读，传给 hpass-build --edits）
@@ -27,6 +28,7 @@ import { Hub } from "./hub.js";
 import DASHBOARD from "./dashboard.html";
 import ROUTES from "./routes.html";
 import ADMIN from "./admin.html";
+import REPORT from "./report.html";
 
 export { Hub };
 
@@ -146,6 +148,9 @@ export default {
     }
     if (path === "/admin" || path === "/admin.html") {
       return new Response(ADMIN, { headers: { "content-type": "text/html; charset=utf-8" } });
+    }
+    if (path === "/report" || path === "/report.html") {
+      return new Response(REPORT, { headers: { "content-type": "text/html; charset=utf-8" } });
     }
     if (path === "/routes" || path === "/routes.html") {
       return new Response(ROUTES, { headers: { "content-type": "text/html; charset=utf-8" } });

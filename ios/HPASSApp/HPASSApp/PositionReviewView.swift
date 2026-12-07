@@ -124,6 +124,9 @@ struct PositionReviewView: View {
                      ? "这次的 review.csv 和完整会话已上传后台（purpose = review），每日采集评估会按地图汇总。"
                      : "云端连接没打开，记录只存在本机（数据管理里能导出）。")
                     .font(.footnote).foregroundStyle(.secondary)
+                if session.lastUploaded, let u = Telemetry.shared.reportURL() {   // 不指定会话：上传要几秒，网页默认打开最新一次
+                    Link(destination: u) { Label("在手机上看这次的分析报告", systemImage: "doc.text.magnifyingglass") }
+                }
             }
         }
     }

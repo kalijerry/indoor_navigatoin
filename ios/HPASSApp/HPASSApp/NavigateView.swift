@@ -12,6 +12,7 @@ struct NavigateView: View {
     @ObservedObject private var store = MagMapStore.shared
     @ObservedObject private var storeData = StoreDataStore.shared
     @ObservedObject private var lib = MapLibrary.shared
+    @ObservedObject private var tel = Telemetry.shared
 
     @State private var follow = true
     @State private var floorIndex = 0
@@ -282,6 +283,12 @@ struct NavigateView: View {
             Button("为什么需要这些权限？") { showPermissions = true }
                 .font(.footnote.weight(.medium))
                 .frame(maxWidth: .infinity)
+            // 只有连着云端后台（测试机）才有：上次实测上传后，直接在手机上看分析报告
+            if tel.enabled, let s = tel.lastLiveSession, let u = tel.reportURL(session: s) {
+                Link(destination: u) { Label("看上次实测的分析报告", systemImage: "doc.text.magnifyingglass") }
+                    .font(.footnote.weight(.medium))
+                    .frame(maxWidth: .infinity)
+            }
         case .needFix:
             Text("你在哪里？").font(DS.Typography.title)
             Text(canAutoLocate ? "可以让 App 自动找你，也可以在地图上长按你所在的位置。"

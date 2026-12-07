@@ -17,6 +17,8 @@ final class Telemetry: ObservableObject {
     @Published private(set) var queued = 0
     @Published private(set) var sent = 0
     @Published private(set) var lastUpload: String?
+    /// 最近一次上传成功的实时定位会话（mag_…），「看分析报告」用
+    @Published private(set) var lastLiveSession: String?
     @Published var serverURL: String = UserDefaults.standard.string(forKey: "telemetryURL") ?? "" {
         didSet { UserDefaults.standard.set(serverURL, forKey: "telemetryURL") }
     }
@@ -66,6 +68,16 @@ final class Telemetry: ObservableObject {
         if s.hasSuffix("/") { s.removeLast() }
         if !s.hasPrefix("http") { s = "https://" + s }
         return URL(string: s)
+    }
+
+    /// 后台的「实测分析报告」网页（白底、手机看）。口令放在 # 后面：不发给服务器，网页存进本机浏览器后从地址栏去掉。
+    /// session 为空 = 网页默认打开最新一次。
+    func reportURL(session: String? = nil) -> URL? {
+        guard let b = base, !token.isEmpty,
+              var c = URLComponents(url: b.appendingPathComponent("report"), resolvingAgainstBaseURL: false) else { return nil }
+        if let s = session { c.queryItems = [.init(name: "s", value: s)] }
+        c.percentEncodedFragment = "token=" + (token.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")
+        return c.url
     }
 
     // MARK: 连接
@@ -244,6 +256,7 @@ final class Telemetry: ObservableObject {
             let (_, resp) = try await URLSession.shared.upload(for: r, fromFile: zip)
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200
             lastUpload = ok ? "已上传 \(dir.lastPathComponent)" : "上传失败（HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)）"
+            if ok && dir.lastPathComponent.hasPrefix("mag_") { lastLiveSession = dir.lastPathComponent }
             AppLog.i("后台", lastUpload ?? "")
             return ok
         } catch {
