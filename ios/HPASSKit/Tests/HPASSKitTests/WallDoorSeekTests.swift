@@ -16,7 +16,8 @@ final class WallDoorSeekTests: XCTestCase {
                            obstacles: [], widthCm: 1200, heightCm: 900)
     }
 
-    private func localizer(_ map: WalkableMap, at start: Point2, doorSeek: Bool) -> MagneticLocalizer {
+    private func localizer(_ map: WalkableMap, at start: Point2, doorSeek: Bool,
+                           furnitureDetour: Bool = false) -> MagneticLocalizer {
         let field = MagneticFieldMap(widthCm: 1200, heightCm: 900, cellCm: 50,
                                      cells: Array(repeating: nil, count: 24 * 18),
                                      sigmas: Array(repeating: nil, count: 24 * 18))
@@ -25,6 +26,7 @@ final class WallDoorSeekTests: XCTestCase {
         cfg.wallStallRecovery = true
         cfg.roomConstraints = true
         cfg.wallDoorSeek = doorSeek
+        cfg.furnitureDetour = furnitureDetour
         cfg.particleCount = 200
         cfg.initialHeadingBiasSigmaDeg = 0
         cfg.headingBiasWalkDegPerM = 0
@@ -75,5 +77,32 @@ final class WallDoorSeekTests: XCTestCase {
         }
         XCTAssertGreaterThan(last.y, 480)
         XCTAssertLessThan(last.x, 450)
+    }
+
+    /// 房间里一张桌子（x 500–700, y 300–500）挡在路中间：沿 +x 走迎面顶到桌子。
+    /// 关掉时发布点停在桌前；打开后沿桌边绕到粒子多的一侧，继续往前走，全程不穿桌子。
+    func testHeadOnFurnitureIsDetoured() throws {
+        let data = Data("""
+            {"width":1200,"height":900,"floorPolygons":[[0,0,1200,0,1200,900,0,900]],
+             "units":[{"id":"R","category":"room","polygon":[0,0,1200,0,1200,900,0,900]}],
+             "mapElementList":[
+               {"shapeType":"MapShelf","code":"Room-table-1","x":500,"y":300,"width":200,"height":200,"rotation":0,"heightCm":75}]}
+            """.utf8)
+        let map = try XCTUnwrap(WalkableMap(roomsOf: try StoreDataLoader.loadMap(data)))
+        var reached: [Bool: Point2] = [:]
+        for detour in [false, true] {
+            let start = Point2(250, 340)
+            let loc = localizer(map, at: start, doorSeek: true, furnitureDetour: detour)
+            var last = start
+            for _ in 0..<12 {
+                let e = loc.step(delta: Point2(40, 0), feature: nil)
+                // 不进桌子本体（放宽的 15 cm 边可以擦过）
+                XCTAssertFalse((500...700).contains(e.position.x) && (300...500).contains(e.position.y), "\(e.position)")
+                last = e.position
+            }
+            reached[detour] = last
+        }
+        XCTAssertLessThan(reached[false]!.x, 500)      // 原来：停在桌前
+        XCTAssertGreaterThan(reached[true]!.x, 520)    // 绕过桌边继续往前
     }
 }

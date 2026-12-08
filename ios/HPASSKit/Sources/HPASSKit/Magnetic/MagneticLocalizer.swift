@@ -152,6 +152,9 @@ public struct MagneticConfig {
     /// 发布点转弯顶墙（不是擦墙）连续 2 次：沿墙两侧 2.5 m 内找能朝新方向走过去的门洞 / 缺口（可以进隔壁房间），
     /// 按粒子在墙的哪一侧决定往哪边找，把发布点挪到缺口前。人转弯基本都在门口转，顶墙多半是沿走廊方向差了一两米。
     public var wallDoorSeek = false
+    /// 跟 `wallDoorSeek` 同一套：迎面顶到家具（桌子、柜子）时也沿家具边找绕过去的口子，往粒子多的一侧挪，
+    /// 不再停在家具前等后验整体搬走（12/8 会议桌）。
+    public var furnitureDetour = false
     /// 持续迎面受阻、仅一侧能绕过墙端时，受阻粒子用后续 PDR 距离逐拍走向那条路线。
     public var wallCornerPassMotion = false
     /// Repeated head-on contact: test nearby pose/heading hypotheses without moving the report.
@@ -2529,7 +2532,8 @@ public final class MagneticLocalizer {
     private func doorSeekTarget(_ w: WalkableMap, from c: Point2, course: Point2) -> Point2? {
         guard course.length >= 1 else { doorSeekStreak = 0; return nil }
         let contact = w.wallMotionContact(from: c, toward: c + course * (100 / course.length), intended: course)
-        guard contact.obstacle == .wall, let tangent = contact.tangent else { doorSeekStreak = 0; return nil }
+        let detourable = contact.obstacle == .wall || (config.furnitureDetour && contact.obstacle == .furniture)
+        guard detourable, let tangent = contact.tangent else { doorSeekStreak = 0; return nil }
         let u = course * (1 / course.length)
         var inward = Point2(-tangent.y, tangent.x)
         if inward.dot(u) < 0 { inward = inward * -1 }
@@ -3190,6 +3194,7 @@ public final class MagneticLocalizer {
         c.wallCornerRecovery = false
         c.roomFollowReanchor = false
         c.wallDoorSeek = false
+        c.furnitureDetour = false
         c.wallCornerPassMotion = false
         c.wallFlankProposals = false
         c.wallSupportedLaneMotion = false
