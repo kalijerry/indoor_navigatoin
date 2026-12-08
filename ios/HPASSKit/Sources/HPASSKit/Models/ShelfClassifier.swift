@@ -29,13 +29,28 @@ public enum ShelfClassifier {
     }
 }
 
+extension ShelfClassifier {
+    /// 房间扫描里会被随手挪动、人也能从旁边擦过去的家具类别（`Room-<类别>-<序号>` 的中段）。
+    public static let movableRoomCategories: Set<String> = ["chair"]
+
+    /// 是不是可移动家具（椅子）：仍然是实物（射线测距照旧用），但不挡走路。
+    public static func isMovable(code: String) -> Bool {
+        let parts = code.lowercased().split(separator: "-")
+        return parts.count >= 2 && parts[0] == "room" && movableRoomCategories.contains(String(parts[1]))
+    }
+}
+
 extension ShelfRect {
     public var kind: ShelfKind { ShelfClassifier.kind(code: code) }
+    public var isMovable: Bool { ShelfClassifier.isMovable(code: code) }
 }
 
 extension StoreMap {
     /// 实物货架（只有标准货架）。给 LiDAR 测距、碰撞这类需要「真有东西」的地方用。
     public var physicalShelves: [ShelfRect] { shelves.filter { $0.kind == .standard } }
+
+    /// 挡走路的实物：实物货架去掉椅子。椅子会被挪动（扫描时的位置不代表现在），挡住发布点会让蓝点卡住再一下子跳走。
+    public var motionObstacles: [ShelfRect] { physicalShelves.filter { !$0.isMovable } }
 
     /// 所有货架整体平移 (dx, dy) cm 后的地图。通道不动：通道是准的，货架图层整体偏了。
     public func withShelfOffset(_ d: Point2) -> StoreMap {

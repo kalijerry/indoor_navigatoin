@@ -177,7 +177,7 @@ public enum SessionEvaluator {
         if rooms, map.crosses.isEmpty, let w = WalkableMap(roomsOf: map) { return w }
         if !map.crosses.isEmpty { return WalkableMap(crosses: map.crosses, widthCm: map.width, heightCm: map.height) }
         if !map.floor.isEmpty {
-            return WalkableMap(floor: map.floor, obstacles: map.physicalShelves, widthCm: map.width, heightCm: map.height)
+            return WalkableMap(floor: map.floor, obstacles: map.motionObstacles, widthCm: map.width, heightCm: map.height)
         }
         return nil
     }

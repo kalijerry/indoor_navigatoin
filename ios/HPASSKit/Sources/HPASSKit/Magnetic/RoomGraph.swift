@@ -199,7 +199,7 @@ public final class RoomGraph {
     public convenience init?(map: StoreMap, config: Config = .init()) {
         let units = map.roomUnits
         guard units.contains(where: { $0.isWalkable && $0.polygon.count >= 3 }) else { return nil }
-        self.init(units: units, doors: map.doors, walls: map.walls, obstacles: map.physicalShelves,
+        self.init(units: units, doors: map.doors, walls: map.walls, obstacles: map.motionObstacles,
                   obstaclePolygons: map.obstacleFloor, widthCm: map.width, heightCm: map.height, config: config)
         hasExplicitUnits = !map.units.isEmpty
     }

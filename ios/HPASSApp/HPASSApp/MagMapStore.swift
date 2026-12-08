@@ -122,7 +122,7 @@ final class MagMapStore: ObservableObject {
             return w
         }
         if crosses.isEmpty && !floor.isEmpty {
-            let w = WalkableMap(floor: floor, obstacles: shelves, widthCm: widthCm, heightCm: heightCm)
+            let w = WalkableMap(floor: floor, obstacles: shelves.filter { !$0.isMovable }, widthCm: widthCm, heightCm: heightCm)
             walkableCache = w
             AppLog.i("地磁", "可走区域（房间地面 − 家具）：\(w.walkableCellCount) 格，\(Fmt.f(w.walkableAreaM2, 1)) m²")
             return w
