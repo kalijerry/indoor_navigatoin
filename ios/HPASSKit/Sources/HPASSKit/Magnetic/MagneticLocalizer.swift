@@ -147,7 +147,7 @@ public struct MagneticConfig {
     public var wallCornerRecovery = false
     /// 发布点被墙挡在 A 房、粒子后验已经整体进了相邻的 B 房（经门 / 无墙分界）时，把发布点挪到 B 房的粒子中心。
     public var roomFollowReanchor = false
-    /// 跟进隔壁房间时，落点只用发布点卡住以来走过的距离（+1.5 m）以内的粒子，不取整个房间的平均；够得着的没有就不跟。
+    /// 跟进隔壁房间时，落点只用发布点卡住以来走过的距离（+1.5 m）以内的粒子，不取整个房间的平均；够得着的没有时退回整个房间平均，但不超过 5 m。
     public var roomFollowNearReach = false
     /// 发布点转弯顶墙（不是擦墙）连续 2 次：沿墙两侧 2.5 m 内找能朝新方向走过去的门洞 / 缺口（可以进隔壁房间），
     /// 按粒子在墙的哪一侧决定往哪边找，把发布点挪到缺口前。人转弯基本都在门口转，顶墙多半是沿走廊方向差了一两米。
@@ -2519,6 +2519,7 @@ public final class MagneticLocalizer {
 
     private var roomFollowStreak = 0
     private static let roomFollowReachSlackCm = 150.0
+    private static let roomFollowFallbackMaxCm = 500.0
     private var doorSeekStreak = 0
     private var doorSeekFired = false
     private var intendedCourse = Point2.zero
@@ -2584,7 +2585,8 @@ public final class MagneticLocalizer {
         guard roomFollowStreak >= 2 else { return false }
         let mx = logw.max() ?? 0
         // 落点只取「发布点卡住以来走过的距离」够得着的那部分粒子：隔壁房间的粒子可能散开好几米，
-        // 整个房间取平均会把点甩过头。够得着的一个都没有就不跟：那是远处另一团粒子，不是人刚走进的隔壁房间。
+        // 整个房间取平均会把点甩过头。够得着的一个都没有时退回整个房间的平均，但离发布点超过 5 m 就不跟：
+        // 那是远处另一团粒子，不是人刚走进的隔壁房间。
         let reach = reportedStallCm + dist + Self.roomFollowReachSlackCm
         func centre(within r: Double?) -> (target: Point2, best: Point2?)? {
             var sw = 0.0, sx = 0.0, sy = 0.0
@@ -2598,7 +2600,9 @@ public final class MagneticLocalizer {
             }
             return sw > 0 ? (Point2(sx / sw, sy / sw), best?.p) : nil
         }
-        guard let near = centre(within: config.roomFollowNearReach ? reach : nil) else { return false }
+        guard let near = config.roomFollowNearReach
+            ? (centre(within: reach) ?? centre(within: nil).flatMap { $0.target.distance(to: c) <= Self.roomFollowFallbackMaxCm ? $0 : nil })
+            : centre(within: nil) else { return false }
         let best = near.best
         var target = near.target
         if !(w.isWalkable(target) && g.roomIndex(at: target) == top) {
