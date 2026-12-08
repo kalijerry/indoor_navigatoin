@@ -103,6 +103,7 @@ public extension MagneticConfig {
         c.wallTangentMotion = odometry == .pdr && c.compassFreeHeading
         c.wallCornerRecovery = c.wallTangentMotion
         c.roomFollowReanchor = c.wallTangentMotion
+        c.roomFollowNearReach = c.wallTangentMotion
         c.wallDoorSeek = c.wallTangentMotion
         c.wallCornerPassMotion = c.wallTangentMotion
         c.wallFlankProposals = c.wallTangentMotion
@@ -239,6 +240,7 @@ public extension MagneticConfig {
         c.wallTangentMotion = smallMap && !visualOdometry
         c.wallCornerRecovery = c.wallTangentMotion
         c.roomFollowReanchor = c.wallTangentMotion
+        c.roomFollowNearReach = c.wallTangentMotion
         c.wallDoorSeek = c.wallTangentMotion
         c.wallCornerPassMotion = c.wallTangentMotion
         c.wallFlankProposals = c.wallTangentMotion

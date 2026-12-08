@@ -147,6 +147,8 @@ public struct MagneticConfig {
     public var wallCornerRecovery = false
     /// 发布点被墙挡在 A 房、粒子后验已经整体进了相邻的 B 房（经门 / 无墙分界）时，把发布点挪到 B 房的粒子中心。
     public var roomFollowReanchor = false
+    /// 跟进隔壁房间时，落点只用发布点卡住以来走过的距离（+1.5 m）以内的粒子，不取整个房间的平均。
+    public var roomFollowNearReach = false
     /// 发布点转弯顶墙（不是擦墙）连续 2 次：沿墙两侧 2.5 m 内找能朝新方向走过去的门洞 / 缺口（可以进隔壁房间），
     /// 按粒子在墙的哪一侧决定往哪边找，把发布点挪到缺口前。人转弯基本都在门口转，顶墙多半是沿走廊方向差了一两米。
     public var wallDoorSeek = false
@@ -2516,6 +2518,7 @@ public final class MagneticLocalizer {
     }
 
     private var roomFollowStreak = 0
+    private static let roomFollowReachSlackCm = 150.0
     private var doorSeekStreak = 0
     private var doorSeekFired = false
     private var intendedCourse = Point2.zero
@@ -2580,20 +2583,27 @@ public final class MagneticLocalizer {
         roomFollowStreak += 1
         guard roomFollowStreak >= 2 else { return false }
         let mx = logw.max() ?? 0
-        var sw = 0.0, sx = 0.0, sy = 0.0
-        var best: (w: Double, p: Point2)?
-        for i in xs.indices {
-            let p = Point2(xs[i], ys[i])
-            guard g.roomIndex(at: p) == top else { continue }
-            let wt = exp(logw[i] - mx)
-            sw += wt; sx += wt * p.x; sy += wt * p.y
-            if w.isWalkable(p), best.map({ wt > $0.w }) ?? true { best = (wt, p) }
+        // 落点只取「发布点卡住以来走过的距离」够得着的那部分粒子：隔壁房间的粒子可能散开好几米，
+        // 整个房间取平均会把点甩过头。够得着的一个都没有时才退回整个房间的平均。
+        let reach = reportedStallCm + dist + Self.roomFollowReachSlackCm
+        func centre(within r: Double?) -> (target: Point2, best: Point2?)? {
+            var sw = 0.0, sx = 0.0, sy = 0.0
+            var best: (w: Double, p: Point2)?
+            for i in xs.indices {
+                let p = Point2(xs[i], ys[i])
+                guard g.roomIndex(at: p) == top, r.map({ p.distance(to: c) <= $0 }) ?? true else { continue }
+                let wt = exp(logw[i] - mx)
+                sw += wt; sx += wt * p.x; sy += wt * p.y
+                if w.isWalkable(p), best.map({ wt > $0.w }) ?? true { best = (wt, p) }
+            }
+            return sw > 0 ? (Point2(sx / sw, sy / sw), best?.p) : nil
         }
-        guard sw > 0 else { return false }
-        var target = Point2(sx / sw, sy / sw)
+        guard let near = (config.roomFollowNearReach ? centre(within: reach) : nil) ?? centre(within: nil) else { return false }
+        let best = near.best
+        var target = near.target
         if !(w.isWalkable(target) && g.roomIndex(at: target) == top) {
             guard let b = best else { return false }
-            target = b.p
+            target = b
         }
         roomFollowStreak = 0
         reanchorAfterWallStall(at: target, reason: .wallStallSidestep)

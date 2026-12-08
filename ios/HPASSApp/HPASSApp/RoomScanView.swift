@@ -663,7 +663,7 @@ final class RoomScanModel: ObservableObject {
         resultMapId = id
         result = (try? Data(contentsOf: lib.mapURL(id))).flatMap { try? StoreDataLoader.loadMap($0) }
         if let m = result {
-            let area = WalkableMap(floor: m.floor, obstacles: m.physicalShelves, widthCm: m.width, heightCm: m.height).walkableAreaM2
+            let area = WalkableMap(floor: m.floor, obstacles: m.motionObstacles, widthCm: m.width, heightCm: m.height).walkableAreaM2
             summary = note + "。整张地图：\(Fmt.f(m.width / 100, 1)) × \(Fmt.f(m.height / 100, 1)) m，可走 \(Fmt.f(area, 1)) m²。"
                 + "已切换到这张地图：到「建图」采集、到「导航」定位。"
         } else {
