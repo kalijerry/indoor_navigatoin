@@ -105,6 +105,7 @@ public extension MagneticConfig {
         c.roomFollowReanchor = c.wallTangentMotion
         c.roomFollowNearReach = c.wallTangentMotion
         c.wallDoorSeek = c.wallTangentMotion
+        c.furnitureDetour = c.wallTangentMotion
         c.wallCornerPassMotion = c.wallTangentMotion
         c.wallFlankProposals = c.wallTangentMotion
         c.wallSupportedLaneMotion = c.wallTangentMotion
@@ -242,6 +243,7 @@ public extension MagneticConfig {
         c.roomFollowReanchor = c.wallTangentMotion
         c.roomFollowNearReach = c.wallTangentMotion
         c.wallDoorSeek = c.wallTangentMotion
+        c.furnitureDetour = c.wallTangentMotion
         c.wallCornerPassMotion = c.wallTangentMotion
         c.wallFlankProposals = c.wallTangentMotion
         c.wallSupportedLaneMotion = c.wallTangentMotion
