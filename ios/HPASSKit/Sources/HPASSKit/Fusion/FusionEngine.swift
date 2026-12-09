@@ -172,7 +172,7 @@ public final class FusionEngine {
     public var gaitDirectionDiagnostics: GaitDirectionDiagnostics { gait.diagnostics }
     /// 当前按哪个方向推步（相对手机航向，rad）。
     private var gaitOffset = 0.0
-    /// 证据和当前方向不符时暂不推的步：确认后按新方向补推，否定后按原方向补推。
+    /// 待定的步（证据和当前方向不符）：确认后按新方向重推，否定后按原方向补推。
     private struct HeldStep { let lengthM: Double; let th: Double; let carriedM: Double; let carriedOffset: Double }
     private var heldSteps: [HeldStep] = []
     /// 携带模式事件回调（`MagneticLocalizer.apply(_:)` 直接吃）。在引擎的串行队列上同步调用。
@@ -392,7 +392,8 @@ public final class FusionEngine {
 
         if gaitEnabled {
             gait.record(tMs: s.tMs, accel: FusionVec3(s.ax, s.ay, s.az),
-                        up: s.upFromSample ?? attitude.up, forward: attitude.forwardAxis)
+                        up: s.upFromSample ?? attitude.up, forward: attitude.forwardAxis,
+                        yaw: attitude.theta)
         }
 
         if !headingSeeded {
@@ -422,17 +423,18 @@ public final class FusionEngine {
             var remaining = FusionMath.clamp(event.lengthM - carriedM, 0.0, event.lengthM)
             var offset = gaitOffset
             if gaitEnabled {
-                switch gait.step(tMs: event.tMs, handheld: gaitHandheld) {
-                case .apply(let o):
-                    redirectCarried(to: o)
-                    offset = o
-                case .hold:
+                let d = gait.step(tMs: event.tMs, handheld: gaitHandheld)
+                if d.flush { flushHeld(offset: d.offset) } else if !d.hold && !d.provisional { heldSteps.removeAll() }
+                if d.hold {
                     heldSteps.append(HeldStep(lengthM: event.lengthM, th: ekf.th, carriedM: carriedM, carriedOffset: gaitOffset))
                     remaining = 0
-                case .commit(let o):
-                    flushHeld(offset: o)
-                    redirectCarried(to: o)
-                    offset = o
+                } else {
+                    redirectCarried(to: d.offset)
+                    offset = d.offset
+                    if d.provisional {
+                        // 已经整步推了（内插 + 剩余），重推时整步撤掉
+                        heldSteps.append(HeldStep(lengthM: event.lengthM, th: ekf.th, carriedM: event.lengthM, carriedOffset: d.offset))
+                    }
                 }
                 gaitOffset = offset
             }

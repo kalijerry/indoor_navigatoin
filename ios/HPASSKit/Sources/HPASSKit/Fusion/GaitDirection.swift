@@ -28,24 +28,25 @@ struct GaitDirectionDetector {
             switch self {
             case .forward: return 2
             case .backward: return 3
-            case .left, .right: return 4
+            case .left, .right: return 5
             }
         }
     }
 
     /// 每步给出的判定。
-    enum Decision: Equatable {
-        /// 按这个偏角推这一步。
-        case apply(offset: Double)
-        /// 证据和当前方向不符，先把这一步攒着不推（等确认或否定）。
-        case hold
-        /// 攒着的步（含这一步）按 offset 一起补推，之后按它推。
-        case commit(offset: Double)
+    struct Decision: Equatable {
+        /// 推步方向（相对手机航向）。
+        var offset: Double
+        /// 先把待定的步（攒着没推的、先按原方向推了的）全部按 offset 重推一遍。
+        var flush = false
+        /// 这一步先攒着不推。
+        var hold = false
+        /// 这一步照常推，但记下来：之后确认换方向时要按新方向重推。
+        var provisional = false
     }
 
     /// 前向行走时水平（沿行走方向）相对竖直的步频相位差。
     static let phaseRad = FusionMath.radians(75)
-    static let maxHeld = 4
     private static let windowMs: Int64 = 2_600
 
     private struct Sample {
@@ -53,6 +54,7 @@ struct GaitDirectionDetector {
         let v: Double
         let f: Double
         let r: Double
+        let yaw: Double
     }
 
     private var samples: [Sample] = []
@@ -60,10 +62,11 @@ struct GaitDirectionDetector {
     private(set) var state: Direction = .forward
     private var candidate: Direction?
     private var run = 0
-    private(set) var heldCount = 0
+    /// 待定的步数（先推了的 + 攒着的）。
+    private var pending = 0
     private(set) var diagnostics = GaitDirectionDiagnostics()
 
-    var isHolding: Bool { heldCount > 0 }
+    var isHolding: Bool { pending > 1 }
 
     mutating func reset() {
         let d = diagnostics
@@ -72,7 +75,7 @@ struct GaitDirectionDetector {
     }
 
     /// 每个 IMU 样本调用一次（设备系加速度，含重力；up / forward 为设备系单位向量）。
-    mutating func record(tMs: Int64, accel a: FusionVec3, up: FusionVec3, forward: FusionVec3) {
+    mutating func record(tMs: Int64, accel a: FusionVec3, up: FusionVec3, forward: FusionVec3, yaw: Double) {
         let f = forward.horizontal(up: up)
         guard f.norm > 0.3, a.norm.isFinite else { return }
         let fh = f.normalized
@@ -81,7 +84,7 @@ struct GaitDirectionDetector {
             samples.removeAll(keepingCapacity: true)
             steps.removeAll(keepingCapacity: true)
         }
-        samples.append(Sample(t: tMs, v: a.dot(up), f: a.dot(fh), r: a.dot(rh)))
+        samples.append(Sample(t: tMs, v: a.dot(up), f: a.dot(fh), r: a.dot(rh), yaw: yaw))
         if let i = samples.firstIndex(where: { tMs - $0.t <= Self.windowMs }), i > 0 { samples.removeFirst(i) }
     }
 
@@ -90,55 +93,46 @@ struct GaitDirectionDetector {
         let previous = steps.last
         steps.append(tMs)
         if steps.count > 3 { steps.removeFirst(steps.count - 3) }
-        // 停下来再走、换了拿法：回到默认的「往前」，攒着的按原方向放掉。
+        // 停下来再走、换了拿法：回到默认的「往前」，待定的按原方向放掉。
         if !handheld || previous.map({ tMs - $0 > 1_500 }) ?? true {
             return fallBack(to: .forward)
         }
-        let evidence = self.evidence()
-        guard let e = evidence, e != state else {
-            if candidate == nil || evidence == state {
-                // 与当前方向一致：攒着的按当前方向放掉。
-                return fallBack(to: state)
-            }
-            // 没有证据：继续攒，但不超过上限。
-            heldCount += 1
-            if heldCount > Self.maxHeld { return fallBack(to: state) }
-            return .hold
-        }
+        // 没有证据（含转弯中）或与当前方向一致：不算连续，待定的按当前方向放掉。
+        //（Android 手持数据里转弯段会零星交替出现后退 / 横走证据。）
+        guard let e = evidence(), e != state else { return fallBack(to: state) }
+        var flush = false
         if candidate == e {
             run += 1
         } else {
-            if candidate != nil, heldCount > 0 {
-                // 换了候选：前面攒的连同这一步都按当前方向放掉，从这一步起重新计数。
-                candidate = e
-                run = 1
-                heldCount = 0
-                return .commit(offset: state.offset)
-            }
+            // 新候选（或换了候选）：前面待定的按当前方向放掉，从这一步重新计数。
+            flush = pending > 0
             candidate = e
             run = 1
+            pending = 0
         }
-        heldCount += 1
-        diagnostics.holds += 1
+        pending += 1
         if run >= e.confirmSteps {
             state = e
             candidate = nil
             run = 0
-            heldCount = 0
+            pending = 0
             diagnostics.switches += 1
             if e != .forward { diagnostics.nonForwardSwitches += 1 }
-            return .commit(offset: e.offset)
+            return Decision(offset: e.offset, flush: true)
         }
-        return .hold
+        // 第一步证据照常推（单步误判很常见，别让点顿一下）；连续两步起才攒着。
+        if run == 1 { return Decision(offset: state.offset, flush: flush, provisional: true) }
+        diagnostics.holds += 1
+        return Decision(offset: state.offset, flush: flush, hold: true)
     }
 
     private mutating func fallBack(to direction: Direction) -> Decision {
-        let had = heldCount > 0
-        if direction != state { state = direction }
+        let had = pending > 0
+        state = direction
         candidate = nil
         run = 0
-        heldCount = 0
-        return had ? .commit(offset: state.offset) : .apply(offset: state.offset)
+        pending = 0
+        return Decision(offset: state.offset, flush: had)
     }
 
     /// 单步窗判后退 / 往前，两步窗（一个步幅，左右脚晃动抵消）判侧走。
@@ -153,7 +147,7 @@ struct GaitDirectionDetector {
         }
         if let o = one {
             let angle = atan2(o.wr, o.wf), q = hypot(o.wf, o.wr) / max(o.power, 1e-9)
-            if q > 0.3 && abs(angle) > FusionMath.radians(135) { return .backward }
+            if q > 0.4 && abs(angle) > FusionMath.radians(135) { return .backward }
         }
         if let s = two, s.quality > 0.5 {
             let a = abs(s.angle)
@@ -171,7 +165,9 @@ struct GaitDirectionDetector {
         let dur = end - start
         guard (280...1200).contains(dur) else { return nil }
         let rows = samples.filter { $0.t > start && $0.t <= end }
-        guard rows.count >= 9 else { return nil }
+        guard rows.count >= 9, let y0 = rows.first?.yaw, let y1 = rows.last?.yaw else { return nil }
+        // 这一步里手机转了 > 25°（转弯、换手）：相位关系不可靠
+        if abs(FusionMath.wrapPi(y1 - y0)) > FusionMath.radians(25) { return nil }
         let n = Double(rows.count)
         let mv = rows.reduce(0) { $0 + $1.v } / n
         let mf = rows.reduce(0) { $0 + $1.f } / n
