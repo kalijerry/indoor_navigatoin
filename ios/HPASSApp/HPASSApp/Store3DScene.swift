@@ -82,7 +82,7 @@ final class Store3DScene {
         let cam = SCNCamera()
         cam.zNear = 0.1
         cam.zFar = 3000
-        cam.fieldOfView = 50
+        cam.fieldOfView = Self.fov
         cameraNode.camera = cam
         scene.rootNode.addChildNode(cameraNode)
         setCamera(.overview)
@@ -321,15 +321,15 @@ final class Store3DScene {
     private static let staleGray = S3Color(white: 0.55, alpha: 1)
 
     private func buildAvatar() {
-        let cone = SCNCone(topRadius: 0, bottomRadius: 0.32, height: 0.9)
+        let cone = SCNCone(topRadius: 0, bottomRadius: 0.2, height: 0.5)
         cone.firstMaterial = avatarMat
         coneNode.geometry = cone
         coneNode.eulerAngles = SCNVector3(Double.pi / 2, 0, 0)       // 锥尖朝 +z，即地图 +y（航向 0）
-        coneNode.position = SCNVector3(0, 0.35, 0.65)
-        let body = SCNSphere(radius: 0.26)
+        coneNode.position = SCNVector3(0, 0.25, 0.42)
+        let body = SCNSphere(radius: 0.2)
         body.firstMaterial = avatarMat
         let b = SCNNode(geometry: body)
-        b.position = SCNVector3(0, 0.3, 0)
+        b.position = SCNVector3(0, 0.25, 0)
         avatarRoot.addChildNode(coneNode)
         avatarRoot.addChildNode(b)
         let tube = SCNTube(innerRadius: 0.94, outerRadius: 1.0, height: 0.02)
@@ -338,6 +338,10 @@ final class Store3DScene {
         ringNode.position = SCNVector3(0, 0.04, 0)
         avatarRoot.addChildNode(ringNode)
         avatarRoot.isHidden = true
+        // 人形永远画在最上面：被墙、家具挡住时也看得到自己在哪
+        for m in [avatarMat, ringMat] { m.readsFromDepthBuffer = false; m.writesToDepthBuffer = false }
+        avatarRoot.renderingOrder = 100
+        for n in avatarRoot.childNodes { n.renderingOrder = 100 }
     }
 
     /// 位置（cm）、朝向（弧度，0 = 地图 +y，dx = sin，dy = cos）、1σ 不确定度（cm）。position 为 nil 时隐藏。
@@ -348,7 +352,9 @@ final class Store3DScene {
         avatarPos = SCNVector3(p.x / 100, 0, p.y / 100)
         avatarHeading = headingRad
         avatarRoot.position = avatarPos
-        avatarRoot.eulerAngles = SCNVector3(0, headingRad, 0)
+        // 动画补帧时不要绕远路（-179° → 179° 转一整圈）：取离当前角度最近的等价角
+        let cur = Double(avatarRoot.eulerAngles.y)
+        avatarRoot.eulerAngles = SCNVector3(0, cur + atan2(sin(headingRad - cur), cos(headingRad - cur)), 0)
         coneNode.isHidden = !headingReliable
         let r = max(uncertaintyCm / 100, 0.3)
         ringNode.scale = SCNVector3(r, 1, r)
@@ -381,13 +387,19 @@ final class Store3DScene {
         if pts.count >= 2, let band = Self.ribbon(pts, halfWidthM: 0.28, y: 0.06) {
             let m = Self.material(S3Color(red: 0.0, green: 0.55, blue: 1.0, alpha: 0.85), lit: false)
             m.isDoubleSided = true
+            m.readsFromDepthBuffer = false
             band.firstMaterial = m
-            routeNode.addChildNode(SCNNode(geometry: band))
+            let bn = SCNNode(geometry: band)
+            bn.renderingOrder = 50
+            routeNode.addChildNode(bn)
             if let arrows = Self.chevrons(pts, spacingCm: 150, sizeM: 0.22, y: 0.07) {
                 let w = Self.material(S3Color(white: 1, alpha: 1), lit: false)
                 w.isDoubleSided = true
+                w.readsFromDepthBuffer = false
                 arrows.firstMaterial = w
-                routeNode.addChildNode(SCNNode(geometry: arrows))
+                let an = SCNNode(geometry: arrows)
+                an.renderingOrder = 51
+                routeNode.addChildNode(an)
             }
         }
         let red = Self.material(S3Color(red: 0.92, green: 0.2, blue: 0.22, alpha: 1))
@@ -500,13 +512,18 @@ final class Store3DScene {
 
     // MARK: 相机
 
+    /// 有内容范围的中心（地面上）：总览手势绕它转。
+    var contentCenter: SCNVector3 {
+        SCNVector3((content.minX + content.maxX) / 2, 0, (content.minZ + content.maxZ) / 2)
+    }
+
     func setCamera(_ mode: CameraMode) {
         let cx = (content.minX + content.maxX) / 2, cz = (content.minZ + content.maxZ) / 2
         let span = max(content.maxX - content.minX, (content.maxZ - content.minZ) * 2.0) * 0.95
         switch mode {
         case .overview:
             cameraNode.position = SCNVector3(cx, span * 0.62, cz + span * 0.55)
-            cameraNode.look(at: SCNVector3(cx, 0, cz))
+            cameraNode.look(at: SCNVector3(cx, 0, cz), up: SCNVector3(0, 1, 0), localFront: SCNVector3(0, 0, -1))
         case .top:
             cameraNode.position = SCNVector3(cx, span * 0.95, cz + 0.001)
             cameraNode.look(at: SCNVector3(cx, 0, cz), up: SCNVector3(0, 0, -1), localFront: SCNVector3(0, 0, -1))
@@ -517,11 +534,32 @@ final class Store3DScene {
 
     /// 跟随视角：在人身后偏上方，朝前看。
     /// `smoothed` = true 时用平滑过的相机朝向（导航页），否则直接用人的朝向。
-    func followAvatar(back: Double = 6, up: Double = 3.6, smoothed: Bool = false) {
+    /// `ahead`：看向人前方多远的地面（米，负数 = 人身后，人就显示在画面中线偏上）。
+    func followAvatar(back: Double = 6, up: Double = 3.6, ahead: Double = 3, targetY: Double = 0.6, smoothed: Bool = false) {
         let h = smoothed && cameraYawSet ? cameraYaw : avatarHeading
+        let pose = Self.followPose(avatar: (Double(avatarPos.x), Double(avatarPos.z)), headingRad: h,
+                                   back: back, up: up, ahead: ahead, targetY: targetY)
+        cameraNode.position = SCNVector3(pose.eye.x, pose.eye.y, pose.eye.z)
+        // 一定要显式给世界坐标的「上」：不带 up 的 look(at:) 用的是相机自己当前的上方向，
+        // 低头看 + 转向时会一点点积累出横滚，画面的地平线就歪了（2026-12-09 实测）
+        cameraNode.look(at: SCNVector3(pose.target.x, pose.target.y, pose.target.z),
+                        up: SCNVector3(0, 1, 0), localFront: SCNVector3(0, 0, -1))
+        // 总览里双指缩放可能改了视场角，跟随时恢复
+        if let cam = cameraNode.camera, abs(cam.fieldOfView - Self.fov) > 0.01 { cam.fieldOfView = Self.fov }
+    }
+
+    static let fov: CGFloat = 50
+
+    /// 导航页跟随相机的参数（`Navigate3DView` 和 CI 离屏检查 tools/render3d 共用）：
+    /// 斜上方约 50° 往下看，人在画面中线偏上（下面有抽屉），看得到前方 5～6 m，墙和家具基本挡不住。
+    static let navFollow = (back: 5.5, up: 7.0, ahead: -1.0, targetY: 0.0)
+
+    /// 跟随相机的位置和注视点（米，场景坐标）。纯计算，方便离屏测试。
+    static func followPose(avatar: (x: Double, z: Double), headingRad h: Double, back: Double, up: Double,
+                           ahead: Double, targetY: Double) -> (eye: (x: Double, y: Double, z: Double), target: (x: Double, y: Double, z: Double)) {
         let f = (x: sin(h), z: cos(h))
-        cameraNode.position = SCNVector3(Double(avatarPos.x) - f.x * back, up, Double(avatarPos.z) - f.z * back)
-        cameraNode.look(at: SCNVector3(Double(avatarPos.x) + f.x * 3, 0.6, Double(avatarPos.z) + f.z * 3))
+        return ((avatar.x - f.x * back, up, avatar.z - f.z * back),
+                (avatar.x + f.x * ahead, targetY, avatar.z + f.z * ahead))
     }
 
     // MARK: 工具

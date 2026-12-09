@@ -22,6 +22,8 @@ final class NavARController: ObservableObject {
     @Published private(set) var phase: Phase = .needsPermission
     @Published private(set) var status: ARNavAligner.Status = .waitingForFix
     @Published private(set) var progress: Double = 0
+    /// 有没有导航路线（没选目的地时也能打开 AR，只是没东西可画）
+    @Published private(set) var hasRoute = false
     /// 要求退回地图（原因给上层显示）
     @Published var exitReason: String?
 
@@ -129,6 +131,8 @@ final class NavARController: ObservableObject {
         }
 
         updateFloor(frame: frame, cameraY: Double(cam.columns.3.y))
+        let routeNow = engine.navRoute != nil
+        if routeNow != hasRoute { hasRoute = routeNow }
         let trusted = engine.locState == .tracking && engine.isTracking && !engine.searching
         let st = aligner.update(tSec: Date().timeIntervalSince(started), map: engine.position,
                                 positionTrusted: trusted, ar: a, trackingNormal: normal)
@@ -358,9 +362,11 @@ struct NavigateARView<Bottom: View>: View {
                     .transition(.opacity)
                 }
                 Spacer()
-                bottom()
+                if ctl.hasRoute {
+                    bottom()
                     .padding(DS.Spacing.l)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: DS.Radius.sheet, style: .continuous))
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: DS.Radius.sheet, style: .continuous))
+                }
             }
             .padding(.horizontal, DS.Spacing.m)
             .padding(.vertical, DS.Spacing.s)
@@ -377,7 +383,7 @@ struct NavigateARView<Bottom: View>: View {
         case .walkToAlign: return "举着手机沿路线往前走几步，路线就会出现在地上"
         case .positionLost: return "定位信号弱，路线暂时隐藏"
         case .trackingLimited: return "画面太暗或晃动太快，路线暂时隐藏"
-        case .ready: return nil
+        case .ready: return ctl.hasRoute ? nil : "还没选目的地：点左上角「地图」，搜索一个地点后再打开 AR，路线会画在地上"
         }
     }
 }

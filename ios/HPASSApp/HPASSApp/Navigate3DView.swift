@@ -61,8 +61,13 @@ struct Navigate3DView: UIViewRepresentable {
         v.pointOfView = scene.cameraNode
         v.antialiasingMode = .multisampling2X
         v.backgroundColor = .secondarySystemBackground
-        v.defaultCameraController.interactionMode = .orbitTurntable
-        v.defaultCameraController.inertiaEnabled = true
+        let cc = v.defaultCameraController
+        cc.interactionMode = .orbitTurntable
+        cc.inertiaEnabled = true
+        // 总览手势：不许转到地板下面去、也不许翻过头顶（实测转到地板下就成了「从下往上看」）
+        cc.minimumVerticalAngle = 10
+        cc.maximumVerticalAngle = 89
+        cc.target = scene.contentCenter
         v.rendersContinuously = false
         // 导航页常开：30 帧够看，省电降温
         v.preferredFramesPerSecond = 30
@@ -89,9 +94,13 @@ struct Navigate3DView: UIViewRepresentable {
                   uncertaintyCm: state.uncertaintyCm, headingReliable: state.headingReliable)
         let following = state.follow && state.position != nil
         if following {
-            s.followAvatar(back: 5.5, up: 4.2, smoothed: true)
+            if !c.wasFollowing { v.defaultCameraController.stopInertia() }
+            let f = Store3DScene.navFollow
+            s.followAvatar(back: f.back, up: f.up, ahead: f.ahead, targetY: f.targetY, smoothed: true)
         } else if c.overviewToken != state.overviewToken || c.wasFollowing {
+            v.defaultCameraController.stopInertia()
             s.setCamera(.overview)
+            v.defaultCameraController.target = s.contentCenter
         }
         SCNTransaction.commit()
         c.overviewToken = state.overviewToken

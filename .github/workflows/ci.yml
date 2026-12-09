@@ -42,6 +42,7 @@ jobs:
             ios:
               - *ci
               - "ios/**"
+              - "tools/render3d/**"
             android:
               - *ci
               - "android/**"
@@ -64,6 +65,26 @@ jobs:
       - name: Build & test
         working-directory: ios/HPASSKit
         run: swift test 2>&1 | tee test.log; exit ${PIPESTATUS[0]}
+
+  render3d:
+    name: 3D view (offscreen camera check)
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      # 用 App 里同一个 Store3DScene 离屏渲染导航页 3D：相机不横滚、在地板上方、人形在画面上半部；截图放 artifact
+      - name: Render & check
+        working-directory: tools/render3d
+        run: |
+          cp ../../ios/HPASSApp/HPASSApp/Store3DScene.swift Sources/render3d/
+          swift run -c release render3d out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: render3d-snapshots
+          path: tools/render3d/out
+          retention-days: 14
 
   ios-app:
     name: iOS app (xcodebuild, unsigned ipa)
