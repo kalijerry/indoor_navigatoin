@@ -7,6 +7,8 @@ import SwiftUI
 @MainActor
 struct NavigateView: View {
     @Binding var tab: AppTab
+    /// 顾客模式没有底部 Tab，设置从右上角的按钮打开；员工模式为 nil（设置是一个 Tab）
+    var onOpenSettings: (() -> Void)? = nil
 
     @ObservedObject private var engine = AppEngines.shared.magnetic
     @ObservedObject private var store = MagMapStore.shared
@@ -204,6 +206,20 @@ struct NavigateView: View {
             statusPill
                 .padding(4)
                 .dsFloating(cornerRadius: 20)
+            if let onOpenSettings {
+                Button {
+                    Haptics.tap()
+                    onOpenSettings()
+                } label: {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 30))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(DS.Palette.textSecondary)
+                        .frame(width: DS.minTap, height: DS.minTap)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("设置")
+            }
         }
     }
 
@@ -443,13 +459,24 @@ struct NavigateView: View {
     private var noMapState: some View {
         VStack {
             Spacer()
-            EmptyStateView(systemImage: "map",
-                           title: "还没有可用的地图",
-                           message: "先在地图库里下载场地地图，或者自己走一遍生成地图，然后就能在室内定位和导航了。",
-                           actionTitle: "打开地图库",
-                           action: { tab = .library },
-                           secondaryTitle: "去建图",
-                           secondaryAction: { tab = .mapping })
+            if onOpenSettings != nil {
+                // 顾客：地图由云端自动下发，这里只给「重试」
+                EmptyStateView(systemImage: "map",
+                               title: "这里还没有地图",
+                               message: "连上网络后会自动下载这个场地的地图。",
+                               actionTitle: "重试",
+                               action: { Task { await CloudMaps.shared.refresh() } },
+                               secondaryTitle: "设置",
+                               secondaryAction: { onOpenSettings?() })
+            } else {
+                EmptyStateView(systemImage: "map",
+                               title: "还没有可用的地图",
+                               message: "先在地图库里下载场地地图，或者自己走一遍生成地图，然后就能在室内定位和导航了。",
+                               actionTitle: "打开地图库",
+                               action: { tab = .library },
+                               secondaryTitle: "去建图",
+                               secondaryAction: { tab = .mapping })
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity)

@@ -6,9 +6,10 @@ enum Features {
     static let bluetooth = false
 }
 
-/// 两种模式：
-/// - 普通模式（默认）：只用云端（GitHub Actions）生成的地图（带版本号），能采集（自动上传）、定位、导航；
-/// - 开发者模式：全部功能——本机生成地图、选采集记录、导入各种数据、扫房间、实验功能、上传本机版本。
+/// 三种身份：
+/// - 顾客（默认）：只有一屏地图导航，设置从地图右上角进入；只用云端（GitHub Actions）生成的正式地图；
+/// - 员工（`staff`）：多出底部 Tab「建图 / 地图库」和设置里的员工工具（采集、诊断）。设置 → 关于里连点版本号 5 次解锁；
+/// - 开发者（`developer`，只在员工模式里能开）：全部功能——本机生成地图、导入数据、高级控制台、实验功能。
 @MainActor
 final class AppMode: ObservableObject {
     static let shared = AppMode()
@@ -19,9 +20,18 @@ final class AppMode: ObservableObject {
             if !developer { MapLibrary.shared.ensureCloudActive() }
         }
     }
+    /// 员工模式。第一次升级到这个版本时沿用开发者模式的开关，已经在用开发者模式的手机不受影响。
+    @Published var staff: Bool = (UserDefaults.standard.object(forKey: "staffMode") as? Bool)
+        ?? UserDefaults.standard.bool(forKey: "developerMode") {
+        didSet {
+            UserDefaults.standard.set(staff, forKey: "staffMode")
+            AppLog.i("应用", staff ? "打开员工模式" : "回到顾客模式")
+            if !staff && developer { developer = false }
+        }
+    }
 }
 
-/// 一级页面。顺序见 docs/uiux-redesign.md：导航 → 建图 → 地图库 → 设置（开发者区域在设置里）。
+/// 员工模式的一级页面：导航 → 建图 → 地图库 → 设置。顾客模式只有导航一屏，见 docs/uiux-v2.md。
 enum AppTab: String, Hashable {
     case navigate, mapping, library, settings
 
@@ -41,25 +51,49 @@ struct ContentView: View {
     @ObservedObject private var store = MagMapStore.shared
     @ObservedObject private var magCal = MagCalibrationCenter.shared
 
+    @ObservedObject private var mode = AppMode.shared
+    @State private var showSettings = false
+
+    /// 顾客：一屏地图，没有底部 Tab；员工：四个 Tab。
+    @ViewBuilder private var root: some View {
+        if mode.staff || (DemoMode.isOn && DemoMode.initialTab != nil) {
+            TabView(selection: $tab) {
+                NavigateView(tab: $tab)
+                    .tabItem { Label(AppTab.navigate.title, systemImage: "location.north.circle.fill") }
+                    .tag(AppTab.navigate)
+
+                MappingView(tab: $tab)
+                    .tabItem { Label(AppTab.mapping.title, systemImage: "figure.walk.motion") }
+                    .tag(AppTab.mapping)
+
+                LibraryView(tab: $tab)
+                    .tabItem { Label(AppTab.library.title, systemImage: "map") }
+                    .tag(AppTab.library)
+
+                SettingsView(tab: $tab)
+                    .tabItem { Label(AppTab.settings.title, systemImage: "gearshape") }
+                    .tag(AppTab.settings)
+            }
+        } else {
+            NavigateView(tab: $tab, onOpenSettings: { showSettings = true })
+        }
+    }
+
     var body: some View {
-        TabView(selection: $tab) {
-            NavigateView(tab: $tab)
-                .tabItem { Label(AppTab.navigate.title, systemImage: "location.north.circle.fill") }
-                .tag(AppTab.navigate)
-
-            MappingView(tab: $tab)
-                .tabItem { Label(AppTab.mapping.title, systemImage: "figure.walk.motion") }
-                .tag(AppTab.mapping)
-
-            LibraryView(tab: $tab)
-                .tabItem { Label(AppTab.library.title, systemImage: "map") }
-                .tag(AppTab.library)
-
-            SettingsView(tab: $tab)
-                .tabItem { Label(AppTab.settings.title, systemImage: "gearshape") }
-                .tag(AppTab.settings)
+        root
+        .sheet(isPresented: $showSettings) {
+            SettingsView(tab: $tab, presentedAsSheet: true)
+        }
+        .onChange(of: mode.staff) { staff in
+            if !staff { tab = .navigate }
         }
         .onChange(of: tab) { newValue in
+            // 顾客模式没有其他页：跳到别的页（例如空状态里的按钮）就打开设置
+            if !mode.staff && newValue != .navigate && !DemoMode.isOn {
+                tab = .navigate
+                showSettings = true
+                return
+            }
             Haptics.selection()
             AppLog.tap("切换页面", newValue.title)
         }
