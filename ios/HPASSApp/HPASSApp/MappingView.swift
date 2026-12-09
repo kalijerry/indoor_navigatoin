@@ -8,6 +8,8 @@ import SwiftUI
 @MainActor
 struct MappingView: View {
     @Binding var tab: AppTab
+    /// 从设置全屏打开时的「完成」
+    var onClose: (() -> Void)? = nil
 
     @ObservedObject private var survey = AppEngines.shared.survey
     @ObservedObject private var store = MagMapStore.shared
@@ -80,6 +82,11 @@ struct MappingView: View {
             }
             .background(DS.Palette.background.ignoresSafeArea())
             .navigationTitle("建图")
+            .toolbar {
+                if let onClose {
+                    ToolbarItem(placement: .cancellationAction) { Button("完成", action: onClose) }
+                }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .animation(.spring(response: 0.35, dampingFraction: 0.85), value: stepIndex)
         }
@@ -614,6 +621,7 @@ struct MappingView: View {
                 Button("去导航试试") {
                     summary = nil
                     tab = .navigate
+                    onClose?()
                 }
                 .buttonStyle(.dsSecondaryTint(DS.Palette.mapping))
             }

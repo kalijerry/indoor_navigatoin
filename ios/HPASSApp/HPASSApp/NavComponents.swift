@@ -19,38 +19,53 @@ struct NavPlace: Identifiable, Equatable {
     /// 按名字给一个图标和颜色（洗手间、出口、收银台这类常用地点更醒目）
     var style: (symbol: String, tint: Color) {
         let t = title
-        if t.contains("洗手间") || t.contains("厕所") || t.contains("卫生间") || t.contains("马桶") { return ("toilet.fill", .indigo) }
+        if t.contains("洗手间") || t.contains("厕所") || t.contains("卫生间") || subtitle.contains("卫生间") { return ("toilet.fill", .indigo) }
+        if t.contains("会议") || subtitle.contains("会议") { return ("person.3.fill", .purple) }
+        if t.contains("厨房") || t.contains("餐") || subtitle.contains("厨房") || subtitle.contains("餐饮") { return ("fork.knife", .orange) }
+        if t.contains("办公") || subtitle.contains("办公") { return ("desktopcomputer", .blue) }
         if t.contains("出口") || t.contains("入口") || t.contains("门") { return ("door.left.hand.open", .red) }
         if t.contains("收银") || t.contains("结账") { return ("cart.fill", .orange) }
         if t.contains("服务") || t.contains("咨询") { return ("info", .green) }
-        if t.contains("电梯") || t.contains("楼梯") { return ("figure.stairs", .teal) }
+        if t.contains("电梯") || t.contains("楼梯") || t.contains("扶梯") { return ("figure.stairs", .teal) }
+        if t.hasPrefix("房间") || subtitle == "房间" { return ("door.left.hand.closed", .cyan) }
         if kind == .point { return ("mappin", .pink) }
         return ("square.grid.2x2.fill", .blue)
     }
 
     /// 「快速前往」里放的常用地点
-    var isEssential: Bool { style.symbol != "square.grid.2x2.fill" && kind == .area }
+    var isEssential: Bool { kind == .area && !["square.grid.2x2.fill", "door.left.hand.closed", "desktopcomputer"].contains(style.symbol) }
 
-    static func all(map: StoreMap?, points: [MarkPoint]) -> [NavPlace] {
+    /// 能导航去的地方：地图里的房间 / 单元（有名字用名字，没有用类别 + 编号）、标注的区域。
+    /// 房间扫描出来的家具（桌子、柜子…）不算地点，不列出来。员工模式另外列出手动标记点。
+    static func all(map: StoreMap?, points: [MarkPoint], includeMarks: Bool) -> [NavPlace] {
         var out: [NavPlace] = []
-        var seen = Set<String>()
         if let m = map {
-            for s in m.shelves where s.kind == .standard || s.code.hasPrefix("Room-") {
+            let skip: Set<String> = ["walkway", "structure", "column", "shaft", "opentobelow", "nonpublic", "unspecified"]
+            var counts: [String: Int] = [:]
+            for u in m.units where !skip.contains(u.category) && u.polygon.count >= 3 {
+                let label = IMDFUnitCategory.label(u.category)
+                let name = u.name?.trimmingCharacters(in: .whitespaces)
                 let title: String
-                if s.code.hasPrefix("Room-") {
-                    let parts = s.code.split(separator: "-")
-                    title = parts.count >= 2 ? RoomCategory.label(String(parts[1])) : s.code
+                if let name, !name.isEmpty {
+                    title = name
                 } else {
-                    title = "位置 \(s.code)"
+                    counts[label, default: 0] += 1
+                    title = "\(label) \(counts[label]!)"
                 }
-                guard seen.insert("s-" + s.code).inserted else { continue }
-                out.append(NavPlace(id: "s-" + s.code, title: title, subtitle: s.code.hasPrefix("Room-") ? "房间里的物体" : "区域",
+                let n = Double(u.polygon.count)
+                let c = Point2(u.polygon.map(\.x).reduce(0, +) / n, u.polygon.map(\.y).reduce(0, +) / n)
+                out.append(NavPlace(id: "u-" + u.id, title: title, subtitle: label, kind: .area, code: nil, position: c))
+            }
+            for s in m.shelves where s.kind == .standard && !s.code.hasPrefix("Room-") {
+                out.append(NavPlace(id: "s-" + s.code, title: "位置 \(s.code)", subtitle: "区域",
                                     kind: .area, code: s.code, position: Point2(s.x, s.y)))
             }
         }
-        for p in points {
-            out.append(NavPlace(id: "p-" + p.id, title: "标记点 \(p.id)", subtitle: "手动标记的位置", kind: .point,
-                                code: nil, position: p.position))
+        if includeMarks {
+            for p in points {
+                out.append(NavPlace(id: "p-" + p.id, title: "标记点 \(p.id)", subtitle: "手动标记的位置（员工）", kind: .point,
+                                    code: nil, position: p.position))
+            }
         }
         return out
     }

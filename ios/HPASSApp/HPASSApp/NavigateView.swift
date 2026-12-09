@@ -38,7 +38,7 @@ struct NavigateView: View {
     @State private var notice: String?
     /// AR 实景导航（全屏，摄像头只负责显示）
     @State private var showAR = false
-    private var canShowAR: Bool { !demo && phase == .navigating && NavARController.isSupported }
+    private var canShowAR: Bool { !demo && NavARController.isSupported && (phase == .tracking || phase == .navigating) }
 
     /// 底部卡片的几种状态
     enum Phase: Equatable { case noMap, idle, needFix, searching, needHeading, tracking, navigating, lost }
@@ -139,10 +139,10 @@ struct NavigateView: View {
         .fullScreenCover(isPresented: Binding(get: { customer && !demo && !onboardingDone }, set: { _ in })) {
             OnboardingView { onboardingDone = true }
         }
-        .onChange(of: onboardingDone) { _ in autoStartIfCustomer() }
+        .onChange(of: onboardingDone) { _ in autoStartPositioning() }
         // 顾客打开就开始定位（顾客都是冷启动，不用点「开始」）
-        .onAppear { autoStartIfCustomer() }
-        .onChange(of: phase == .noMap) { _ in autoStartIfCustomer() }
+        .onAppear { autoStartPositioning() }
+        .onChange(of: phase == .noMap) { _ in autoStartPositioning() }
         .onChange(of: engine.position) { _ in reportTelemetry() }
     }
 
@@ -244,8 +244,9 @@ struct NavigateView: View {
 
     // MARK: 浮层
 
-    /// 顾客模式（没有底部 Tab，设置从右上角进）
-    private var customer: Bool { onOpenSettings != nil }
+    /// 顾客模式（员工模式的员工工具在设置里）
+    @ObservedObject private var mode = AppMode.shared
+    private var customer: Bool { !mode.staff }
 
     /// 正在跟着路线走（点了「开始」）；预览路线时为 false
     private var inNav: Bool {
@@ -263,6 +264,7 @@ struct NavigateView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 } else {
                     topBar.padding(.horizontal, DS.Spacing.m)
+                        .opacity(detent == .large ? 0 : 1)
                         .transition(.opacity)
                 }
                 if let n = notice {
@@ -365,7 +367,8 @@ struct NavigateView: View {
                     Divider()
                     NavControlButton(label: "打开 AR 实景导航", systemImage: "arkit") {
                         AppLog.tap("导航·AR", "打开")
-                        if !navStarted { startNavigation() }
+                        // 预览路线时点 AR 等于开始导航；没选目的地就直接打开 AR（AR 页会提示先搜目的地）
+                        if previewing { startNavigation() }
                         showAR = true
                     }
                     .transition(.scale.combined(with: .opacity))
@@ -453,7 +456,7 @@ struct NavigateView: View {
 
     // 首页：搜索 + 状态 + 快速前往 + 全部地点
 
-    private var places: [NavPlace] { NavPlace.all(map: storeData.map, points: store.points) }
+    private var places: [NavPlace] { NavPlace.all(map: storeData.map, points: store.points, includeMarks: !customer) }
 
     private var filteredPlaces: [NavPlace] {
         let q = query.trimmingCharacters(in: .whitespaces)
@@ -482,8 +485,13 @@ struct NavigateView: View {
                         }
                     }
                     if places.isEmpty {
-                        Text("这张地图还没有标注地点。").font(.callout).foregroundStyle(DS.Palette.textSecondary)
-                            .frame(maxWidth: .infinity).padding(.vertical, DS.Spacing.xl)
+                        VStack(spacing: 6) {
+                            Image(systemName: "mappin.slash").font(.title2).foregroundStyle(DS.Palette.textTertiary)
+                            Text("这个场地还没有可以搜索的地点").font(.callout.weight(.medium))
+                            Text(customer ? "场地标注好房间和设施后，会显示在这里。" : "在地图库或高级控制台给房间起名字、设类别后会显示在这里。")
+                                .font(.footnote).foregroundStyle(DS.Palette.textSecondary).multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, DS.Spacing.xl)
                     } else if filteredPlaces.isEmpty {
                         Text("没有找到「\(query)」").font(.callout).foregroundStyle(DS.Palette.textSecondary)
                             .frame(maxWidth: .infinity).padding(.vertical, DS.Spacing.xl)
@@ -800,7 +808,7 @@ struct NavigateView: View {
     private var noMapState: some View {
         VStack {
             Spacer()
-            if onOpenSettings != nil {
+            if customer {
                 // 顾客：地图由云端自动下发，这里只给「重试」
                 EmptyStateView(systemImage: "map",
                                title: "这里还没有地图",
@@ -838,9 +846,10 @@ struct NavigateView: View {
         if engine.phase == .live && canAutoLocate { engine.startColdSearch() }
     }
 
-    private func autoStartIfCustomer() {
-        guard customer, !demo, onboardingDone, phase == .idle, engine.phase == .idle else { return }
-        AppLog.i("导航", "顾客模式：自动开始定位")
+    private func autoStartPositioning() {
+        // 顾客看过欢迎页才开始；员工模式直接开始
+        guard !demo, onboardingDone || !customer, phase == .idle, engine.phase == .idle else { return }
+        AppLog.i("导航", "打开即自动开始定位")
         startPositioning()
     }
 
