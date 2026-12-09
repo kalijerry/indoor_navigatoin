@@ -26,6 +26,9 @@ struct NavigateView: View {
     @State private var overviewToken = 0
     /// 轻提示（例如手机过热自动切回 2D）
     @State private var notice: String?
+    /// AR 实景导航（全屏，摄像头只负责显示）
+    @State private var showAR = false
+    private var canShowAR: Bool { !demo && phase == .navigating && NavARController.isSupported }
 
     /// 底部卡片的几种状态
     enum Phase: Equatable { case noMap, idle, needFix, searching, needHeading, tracking, navigating, lost }
@@ -97,6 +100,15 @@ struct NavigateView: View {
             }
             .presentationDetents([.medium, .large])
         }
+        .fullScreenCover(isPresented: $showAR) {
+            NavigateARView(engine: engine, onClose: { reason in
+                showAR = false
+                if let reason { notice = reason }
+            }) {
+                turnCard
+            }
+        }
+        .onChange(of: engine.navRoute == nil) { gone in if gone { showAR = false } }
         .onAppear { AppEngines.shared.prepareIfNeeded(); checkThermal() }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification).receive(on: RunLoop.main)) { _ in
             checkThermal()
@@ -315,6 +327,23 @@ struct NavigateView: View {
                 .buttonStyle(.plain)
                 .disabled(mapForCanvas == nil)
                 .accessibilityLabel(show3D ? "切换到 2D 地图" : "切换到 3D 地图")
+                if canShowAR {
+                    Button {
+                        Haptics.tap()
+                        AppLog.tap("导航·AR", "打开")
+                        showAR = true
+                    } label: {
+                        Text("AR")
+                            .font(.system(.footnote).weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: DS.minTap, height: DS.minTap)
+                            .background(Circle().fill(DS.Palette.accent))
+                            .shadow(color: .black.opacity(0.10), radius: 8, x: 0, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开 AR 实景导航")
+                    .transition(.scale.combined(with: .opacity))
+                }
             }
         }
     }
