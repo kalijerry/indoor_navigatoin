@@ -38,7 +38,7 @@ struct NavigateView: View {
     @State private var notice: String?
     /// AR 实景导航（全屏，摄像头只负责显示）
     @State private var showAR = false
-    private var canShowAR: Bool { !demo && phase == .navigating && NavARController.isSupported }
+    private var canShowAR: Bool { !demo && NavARController.isSupported && (phase == .tracking || phase == .navigating) }
 
     /// 底部卡片的几种状态
     enum Phase: Equatable { case noMap, idle, needFix, searching, needHeading, tracking, navigating, lost }
@@ -367,7 +367,8 @@ struct NavigateView: View {
                     Divider()
                     NavControlButton(label: "打开 AR 实景导航", systemImage: "arkit") {
                         AppLog.tap("导航·AR", "打开")
-                        if !navStarted { startNavigation() }
+                        // 预览路线时点 AR 等于开始导航；没选目的地就直接打开 AR（AR 页会提示先搜目的地）
+                        if previewing { startNavigation() }
                         showAR = true
                     }
                     .transition(.scale.combined(with: .opacity))
