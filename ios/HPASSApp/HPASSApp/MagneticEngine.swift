@@ -604,6 +604,7 @@ final class MagneticEngine: ObservableObject {
             pipe.rawWriter?.close(); pipe.rawWriter = nil
             pipe.carryMode = ""
         }
+        stopLiveCheckpoints()
         stopReviewRecording()
         uiPositionWriter?.close()
         uiPositionWriter = nil
@@ -651,10 +652,11 @@ final class MagneticEngine: ObservableObject {
                 if let wm { await wm.finish(upload: nil) }       // 不上传也要把 ARKit 停掉、刷新本机特征地图
                 return
             }
+            // 排在中途存档后面传完整的一份（同名覆盖）
             if let wm {
-                await wm.finish(upload: { await Telemetry.shared.upload(sessionDir: d) })
+                await wm.finish(upload: { await LiveSessionUploader.shared.finalUpload(dir: d) })
             } else {
-                _ = await Telemetry.shared.upload(sessionDir: d)
+                _ = await LiveSessionUploader.shared.finalUpload(dir: d)
             }
         }
     }
@@ -1287,6 +1289,50 @@ final class MagneticEngine: ObservableObject {
         liveStartThermal = ProcessInfo.processInfo.thermalState.rawValue
         queue.sync { pipe.imuWriter = imuW; pipe.rawWriter = rawW; pipe.bleWriter = bleW }
         writeLiveMeta(final: false)
+        startLiveCheckpoints()
+        LiveSessionUploader.shared.recoverMissing(excluding: d)
+    }
+
+    // MARK: 实时定位录制：中途存档上传（顾客导航很少点停止，见 LiveSessionUploader）
+
+    private static let checkpointIntervalSec: TimeInterval = 180
+    private var checkpointTimer: Timer?
+    private var backgroundObserver: NSObjectProtocol?
+
+    private func startLiveCheckpoints() {
+        stopLiveCheckpoints()
+        checkpointTimer = Timer.scheduledTimer(withTimeInterval: Self.checkpointIntervalSec, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkpointLiveRecording(reason: "定时") }
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                                                    object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.checkpointLiveRecording(reason: "退到后台") }
+        }
+    }
+
+    private func stopLiveCheckpoints() {
+        checkpointTimer?.invalidate()
+        checkpointTimer = nil
+        if let o = backgroundObserver { NotificationCenter.default.removeObserver(o); backgroundObserver = nil }
+    }
+
+    /// 把还在写的会话落盘、刷新 meta 和 track.csv，打包传一份。只读写文件，不碰定位。
+    func checkpointLiveRecording(reason: String) {
+        guard phase == .live, let d = liveFilesDir, Telemetry.shared.enabled else { return }
+        queue.async { [pipe] in
+            pipe.trackWriter?.flush()
+            pipe.imuWriter?.flush()
+            pipe.rawWriter?.flush()
+            pipe.bleWriter?.flush()
+            pipe.reviewWriter?.flush()
+        }
+        uiPositionWriter?.flush()
+        liveSignsWriter?.flush()
+        writeLiveMeta(final: false)
+        LiveSessionUploader.shared.checkpoint(dir: d, reason: reason) {
+            try? await Task.sleep(nanoseconds: 800_000_000)     // 等各写入队列把缓冲落盘
+            LiveSessionUploader.copyTrack(into: d)
+        }
     }
 
     private var liveWalkingDirectionRequested = false
@@ -1345,6 +1391,11 @@ final class MagneticEngine: ObservableObject {
         }
         if let b = bias { meta["mag_bias_ut"] = [b.0, b.1, b.2] }
         if let r = fitRms { meta["mag_bias_fit_rms_ut"] = r }
+        if !final {
+            // 中途存档的那份：还没结束（App 被杀掉时后台留下的就是最后一份存档）
+            meta["in_progress"] = true
+            meta["checkpoint_ms"] = Fmt.nowMs()
+        }
         if final {
             meta["end_ms"] = Fmt.nowMs()
             meta["battery_end"] = Double(UIDevice.current.batteryLevel)
@@ -1668,6 +1719,7 @@ final class MagneticEngine: ObservableObject {
     }
 
     func stopNavigation() {
+        if navLabel != nil { checkpointLiveRecording(reason: "结束导航") }
         nav?.stop()
         navRoute = nil
         navHint = nil
@@ -2271,6 +2323,7 @@ final class MagneticEngine: ObservableObject {
                 navRoute = nil
                 navHint = nil
                 navArrived = true
+                checkpointLiveRecording(reason: "到达")
             }
         }
     }
