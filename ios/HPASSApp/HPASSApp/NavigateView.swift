@@ -18,7 +18,6 @@ struct NavigateView: View {
     @ObservedObject private var tel = Telemetry.shared
 
     @State private var follow = true
-    @State private var floorIndex = 0
     @State private var detent: SheetDetent = .medium
     @State private var query = ""
     @FocusState private var searchFocused: Bool
@@ -341,6 +340,11 @@ struct NavigateView: View {
         case .needHeading: return "确认朝向"
         default: return "未定位"
         }
+    }
+
+    private var floors: [String] {
+        let name = (demo ? DemoMode.map.floorName : storeData.map?.floorName) ?? "1F"
+        return [name.count > 4 ? String(name.prefix(4)) : name]
     }
 
     private var sideControls: some View {
