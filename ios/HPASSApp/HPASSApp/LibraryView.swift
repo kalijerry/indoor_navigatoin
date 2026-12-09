@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor
 struct LibraryView: View {
     @Binding var tab: AppTab
+    /// 从设置全屏打开时的「完成」
+    var onClose: (() -> Void)? = nil
 
     @ObservedObject private var lib = MapLibrary.shared
     @ObservedObject private var cloud = CloudMaps.shared
@@ -32,6 +34,11 @@ struct LibraryView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("地图库")
+            .toolbar {
+                if let onClose {
+                    ToolbarItem(placement: .cancellationAction) { Button("完成", action: onClose) }
+                }
+            }
             .refreshable { await cloud.refresh() }
             .alert("重命名地图", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
                 TextField("名字", text: $newName)

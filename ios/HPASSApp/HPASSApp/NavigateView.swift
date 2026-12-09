@@ -139,10 +139,10 @@ struct NavigateView: View {
         .fullScreenCover(isPresented: Binding(get: { customer && !demo && !onboardingDone }, set: { _ in })) {
             OnboardingView { onboardingDone = true }
         }
-        .onChange(of: onboardingDone) { _ in autoStartIfCustomer() }
+        .onChange(of: onboardingDone) { _ in autoStartPositioning() }
         // 顾客打开就开始定位（顾客都是冷启动，不用点「开始」）
-        .onAppear { autoStartIfCustomer() }
-        .onChange(of: phase == .noMap) { _ in autoStartIfCustomer() }
+        .onAppear { autoStartPositioning() }
+        .onChange(of: phase == .noMap) { _ in autoStartPositioning() }
         .onChange(of: engine.position) { _ in reportTelemetry() }
     }
 
@@ -244,8 +244,9 @@ struct NavigateView: View {
 
     // MARK: 浮层
 
-    /// 顾客模式（没有底部 Tab，设置从右上角进）
-    private var customer: Bool { onOpenSettings != nil }
+    /// 顾客模式（员工模式的员工工具在设置里）
+    @ObservedObject private var mode = AppMode.shared
+    private var customer: Bool { !mode.staff }
 
     /// 正在跟着路线走（点了「开始」）；预览路线时为 false
     private var inNav: Bool {
@@ -800,7 +801,7 @@ struct NavigateView: View {
     private var noMapState: some View {
         VStack {
             Spacer()
-            if onOpenSettings != nil {
+            if customer {
                 // 顾客：地图由云端自动下发，这里只给「重试」
                 EmptyStateView(systemImage: "map",
                                title: "这里还没有地图",
@@ -838,9 +839,10 @@ struct NavigateView: View {
         if engine.phase == .live && canAutoLocate { engine.startColdSearch() }
     }
 
-    private func autoStartIfCustomer() {
-        guard customer, !demo, onboardingDone, phase == .idle, engine.phase == .idle else { return }
-        AppLog.i("导航", "顾客模式：自动开始定位")
+    private func autoStartPositioning() {
+        // 顾客看过欢迎页才开始；员工模式直接开始
+        guard !demo, onboardingDone || !customer, phase == .idle, engine.phase == .idle else { return }
+        AppLog.i("导航", "打开即自动开始定位")
         startPositioning()
     }
 

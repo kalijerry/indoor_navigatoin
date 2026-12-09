@@ -7,8 +7,8 @@ enum Features {
 }
 
 /// 三种身份：
-/// - 顾客（默认）：只有一屏地图导航，设置从地图右上角进入；只用云端（GitHub Actions）生成的正式地图；
-/// - 员工（`staff`）：多出底部 Tab「建图 / 地图库」和设置里的员工工具（采集、诊断）。设置 → 关于里连点版本号 5 次解锁；
+/// - 顾客（默认）：一屏地图导航，设置从地图右上角进入；只用云端（GitHub Actions）生成的正式地图；
+/// - 员工（`staff`）：设置里多出员工工具（建图、地图库、诊断）。设置 → 关于里连点版本号 5 次解锁；
 /// - 开发者（`developer`，只在员工模式里能开）：全部功能——本机生成地图、导入数据、高级控制台、实验功能。
 @MainActor
 final class AppMode: ObservableObject {
@@ -31,8 +31,9 @@ final class AppMode: ObservableObject {
     }
 }
 
-/// 员工模式的一级页面：导航 → 建图 → 地图库 → 设置。顾客模式只有导航一屏，见 docs/uiux-v2.md。
-enum AppTab: String, Hashable {
+/// App 里的几个页面。主界面只有导航一屏，其余从设置打开，见 docs/uiux-v2.md。
+enum AppTab: String, Hashable, Identifiable {
+    var id: String { rawValue }
     case navigate, mapping, library, settings
 
     var title: String {
@@ -46,7 +47,7 @@ enum AppTab: String, Hashable {
 }
 
 struct ContentView: View {
-    @State private var tab: AppTab = DemoMode.initialTab.flatMap(AppTab.init(rawValue:)) ?? .navigate
+    @State private var tab: AppTab = .navigate
     @ObservedObject private var storeData = StoreDataStore.shared
     @ObservedObject private var store = MagMapStore.shared
     @ObservedObject private var magCal = MagCalibrationCenter.shared
@@ -54,28 +55,37 @@ struct ContentView: View {
     @ObservedObject private var mode = AppMode.shared
     @State private var showSettings = false
 
-    /// 顾客：一屏地图，没有底部 Tab；员工：四个 Tab。
-    @ViewBuilder private var root: some View {
-        if mode.staff || (DemoMode.isOn && DemoMode.initialTab != nil) {
-            TabView(selection: $tab) {
-                NavigateView(tab: $tab)
-                    .tabItem { Label(AppTab.navigate.title, systemImage: "location.north.circle.fill") }
-                    .tag(AppTab.navigate)
+    /// 员工工具（建图 / 地图库）全屏打开
+    @State private var tool: AppTab?
 
-                MappingView(tab: $tab)
-                    .tabItem { Label(AppTab.mapping.title, systemImage: "figure.walk.motion") }
-                    .tag(AppTab.mapping)
+    /// 顾客和员工都是一屏地图；设置从右上角进，建图 / 地图库从设置里的「员工工具」全屏打开。
+    /// `tab` 当路由用：别的页把它设成 .mapping / .library / .settings 就打开对应的页，打开后马上回到 .navigate。
+    private var root: some View {
+        NavigateView(tab: $tab, onOpenSettings: { showSettings = true })
+    }
 
-                LibraryView(tab: $tab)
-                    .tabItem { Label(AppTab.library.title, systemImage: "map") }
-                    .tag(AppTab.library)
-
-                SettingsView(tab: $tab)
-                    .tabItem { Label(AppTab.settings.title, systemImage: "gearshape") }
-                    .tag(AppTab.settings)
+    private func route(_ t: AppTab) {
+        guard t != .navigate else { return }
+        tab = .navigate
+        switch t {
+        case .settings:
+            if tool != nil {
+                tool = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { showSettings = true }
+            } else {
+                showSettings = true
             }
-        } else {
-            NavigateView(tab: $tab, onOpenSettings: { showSettings = true })
+        case .mapping, .library:
+            guard mode.staff || DemoMode.isOn else { showSettings = true; return }
+            if showSettings {
+                // 先收起设置再弹全屏页，两个同时动 SwiftUI 会丢掉后一个
+                showSettings = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { tool = t }
+            } else {
+                tool = t
+            }
+        case .navigate:
+            break
         }
     }
 
@@ -84,19 +94,17 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings) {
             SettingsView(tab: $tab, presentedAsSheet: true)
         }
-        .onChange(of: mode.staff) { staff in
-            if !staff { tab = .navigate }
-        }
-        .onChange(of: tab) { newValue in
-            // 顾客模式没有其他页：跳到别的页（例如空状态里的按钮）就打开设置
-            if !mode.staff && newValue != .navigate && !DemoMode.isOn {
-                tab = .navigate
-                showSettings = true
-                return
+        .fullScreenCover(item: $tool) { t in
+            switch t {
+            case .mapping: MappingView(tab: $tab, onClose: { tool = nil })
+            default: LibraryView(tab: $tab, onClose: { tool = nil })
             }
-            Haptics.selection()
-            AppLog.tap("切换页面", newValue.title)
         }
+        .onChange(of: tab) { t in
+            if t != .navigate { AppLog.tap("打开页面", t.title) }
+            route(t)
+        }
+        .onAppear { if let t = DemoMode.initialTab.flatMap(AppTab.init(rawValue:)) { route(t) } }
         .onAppear {
             AppLog.i("应用", "启动")
             _ = MapLibrary.shared          // 第一次用：把现在的地图收进地图库

@@ -25,6 +25,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 if mode.staff {
+                    staffToolsSection
                     cloudSection
                     positioningSection
                     diagnosticsSection
@@ -105,6 +106,23 @@ struct SettingsView: View {
             Text("定位")
         } footer: {
             Text("定位只用手机的运动传感器和地磁，不需要摄像头。打开「用摄像头提高精度」后，手机竖着拿时才会开摄像头，更耗电。")
+        }
+    }
+
+    // MARK: 员工工具
+
+    private var staffToolsSection: some View {
+        Section {
+            Button { tab = .mapping } label: {
+                DSRowLabel(title: "建图", systemImage: "figure.walk.motion", tint: DS.Palette.mapping, subtitle: "走一遍采集地磁，生成 / 更新地图")
+            }
+            .foregroundStyle(DS.Palette.textPrimary)
+            Button { tab = .library } label: {
+                DSRowLabel(title: "地图库", systemImage: "map", tint: DS.Palette.info, subtitle: "切换、下载、管理地图")
+            }
+            .foregroundStyle(DS.Palette.textPrimary)
+        } header: {
+            Text("员工工具")
         }
     }
 
