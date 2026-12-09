@@ -14,6 +14,7 @@ final class WalkingDirectionTests: XCTestCase {
     private func simulate(_ scenario: Scenario, enabled: Bool = true) -> (rows: [FusionOutput], diagnostics: WalkingDirectionDiagnostics) {
         var cfg = FusionConfig.live(hasCorridors: false, compass: false, carryMotion: true, mapAreaM2: 500)
         cfg.walkingDirectionPDR = enabled
+        cfg.gaitDirectionPDR = false  // 这里比较混合估计和 #109 本身；步态方向另见 GaitDirectionTests
         cfg.outputIntervalMs = 0
         cfg.motion.internalClassifier = false
         cfg.motion.adaptiveStepDetection = false
