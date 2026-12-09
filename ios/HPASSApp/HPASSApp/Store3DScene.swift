@@ -387,7 +387,7 @@ final class Store3DScene {
         if pts.count >= 2, let band = Self.ribbon(pts, halfWidthM: 0.28, y: 0.06) {
             let m = Self.material(S3Color(red: 0.0, green: 0.55, blue: 1.0, alpha: 0.85), lit: false)
             m.isDoubleSided = true
-            m.readsFromDepthBuffer = false
+            // 路线和地面一起做深度测试：贴在地上，被家具挡住的那段就挡住（画在最上层看起来像浮在家具上面，2026-12-09 实测）
             band.firstMaterial = m
             let bn = SCNNode(geometry: band)
             bn.renderingOrder = 50
@@ -395,7 +395,6 @@ final class Store3DScene {
             if let arrows = Self.chevrons(pts, spacingCm: 150, sizeM: 0.22, y: 0.07) {
                 let w = Self.material(S3Color(white: 1, alpha: 1), lit: false)
                 w.isDoubleSided = true
-                w.readsFromDepthBuffer = false
                 arrows.firstMaterial = w
                 let an = SCNNode(geometry: arrows)
                 an.renderingOrder = 51

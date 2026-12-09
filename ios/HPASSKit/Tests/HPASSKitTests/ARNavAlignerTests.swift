@@ -37,22 +37,46 @@ final class ARNavAlignerTests: XCTestCase {
         XCTAssertLessThan(tr.toAR(pts[10].m).distance(to: pts[10].a), 40)
     }
 
-    func testSmallCorrectionSlidesBigOneSnaps() {
+    func testLockedRouteBarelyMovesThenRelocks() {
         let al = ARNavAligner()
         let pts = walk(phi: -1.2, o: Point2(0, 0))
         var t = 0.0
         for p in pts { t += 0.2; al.update(tSec: t, map: p.m, positionTrusted: true, ar: p.a, trackingNormal: true) }
+        XCTAssertTrue(al.locked)
         let a = pts.last!.a, m = pts.last!.m
-        // 地磁把位置往旁边修正 1 m：一次只滑过去一部分
+        // 锁住后地磁位置抖 1 m：画面里的路线几乎不动（0.2 s 内 < 3 cm）
+        t += 0.2
+        al.update(tSec: t, map: m + Point2(100, 0), positionTrusted: true, ar: a, trackingNormal: true)
+        XCTAssertLessThan(al.transform!.toMap(a).distance(to: m), 3)
+        // 抖回来：还在原地
+        t += 0.2
+        al.update(tSec: t, map: m, positionTrusted: true, ar: a, trackingNormal: true)
+        XCTAssertLessThan(al.transform!.toMap(a).distance(to: m), 3)
+        // 重新定位跳了 8 m：不马上跳
+        t += 0.2
+        al.update(tSec: t, map: m + Point2(800, 0), positionTrusted: true, ar: a, trackingNormal: true)
+        XCTAssertGreaterThan(al.transform!.toMap(a).distance(to: m + Point2(800, 0)), 700)
+        // 持续 3 s 以上：跳过去
+        for _ in 0..<16 {
+            t += 0.2
+            al.update(tSec: t, map: m + Point2(800, 0), positionTrusted: true, ar: a, trackingNormal: true)
+        }
+        XCTAssertLessThan(al.transform!.toMap(a).distance(to: m + Point2(800, 0)), 20)
+    }
+
+    func testBeforeLockSmallCorrectionSlides() {
+        let al = ARNavAligner()
+        al.maxResidualCm = 0      // 永远不算对齐好 → 不锁
+        let pts = walk(phi: 0.4, o: Point2(0, 0))
+        var t = 0.0
+        for p in pts { t += 0.2; al.update(tSec: t, map: p.m, positionTrusted: true, ar: p.a, trackingNormal: true) }
+        XCTAssertFalse(al.locked)
+        let a = pts.last!.a, m = pts.last!.m
         t += 0.2
         al.update(tSec: t, map: m + Point2(100, 0), positionTrusted: true, ar: a, trackingNormal: true)
         let moved = al.transform!.toMap(a).distance(to: m)
         XCTAssertGreaterThan(moved, 5)
         XCTAssertLessThan(moved, 40)
-        // 重新定位跳了 8 m：直接跳过去
-        t += 0.2
-        al.update(tSec: t, map: m + Point2(800, 0), positionTrusted: true, ar: a, trackingNormal: true)
-        XCTAssertLessThan(al.transform!.toMap(a).distance(to: m + Point2(800, 0)), 1)
     }
 
     func testLostAndTrackingLimitedHideRoute() {
