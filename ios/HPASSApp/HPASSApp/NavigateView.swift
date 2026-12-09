@@ -1,3 +1,4 @@
+import Combine
 import HPASSKit
 import SwiftUI
 
@@ -19,6 +20,12 @@ struct NavigateView: View {
     @State private var showSearch = false
     @State private var showPermissions = false
     @State private var resetToken = 0
+    /// 2D / 3D 视图（记住上次的选择）。3D 只是显示方式，定位完全一样。
+    @AppStorage("navigate3D") private var show3D = false
+    @StateObject private var model3D = Navigate3DModel()
+    @State private var overviewToken = 0
+    /// 轻提示（例如手机过热自动切回 2D）
+    @State private var notice: String?
 
     /// 底部卡片的几种状态
     enum Phase: Equatable { case noMap, idle, needFix, searching, needHeading, tracking, navigating, lost }
@@ -90,7 +97,10 @@ struct NavigateView: View {
             }
             .presentationDetents([.medium, .large])
         }
-        .onAppear { AppEngines.shared.prepareIfNeeded() }
+        .onAppear { AppEngines.shared.prepareIfNeeded(); checkThermal() }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification).receive(on: RunLoop.main)) { _ in
+            checkThermal()
+        }
         .onChange(of: engine.locState) { s in
             switch s {
             case .tracking: Haptics.success()
@@ -104,7 +114,47 @@ struct NavigateView: View {
 
     // MARK: 地图
 
-    private var mapLayer: some View {
+    @ViewBuilder private var mapLayer: some View {
+        // 设朝向要在 2D 里点地图，这时临时显示 2D
+        if show3D, demo || !engine.headingEditing, let map = mapForCanvas {
+            Navigate3DView(scene: model3D.ensure(map: map), state: state3D)
+        } else {
+            mapLayer2D
+        }
+    }
+
+    private var state3D: Navigate3DState {
+        let route = shownRoute
+        return Navigate3DState(
+            position: shownPosition,
+            headingRad: shownHeading,
+            headingReliable: demo ? true : (engine.isTracking && !engine.headingUncertain),
+            uncertaintyCm: shownUncertainty,
+            stale: !demo && engine.locState == .lost,
+            trail: demo ? (shownPosition == nil ? [] : DemoMode.trail) : (engine.phase == .live ? engine.trail : []),
+            route: route?.nodes.map(\.point) ?? [],
+            targets: route?.nodes.filter(\.isTarget).map(\.point) ?? [],
+            follow: follow,
+            overviewToken: overviewToken)
+    }
+
+    private func set3D(_ on: Bool) {
+        guard on != show3D else { return }
+        show3D = on
+        AppLog.tap("导航·视图", on ? "3D" : "2D")
+        if !on { model3D.release() }
+    }
+
+    /// 手机过热时自动回 2D（3D 渲染比 2D 费电）。用户可以再手动切回来。
+    private func checkThermal() {
+        let t = ProcessInfo.processInfo.thermalState
+        guard show3D, t == .serious || t == .critical else { return }
+        set3D(false)
+        notice = "手机温度较高，已切回 2D 地图以省电"
+        AppLog.w("3D", "过热（\(t.rawValue)），自动切回 2D")
+    }
+
+    private var mapLayer2D: some View {
         MapCanvas(map: mapForCanvas,
                   fingerprints: [],
                   trail: demo ? (shownPosition == nil ? [] : DemoMode.trail) : (engine.phase == .live ? engine.trail : []),
@@ -165,6 +215,12 @@ struct NavigateView: View {
             topBar
                 .padding(.horizontal, DS.Spacing.l)
                 .padding(.top, DS.Spacing.s)
+            if let n = notice {
+                ErrorBanner(message: n, onDismiss: { notice = nil })
+                    .padding(.horizontal, DS.Spacing.l)
+                    .padding(.top, DS.Spacing.s)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
             if let err = engine.lastError, !demo {
                 ErrorBanner(message: err, onDismiss: { engine.clearError() })
                     .padding(.horizontal, DS.Spacing.l)
@@ -243,7 +299,22 @@ struct NavigateView: View {
                 DSIconButton(systemImage: "map", label: "显示全图") {
                     follow = false
                     resetToken += 1
+                    overviewToken += 1
                 }
+                Button {
+                    Haptics.tap()
+                    set3D(!show3D)
+                } label: {
+                    Text(show3D ? "2D" : "3D")
+                        .font(.system(.footnote).weight(.bold))
+                        .foregroundStyle(DS.Palette.accent)
+                        .frame(width: DS.minTap, height: DS.minTap)
+                        .background(Circle().fill(.regularMaterial))
+                        .shadow(color: .black.opacity(0.10), radius: 8, x: 0, y: 3)
+                }
+                .buttonStyle(.plain)
+                .disabled(mapForCanvas == nil)
+                .accessibilityLabel(show3D ? "切换到 2D 地图" : "切换到 3D 地图")
             }
         }
     }
@@ -335,7 +406,7 @@ struct NavigateView: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("你在这里").font(DS.Typography.title)
-                    Text("位置偏了：长按地图上的正确位置即可修正")
+                    Text(show3D ? "位置偏了：切到 2D 后长按正确位置即可修正" : "位置偏了：长按地图上的正确位置即可修正")
                         .font(.footnote).foregroundStyle(DS.Palette.textSecondary)
                 }
                 Spacer()
