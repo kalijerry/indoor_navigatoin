@@ -10,6 +10,9 @@ import Foundation
 /// - 平移：map ≈ R(φ)·a + o。o 每次按当前点对算出目标值，再做时间常数 `smoothingSec` 的低通，
 ///   这样地磁把位置修正一下，AR 里的路线是滑过去的，不会一跳一跳；差得太远（> `snapCm`，比如重新定位）就直接跳过去。
 /// - 轨迹拟合的残差太大（地图轨迹和 ARKit 轨迹形状对不上）就不显示，回到「再走几步」。
+/// - **对齐后锁住**（2026-12-09 实测「路线不是锁在地上的」）：ARKit 自己在几十米内很稳，晃的是地磁位置（± 1 m）。
+///   所以第一次对齐好以后，平移只按 `lockedSmoothingSec`（10 s）、旋转按 `lockedRotationSec`（4 s）慢慢跟；地磁位置和画面差 3 m 以上、
+///   并且持续 3 s（`relockCm`、`relockAfterSec`，比如重新定位了），才一次跳过去。
 ///
 /// 只要没对齐、定位不可信、或 ARKit 跟踪不正常，就**不画路线**，只给提示：宁可不画，也不画错。
 public final class ARNavAligner {
@@ -28,8 +31,16 @@ public final class ARNavAligner {
 
     /// 低通的时间常数（秒）
     public var smoothingSec = 1.5
-    /// 平移差这么多（cm）以上直接跳过去，不慢慢滑
+    /// 平移差这么多（cm）以上直接跳过去，不慢慢滑（还没锁住时）
     public var snapCm = 500.0
+    /// 锁住后跟随地磁位置的时间常数（秒）
+    public var lockedSmoothingSec = 10.0
+    /// 锁住后旋转的时间常数（秒）：旋转来自最近 10 m 轨迹拟合，本身稳；刚对齐时只走了 3 m、误差几度，要能继续修正
+    public var lockedRotationSec = 4.0
+    /// 锁住后，差这么多（cm）以上……
+    public var relockCm = 300.0
+    /// ……并且持续这么久（秒），才跳过去重新对齐
+    public var relockAfterSec = 3.0
     /// 轨迹拟合残差（RMS，cm）超过它就认为没对齐
     public var maxResidualCm = 150.0
     /// ARKit 跟踪不正常持续这么久（秒）才算 trackingLimited（偶尔一帧不正常不闪）
@@ -48,6 +59,9 @@ public final class ARNavAligner {
     private var lastT: Double?
     private var badTrackingSince: Double?
     private var recent: [(a: Point2, m: Point2)] = []
+    /// 已经对齐过一次（锁住）
+    public private(set) var locked = false
+    private var farSince: Double?
 
     public init() {}
 
@@ -61,6 +75,8 @@ public final class ARNavAligner {
         lastT = nil
         badTrackingSince = nil
         recent.removeAll()
+        locked = false
+        farSince = nil
     }
 
     /// 喂一次数据，返回新的状态。
@@ -91,7 +107,7 @@ public final class ARNavAligner {
             if let p = phi {
                 // 旋转也平滑：每秒最多跟上差值的 1 − e^(−dt/τ)
                 let d = atan2(sin(newPhi - p), cos(newPhi - p))
-                phi = p + d * blend(dt)
+                phi = p + d * blend(dt, tau: locked ? lockedRotationSec : smoothingSec)
             } else {
                 phi = newPhi
             }
@@ -104,8 +120,22 @@ public final class ARNavAligner {
         let c = cos(phi), s = sin(phi)
         let ra = Point2(a.x * c - a.y * s, a.x * s + a.y * c)
         let target = m - ra
-        if let o = offset, o.distance(to: target) < snapCm {
-            offset = o + (target - o) * blend(dt)
+        if let o = offset {
+            let gap = o.distance(to: target)
+            if locked {
+                // 锁住：差得多且持续够久才跳，否则慢慢跟
+                if gap > relockCm { farSince = farSince ?? tSec } else { farSince = nil }
+                if let f = farSince, tSec - f >= relockAfterSec {
+                    offset = target
+                    farSince = nil
+                } else {
+                    offset = o + (target - o) * blend(dt, tau: lockedSmoothingSec)
+                }
+            } else if gap < snapCm {
+                offset = o + (target - o) * blend(dt, tau: smoothingSec)
+            } else {
+                offset = target
+            }
         } else {
             offset = target
         }
@@ -122,12 +152,13 @@ public final class ARNavAligner {
             status = .walkToAlign(progress: 0.5)
         } else {
             status = .ready
+            locked = true
         }
         return status
     }
 
-    private func blend(_ dt: Double) -> Double {
-        smoothingSec <= 0 ? 1 : 1 - exp(-dt / smoothingSec)
+    private func blend(_ dt: Double, tau: Double) -> Double {
+        tau <= 0 ? 1 : 1 - exp(-dt / tau)
     }
 
     /// 最近点对在当前旋转下的形状残差（各自去均值后的 RMS），不受平移影响。
