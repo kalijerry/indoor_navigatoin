@@ -24,6 +24,7 @@ public extension FusionConfig {
         cfg.stepLengthScale = stepLengthScale
         if let d = declinationDeg { cfg.magneticDeclinationDeg = d }
         cfg.motion.enabled = carryMotion
+        cfg.gaitDirectionPDR = true
         return cfg
     }
 }

@@ -168,6 +168,13 @@ public final class FusionEngine {
     private var pdrHeading = TurnAwarePDRHeading()
     private var walkingDirection = WalkingDirectionEstimator()
     public var walkingDirectionDiagnostics: WalkingDirectionDiagnostics { walkingDirection.diagnostics }
+    private var gait = GaitDirectionDetector()
+    public var gaitDirectionDiagnostics: GaitDirectionDiagnostics { gait.diagnostics }
+    /// 当前按哪个方向推步（相对手机航向，rad）。
+    private var gaitOffset = 0.0
+    /// 待定的步（证据和当前方向不符）：确认后按新方向重推，否定后按原方向补推。
+    private struct HeldStep { let lengthM: Double; let th: Double; let carriedM: Double; let carriedOffset: Double }
+    private var heldSteps: [HeldStep] = []
     /// 携带模式事件回调（`MagneticLocalizer.apply(_:)` 直接吃）。在引擎的串行队列上同步调用。
     public var onCarryEvent: ((CarryMotionEvent) -> Void)?
     /// 最近的携带模式事件（诊断 / 测试）。
@@ -383,6 +390,12 @@ public final class FusionEngine {
                                     dt: dt, step: event != nil)
         }
 
+        if gaitEnabled {
+            gait.record(tMs: s.tMs, accel: FusionVec3(s.ax, s.ay, s.az),
+                        up: s.upFromSample ?? attitude.up, forward: attitude.forwardAxis,
+                        yaw: attitude.theta)
+        }
+
         if !headingSeeded {
             // 位置先到、航向靠磁罗盘自动初始化的情况
             ekf.setHeading(attitude.theta, sigmaRad: FusionEngine.initHeadSigmaAuto)
@@ -407,12 +420,30 @@ public final class FusionEngine {
             syncHeading()
             stepCountValue += 1
             lastStepLengthM = event.lengthM
-            let remaining = FusionMath.clamp(event.lengthM - carriedM, 0.0, event.lengthM)
+            var remaining = FusionMath.clamp(event.lengthM - carriedM, 0.0, event.lengthM)
+            var offset = gaitOffset
+            if gaitEnabled {
+                let d = gait.step(tMs: event.tMs, handheld: gaitHandheld)
+                if d.flush { flushHeld(offset: d.offset) } else if !d.hold && !d.provisional { heldSteps.removeAll() }
+                if d.hold {
+                    heldSteps.append(HeldStep(lengthM: event.lengthM, th: ekf.th, carriedM: carriedM, carriedOffset: gaitOffset))
+                    remaining = 0
+                } else {
+                    redirectCarried(to: d.offset)
+                    offset = d.offset
+                    if d.provisional {
+                        // 已经整步推了（内插 + 剩余），重推时整步撤掉
+                        heldSteps.append(HeldStep(lengthM: event.lengthM, th: ekf.th, carriedM: event.lengthM, carriedOffset: d.offset))
+                    }
+                }
+                gaitOffset = offset
+            }
             ekf.propagateStep(lengthApplied: remaining,
                               lengthForNoise: event.lengthM,
                               sigmaLenRel: FusionEngine.stepLenSigmaRel,
                               sigmaHeadStep: max(motionOn ? stepHeadSigmaCurrent : FusionEngine.stepHeadSigma,
-                                                 config.walkingDirectionPDR ? walkingDirection.uncertaintyRad : 0))
+                                                 config.walkingDirectionPDR ? walkingDirection.uncertaintyRad : 0),
+                              directionOffset: offset)
             carriedM = 0
             if hasStep {
                 stepPeriodS = FusionMath.clamp(Double(event.tMs - lastStepTMs) / 1000.0,
@@ -535,6 +566,9 @@ public final class FusionEngine {
         headingHist.removeAll()
         pdrHeading = TurnAwarePDRHeading()
         walkingDirection = WalkingDirectionEstimator()
+        gait.reset()
+        gaitOffset = 0
+        heldSteps.removeAll()
         carryEvents.removeAll()
         stepper.weinbergK = CarryMotionTable.fallback.stepLengthK
     }
@@ -664,9 +698,39 @@ public final class FusionEngine {
         let v = lastStepLengthM / max(stepPeriodS, FusionEngine.minStepPeriodS)
         let adv = min(v * dt, cap - carriedM)
         guard adv > 0 else { return }
-        ekf.x += adv * sin(ekf.th)
-        ekf.y += adv * cos(ekf.th)
+        // 方向待定的步先不内插（否则确认成后退时点会先往前冲一段）。
+        if gaitEnabled && gait.isHolding { return }
+        ekf.x += adv * sin(ekf.th + gaitOffset)
+        ekf.y += adv * cos(ekf.th + gaitOffset)
         carriedM += adv
+    }
+
+    /// 混合行走方向（walkingDirectionPDR，默认关）自己估手机—行走夹角，两者不叠加。
+    private var gaitEnabled: Bool { config.gaitDirectionPDR && !config.walkingDirectionPDR }
+
+    /// 看屏 / 竖持（或没开携带模式分类）时手机前向 = 人面朝的方向，才判断倒走 / 横走。
+    private var gaitHandheld: Bool {
+        guard config.motion.enabled else { return true }
+        switch activeCarry {
+        case .texting, .upright, .unknown, .still: return true
+        default: return false
+        }
+    }
+
+    /// 本步内插已按旧方向走了 carriedM，方向变了就把这段挪到新方向上。
+    private func redirectCarried(to offset: Double) {
+        guard carriedM > 0, abs(FusionMath.wrapPi(offset - gaitOffset)) > 1e-9 else { return }
+        ekf.x += carriedM * (sin(ekf.th + offset) - sin(ekf.th + gaitOffset))
+        ekf.y += carriedM * (cos(ekf.th + offset) - cos(ekf.th + gaitOffset))
+    }
+
+    /// 补推攒着的步：撤掉当时已内插的部分，整步按 offset 推。
+    private func flushHeld(offset: Double) {
+        for h in heldSteps {
+            ekf.x += h.lengthM * sin(h.th + offset) - h.carriedM * sin(h.th + h.carriedOffset)
+            ekf.y += h.lengthM * cos(h.th + offset) - h.carriedM * cos(h.th + h.carriedOffset)
+        }
+        heldSteps.removeAll()
     }
 }
 

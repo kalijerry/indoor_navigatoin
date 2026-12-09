@@ -346,6 +346,6 @@ if let depthPath = arg("--depth"), !storeMap.physicalShelves.isEmpty {
     print("        误差很大说明深度换算、货架摆放与地图不一致，先不要打开。")
 }
 print("\(liveProfile ? "跟踪候选" : "显示位置")跳变（相邻两次 > 2 m）：\(jumps) 次")
-if !useVIO { print(fusion.walkingDirectionDiagnostics.line) }
+if !useVIO { print(fusion.walkingDirectionDiagnostics.line); print(fusion.gaitDirectionDiagnostics.line) }
 print("磁场可信度：发现系统重新校准 \(trustMon.jumpCount) 次；磁场来源 \(useRaw ? "原始磁力计减偏置" : "iOS 校准后")")
 if let path = arg("--out") { try? out.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8) }

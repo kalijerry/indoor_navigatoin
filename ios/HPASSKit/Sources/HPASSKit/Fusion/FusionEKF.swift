@@ -118,10 +118,11 @@ struct FusionEKFState {
     ///   - lengthForNoise: 本步的完整步长（m），用于雅可比和过程噪声 —— 协方差要反映整步的影响。
     ///   - sigmaLenRel: 步长相对误差（1σ）。
     ///   - sigmaHeadStep: 单步内的航向误差（1σ，rad）。
+    /// `directionOffset`：行走方向相对航向 θ 的偏角（后退 = π，横走 = ±π/2，见 GaitDirectionDetector）。
     mutating func propagateStep(lengthApplied: Double, lengthForNoise: Double,
-                                sigmaLenRel: Double, sigmaHeadStep: Double) {
-        let s = sin(th)
-        let c = cos(th)
+                                sigmaLenRel: Double, sigmaHeadStep: Double, directionOffset: Double = 0) {
+        let s = sin(th + directionOffset)
+        let c = cos(th + directionOffset)
         let la = lengthApplied.isFinite ? max(lengthApplied, 0) : 0
         let ln = lengthForNoise.isFinite ? max(lengthForNoise, 0.05) : 0.05
 
