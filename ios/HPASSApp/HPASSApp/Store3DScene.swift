@@ -29,6 +29,17 @@ final class Store3DScene {
     private let paintNode = SCNNode()
     private let avatarRoot = SCNNode()
     private let ringNode = SCNNode()
+    private let coneNode = SCNNode()
+    private let routeNode = SCNNode()
+    private let targetNode = SCNNode()
+    private let avatarMat = Store3DScene.material(Store3DScene.avatarBlue)
+    private let ringMat = Store3DScene.material(Store3DScene.avatarBlue.withAlphaComponent(0.55), lit: false)
+    private var routeSignature = ""
+    private var trailSignature = ""
+    private var stale = false
+    /// 跟随视角的相机朝向（弧度，平滑过的）。航向不可信时保持不动，避免画面来回甩。
+    private var cameraYaw = 0.0
+    private var cameraYawSet = false
 
     private let widthM: Double
     private let heightM: Double
@@ -60,7 +71,7 @@ final class Store3DScene {
         content = (max(minX, 0) / 100, max(minZ, 0) / 100, min(maxX, map.width) / 100, min(maxZ, map.height) / 100)
 
         scene.rootNode.addChildNode(world)
-        for n in [shelvesNode, coverageNode, pointsNode, trailNode, fieldNode, paintNode, avatarRoot] { world.addChildNode(n) }
+        for n in [shelvesNode, coverageNode, pointsNode, trailNode, fieldNode, paintNode, routeNode, targetNode, avatarRoot] { world.addChildNode(n) }
         scene.background.contents = S3Color(white: 0.94, alpha: 1)
 
         buildFloor()
@@ -306,20 +317,23 @@ final class Store3DScene {
 
     // MARK: 当前位置与轨迹
 
+    private static let avatarBlue = S3Color(red: 0.05, green: 0.4, blue: 0.95, alpha: 1)
+    private static let staleGray = S3Color(white: 0.55, alpha: 1)
+
     private func buildAvatar() {
         let cone = SCNCone(topRadius: 0, bottomRadius: 0.32, height: 0.9)
-        cone.firstMaterial = Self.material(S3Color(red: 0.05, green: 0.4, blue: 0.95, alpha: 1))
-        let c = SCNNode(geometry: cone)
-        c.eulerAngles = SCNVector3(Double.pi / 2, 0, 0)       // 锥尖朝 +z，即地图 +y（航向 0）
-        c.position = SCNVector3(0, 0.35, 0.65)
+        cone.firstMaterial = avatarMat
+        coneNode.geometry = cone
+        coneNode.eulerAngles = SCNVector3(Double.pi / 2, 0, 0)       // 锥尖朝 +z，即地图 +y（航向 0）
+        coneNode.position = SCNVector3(0, 0.35, 0.65)
         let body = SCNSphere(radius: 0.26)
-        body.firstMaterial = Self.material(S3Color(red: 0.05, green: 0.4, blue: 0.95, alpha: 1))
+        body.firstMaterial = avatarMat
         let b = SCNNode(geometry: body)
         b.position = SCNVector3(0, 0.3, 0)
-        avatarRoot.addChildNode(c)
+        avatarRoot.addChildNode(coneNode)
         avatarRoot.addChildNode(b)
         let tube = SCNTube(innerRadius: 0.94, outerRadius: 1.0, height: 0.02)
-        tube.firstMaterial = Self.material(S3Color(red: 0.05, green: 0.4, blue: 0.95, alpha: 0.55), lit: false)
+        tube.firstMaterial = ringMat
         ringNode.geometry = tube
         ringNode.position = SCNVector3(0, 0.04, 0)
         avatarRoot.addChildNode(ringNode)
@@ -327,18 +341,137 @@ final class Store3DScene {
     }
 
     /// 位置（cm）、朝向（弧度，0 = 地图 +y，dx = sin，dy = cos）、1σ 不确定度（cm）。position 为 nil 时隐藏。
-    func setPose(position: Point2?, headingRad: Double, uncertaintyCm: Double) {
+    /// `headingReliable` = false 时不画朝向箭头，跟随视角也不跟着转。
+    func setPose(position: Point2?, headingRad: Double, uncertaintyCm: Double, headingReliable: Bool = true) {
         guard let p = position else { avatarRoot.isHidden = true; return }
         avatarRoot.isHidden = false
         avatarPos = SCNVector3(p.x / 100, 0, p.y / 100)
         avatarHeading = headingRad
         avatarRoot.position = avatarPos
         avatarRoot.eulerAngles = SCNVector3(0, headingRad, 0)
+        coneNode.isHidden = !headingReliable
         let r = max(uncertaintyCm / 100, 0.3)
         ringNode.scale = SCNVector3(r, 1, r)
+        if headingReliable {
+            if !cameraYawSet { cameraYaw = headingRad; cameraYawSet = true }
+            // 平滑：每次只转差值的 35%，走路时手机晃动不会让画面跟着抖
+            let d = atan2(sin(headingRad - cameraYaw), cos(headingRad - cameraYaw))
+            cameraYaw += d * 0.35
+        }
+    }
+
+    /// 位置不可信（信号弱、暂停更新）时人形和圆环变灰。
+    func setStale(_ s: Bool) {
+        guard s != stale else { return }
+        stale = s
+        avatarMat.diffuse.contents = s ? Self.staleGray : Self.avatarBlue
+        ringMat.diffuse.contents = (s ? Self.staleGray : Self.avatarBlue).withAlphaComponent(0.55)
+    }
+
+    // MARK: 导航路线
+
+    /// 导航路线：地上一条宽带 + 每 1.5 m 一个白色箭头指向前进方向；目标处立一根红色标。空数组清掉。
+    /// 路线没变就不重建。
+    func setRoute(_ pts: [Point2], targets: [Point2]) {
+        let sig = pts.map { "\(Int($0.x)),\(Int($0.y))" }.joined(separator: ";") + "|" + targets.map { "\(Int($0.x)),\(Int($0.y))" }.joined(separator: ";")
+        guard sig != routeSignature else { return }
+        routeSignature = sig
+        routeNode.childNodes.forEach { $0.removeFromParentNode() }
+        targetNode.childNodes.forEach { $0.removeFromParentNode() }
+        if pts.count >= 2, let band = Self.ribbon(pts, halfWidthM: 0.28, y: 0.06) {
+            let m = Self.material(S3Color(red: 0.0, green: 0.55, blue: 1.0, alpha: 0.85), lit: false)
+            m.isDoubleSided = true
+            band.firstMaterial = m
+            routeNode.addChildNode(SCNNode(geometry: band))
+            if let arrows = Self.chevrons(pts, spacingCm: 150, sizeM: 0.22, y: 0.07) {
+                let w = Self.material(S3Color(white: 1, alpha: 1), lit: false)
+                w.isDoubleSided = true
+                arrows.firstMaterial = w
+                routeNode.addChildNode(SCNNode(geometry: arrows))
+            }
+        }
+        let red = Self.material(S3Color(red: 0.92, green: 0.2, blue: 0.22, alpha: 1))
+        let disk = Self.material(S3Color(red: 0.92, green: 0.2, blue: 0.22, alpha: 0.35), lit: false)
+        for t in targets {
+            let holder = SCNNode()
+            holder.position = SCNVector3(t.x / 100, 0, t.y / 100)
+            let pole = SCNCylinder(radius: 0.05, height: 2.0)
+            pole.firstMaterial = red
+            let pn = SCNNode(geometry: pole)
+            pn.position = SCNVector3(0, 1.0, 0)
+            let ball = SCNSphere(radius: 0.22)
+            ball.firstMaterial = red
+            let bn = SCNNode(geometry: ball)
+            bn.position = SCNVector3(0, 2.1, 0)
+            let base = SCNCylinder(radius: 0.6, height: 0.01)
+            base.firstMaterial = disk
+            let dn = SCNNode(geometry: base)
+            dn.position = SCNVector3(0, 0.065, 0)
+            for n in [pn, bn, dn] { holder.addChildNode(n) }
+            targetNode.addChildNode(holder)
+        }
+    }
+
+    /// 折线 → 贴地的带子（三角形）。
+    static func ribbon(_ pts: [Point2], halfWidthM w: Double, y: Double) -> SCNGeometry? {
+        guard pts.count >= 2 else { return nil }
+        var verts: [SCNVector3] = [], idx: [Int32] = []
+        for i in 0..<pts.count {
+            let p = pts[i]
+            let a = pts[max(i - 1, 0)], b = pts[min(i + 1, pts.count - 1)]
+            var dx = b.x - a.x, dy = b.y - a.y
+            let l = (dx * dx + dy * dy).squareRoot()
+            if l < 1e-6 { dx = 1; dy = 0 } else { dx /= l; dy /= l }
+            let nx = -dy * w, nz = dx * w
+            verts.append(SCNVector3(p.x / 100 + nx, y, p.y / 100 + nz))
+            verts.append(SCNVector3(p.x / 100 - nx, y, p.y / 100 - nz))
+            if i > 0 {
+                let k = Int32(i * 2)
+                idx += [k - 2, k - 1, k, k - 1, k + 1, k]
+            }
+        }
+        return SCNGeometry(sources: [SCNGeometrySource(vertices: verts)],
+                           elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
+    }
+
+    /// 沿折线每隔 `spacingCm` 放一个贴地的 V 形箭头（尖朝前进方向）。
+    static func chevrons(_ pts: [Point2], spacingCm: Double, sizeM s: Double, y: Double) -> SCNGeometry? {
+        var verts: [SCNVector3] = [], idx: [Int32] = []
+        var carry = spacingCm / 2
+        for i in 1..<max(pts.count, 1) {
+            let a = pts[i - 1], b = pts[i]
+            let len = a.distance(to: b)
+            guard len > 1 else { continue }
+            let fx = (b.x - a.x) / len, fz = (b.y - a.y) / len
+            let nx = -fz, nz = fx
+            var d = carry
+            while d < len {
+                let cx = (a.x + fx * d) / 100, cz = (a.y + fz * d) / 100
+                // V 形：两条斜边，各是一个细长四边形
+                let tip = (cx + fx * s * 0.5, cz + fz * s * 0.5)
+                let th = s * 0.28
+                for side in [1.0, -1.0] {
+                    let tail = (cx - fx * s * 0.5 + nx * s * side, cz - fz * s * 0.5 + nz * s * side)
+                    let k = Int32(verts.count)
+                    verts.append(SCNVector3(tip.0, y, tip.1))
+                    verts.append(SCNVector3(tip.0 - fx * th, y, tip.1 - fz * th))
+                    verts.append(SCNVector3(tail.0, y, tail.1))
+                    verts.append(SCNVector3(tail.0 - fx * th, y, tail.1 - fz * th))
+                    idx += [k, k + 1, k + 2, k + 1, k + 3, k + 2]
+                }
+                d += spacingCm
+            }
+            carry = d - len
+        }
+        guard !verts.isEmpty else { return nil }
+        return SCNGeometry(sources: [SCNGeometrySource(vertices: verts)],
+                           elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
     }
 
     func setTrail(_ trail: [Point2]) {
+        let sig = "\(trail.count)/\(trail.first.map { "\(Int($0.x)),\(Int($0.y))" } ?? "")/\(trail.last.map { "\(Int($0.x)),\(Int($0.y))" } ?? "")"
+        guard sig != trailSignature else { return }
+        trailSignature = sig
         trailNode.childNodes.forEach { $0.removeFromParentNode() }
         guard trail.count >= 2 else { return }
         let w = 0.09
@@ -383,8 +516,10 @@ final class Store3DScene {
     }
 
     /// 跟随视角：在人身后偏上方，朝前看。
-    func followAvatar(back: Double = 6, up: Double = 3.6) {
-        let f = (x: sin(avatarHeading), z: cos(avatarHeading))
+    /// `smoothed` = true 时用平滑过的相机朝向（导航页），否则直接用人的朝向。
+    func followAvatar(back: Double = 6, up: Double = 3.6, smoothed: Bool = false) {
+        let h = smoothed && cameraYawSet ? cameraYaw : avatarHeading
+        let f = (x: sin(h), z: cos(h))
         cameraNode.position = SCNVector3(Double(avatarPos.x) - f.x * back, up, Double(avatarPos.z) - f.z * back)
         cameraNode.look(at: SCNVector3(Double(avatarPos.x) + f.x * 3, 0.6, Double(avatarPos.z) + f.z * 3))
     }
