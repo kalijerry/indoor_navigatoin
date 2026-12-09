@@ -26,6 +26,8 @@ struct NavigateView: View {
     /// 点了「开始」：顶部横幅 + 底部剩余时间
     @State private var navStarted = false
     @State private var startedAt: Date?
+    /// 顾客第一次打开看过欢迎页没有
+    @AppStorage("onboardingDone") private var onboardingDone = false
     @State private var showPermissions = false
     @State private var resetToken = 0
     /// 2D / 3D 视图（记住上次的选择）。3D 只是显示方式，定位完全一样。
@@ -133,6 +135,11 @@ struct NavigateView: View {
         }
         // 导航被别处停掉（高级控制台、到达后引擎自己结束）：界面复位
         .onChange(of: engine.navLabel == nil) { gone in if gone && !demo && (selected != nil || navStarted) { resetNavUI() } }
+        // 顾客第一次打开：欢迎页，点「继续」后才开始定位、弹权限框
+        .fullScreenCover(isPresented: Binding(get: { customer && !demo && !onboardingDone }, set: { _ in })) {
+            OnboardingView { onboardingDone = true }
+        }
+        .onChange(of: onboardingDone) { _ in autoStartIfCustomer() }
         // 顾客打开就开始定位（顾客都是冷启动，不用点「开始」）
         .onAppear { autoStartIfCustomer() }
         .onChange(of: phase == .noMap) { _ in autoStartIfCustomer() }
@@ -832,7 +839,7 @@ struct NavigateView: View {
     }
 
     private func autoStartIfCustomer() {
-        guard customer, !demo, phase == .idle, engine.phase == .idle else { return }
+        guard customer, !demo, onboardingDone, phase == .idle, engine.phase == .idle else { return }
         AppLog.i("导航", "顾客模式：自动开始定位")
         startPositioning()
     }
