@@ -1,11 +1,17 @@
 import SwiftUI
 
-/// 「设置」Tab：云端连接、诊断、开发者区域、关于。
+/// 设置。
 ///
-/// 原来散在各页的调试功能都收进「开发者」，打开开发者模式后才出现。
+/// - 顾客模式：从地图右上角弹出，只有场地、定位、关于三组；
+/// - 员工模式：一个 Tab，多出云端、诊断、员工 / 开发者工具。关于里连点版本号 5 次切到员工模式。
 @MainActor
 struct SettingsView: View {
     @Binding var tab: AppTab
+    /// 顾客模式从地图弹出时为 true：右上角有「完成」
+    var presentedAsSheet = false
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var versionTaps = 0
 
     @ObservedObject private var mode = AppMode.shared
     @ObservedObject private var tel = Telemetry.shared
@@ -18,17 +24,88 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                cloudSection
-                positioningSection
-                diagnosticsSection
-                developerSection
+                if mode.staff {
+                    cloudSection
+                    positioningSection
+                    diagnosticsSection
+                    developerSection
+                } else {
+                    venueSection
+                    customerPositioningSection
+                }
                 aboutSection
             }
             .navigationTitle("设置")
+            .toolbar {
+                if presentedAsSheet {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }.fontWeight(.semibold)
+                    }
+                }
+            }
         }
         .sheet(isPresented: $showRoomScan) { RoomScanView() }
         .sheet(isPresented: $showBLECollect) { CollectView() }
         .sheet(isPresented: $showBLELive) { LiveLocationView() }
+    }
+
+    // MARK: 顾客：场地
+
+    @ObservedObject private var lib = MapLibrary.shared
+    @ObservedObject private var cloud = CloudMaps.shared
+
+    private var venueSection: some View {
+        Section {
+            HStack {
+                DSRowLabel(title: "当前场地", systemImage: "map.fill", tint: DS.Palette.info)
+                Spacer()
+                MapPickerMenu(disabled: magnetic.phase != .idle)
+                    .foregroundStyle(DS.Palette.textSecondary)
+            }
+            Button {
+                Haptics.tap()
+                Task { await cloud.refresh() }
+            } label: {
+                HStack {
+                    DSRowLabel(title: "检查地图更新", systemImage: "arrow.triangle.2.circlepath", tint: DS.Palette.success)
+                    Spacer()
+                    if cloud.busy { ProgressView() }
+                }
+            }
+            .foregroundStyle(DS.Palette.textPrimary)
+            .disabled(cloud.busy || !tel.enabled)
+            // 还没连云端（新装、口令没配）就拿不到地图：给一个入口
+            if !tel.enabled {
+                NavigationLink {
+                    Form { TelemetrySection() }
+                        .navigationTitle("连接云端")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    DSRowLabel(title: "连接云端", systemImage: "icloud", tint: DS.Palette.info, subtitle: "连上后自动下载场地地图")
+                }
+            }
+        } header: {
+            Text("场地")
+        } footer: {
+            if let m = cloud.message { Text(m) }
+        }
+    }
+
+    // MARK: 顾客：定位
+
+    private var customerPositioningSection: some View {
+        Section {
+            Toggle(isOn: $backgroundPositioning) {
+                DSRowLabel(title: "锁屏后继续导航", systemImage: "lock.iphone", tint: DS.Palette.mapping)
+            }
+            Toggle(isOn: $magnetic.visualEnhancement) {
+                DSRowLabel(title: "用摄像头提高精度", systemImage: "camera.fill", tint: DS.Palette.neutral)
+            }
+        } header: {
+            Text("定位")
+        } footer: {
+            Text("定位只用手机的运动传感器和地磁，不需要摄像头。打开「用摄像头提高精度」后，手机竖着拿时才会开摄像头，更耗电。")
+        }
     }
 
     // MARK: 云端
@@ -149,6 +226,10 @@ struct SettingsView: View {
 
     @ViewBuilder private var developerSection: some View {
         Section {
+            Toggle(isOn: $mode.staff) {
+                DSRowLabel(title: "员工模式", systemImage: "person.badge.key", tint: DS.Palette.neutral,
+                           subtitle: "关掉后回到顾客看到的界面")
+            }
             Toggle(isOn: $mode.developer) {
                 DSRowLabel(title: "开发者模式", systemImage: "hammer", tint: DS.Palette.warning)
             }
@@ -182,7 +263,7 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("开发者")
+            Text("员工与开发者")
         } footer: {
             Text(mode.developer
                  ? "开发者模式：可以用本机生成的地图、导入数据、扫描房间和查看原始传感器数据。"
@@ -199,17 +280,16 @@ struct SettingsView: View {
                 Spacer()
                 Text(AppVersion.display).foregroundStyle(DS.Palette.textSecondary)
             }
-            HStack {
-                Text("构建时间")
-                Spacer()
-                Text(AppVersion.buildDateText).foregroundStyle(DS.Palette.textSecondary)
+            .contentShape(Rectangle())
+            .onTapGesture { versionTapped() }
+            .accessibilityHint(mode.staff ? "" : "连点 5 次打开员工模式")
+            if mode.staff {
+                HStack {
+                    Text("构建时间")
+                    Spacer()
+                    Text(AppVersion.buildDateText).foregroundStyle(DS.Palette.textSecondary)
+                }
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("只用手机的室内定位").font(.callout.weight(.semibold))
-                Text("地磁 + 惯性导航 + 视觉融合，蓝牙信标可选增强，不需要额外安装硬件。")
-                    .font(.footnote).foregroundStyle(DS.Palette.textSecondary)
-            }
-            .padding(.vertical, 2)
             NavigationLink {
                 ScrollView {
                     PermissionExplainer(items: PermissionExplainer.positioning).padding(DS.Spacing.l)
@@ -219,6 +299,20 @@ struct SettingsView: View {
                 DSRowLabel(title: "权限说明", systemImage: "hand.raised", tint: DS.Palette.success)
             }
         } header: { Text("关于") }
+    }
+
+    /// 连点版本号 5 次：切到员工模式（底部出现建图 / 地图库 Tab）
+    private func versionTapped() {
+        guard !mode.staff else { return }
+        versionTaps += 1
+        if versionTaps >= 5 {
+            versionTaps = 0
+            Haptics.success()
+            mode.staff = true
+            if presentedAsSheet { dismiss() }
+        } else if versionTaps >= 3 {
+            Haptics.tap()
+        }
     }
 }
 

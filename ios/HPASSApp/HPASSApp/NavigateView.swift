@@ -2,12 +2,14 @@ import Combine
 import HPASSKit
 import SwiftUI
 
-/// 「导航」Tab：全屏地图 + 状态胶囊 + 按状态切换的底部卡片。
+/// 导航页：全屏地图 + 底部抽屉（搜索 / 地点卡 / 剩余时间）+ 导航时顶部转向横幅。见 docs/uiux-v2.md。
 ///
 /// 只用现有的定位引擎（`AppEngines.shared.magnetic`），不改算法。原始数值都在「设置 → 开发者 → 高级控制台」里。
 @MainActor
 struct NavigateView: View {
     @Binding var tab: AppTab
+    /// 顾客模式没有底部 Tab，设置从右上角的按钮打开；员工模式为 nil（设置是一个 Tab）
+    var onOpenSettings: (() -> Void)? = nil
 
     @ObservedObject private var engine = AppEngines.shared.magnetic
     @ObservedObject private var store = MagMapStore.shared
@@ -16,8 +18,14 @@ struct NavigateView: View {
     @ObservedObject private var tel = Telemetry.shared
 
     @State private var follow = true
-    @State private var floorIndex = 0
-    @State private var showSearch = false
+    @State private var detent: SheetDetent = .medium
+    @State private var query = ""
+    @FocusState private var searchFocused: Bool
+    /// 选中的目的地（预览路线 / 导航中）
+    @State private var selected: NavPlace?
+    /// 点了「开始」：顶部横幅 + 底部剩余时间
+    @State private var navStarted = false
+    @State private var startedAt: Date?
     @State private var showPermissions = false
     @State private var resetToken = 0
     /// 2D / 3D 视图（记住上次的选择）。3D 只是显示方式，定位完全一样。
@@ -81,9 +89,6 @@ struct NavigateView: View {
             }
         }
         .background(DS.Palette.mapFloor.ignoresSafeArea())
-        .sheet(isPresented: $showSearch) {
-            DestinationSearchSheet(engine: engine) { follow = true }
-        }
         .sheet(isPresented: $showPermissions) {
             NavigationStack {
                 ScrollView {
@@ -120,7 +125,17 @@ struct NavigateView: View {
             default: break
             }
         }
-        .onChange(of: engine.navArrived) { arrived in if arrived { Haptics.success() } }
+        .onChange(of: engine.navArrived) { arrived in
+            if arrived && navStarted {
+                Haptics.success()
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { detent = .medium }
+            }
+        }
+        // 导航被别处停掉（高级控制台、到达后引擎自己结束）：界面复位
+        .onChange(of: engine.navLabel == nil) { gone in if gone && !demo && (selected != nil || navStarted) { resetNavUI() } }
+        // 顾客打开就开始定位（顾客都是冷启动，不用点「开始」）
+        .onAppear { autoStartIfCustomer() }
+        .onChange(of: phase == .noMap) { _ in autoStartIfCustomer() }
         .onChange(of: engine.position) { _ in reportTelemetry() }
     }
 
@@ -185,7 +200,7 @@ struct NavigateView: View {
                   onHeadingPoint: engine.phase == .live ? { engine.pointHeading(toward: $0) } : nil,
                   productStyle: true,
                   follow: follow && shownPosition != nil,
-                  followAnchor: CGPoint(x: 0.5, y: 0.42),
+                  followAnchor: CGPoint(x: 0.5, y: inNav ? 0.58 : 0.36),
                   onUserInteract: { follow = false },
                   smooth: true,
                   showsResetButton: false,
@@ -222,73 +237,108 @@ struct NavigateView: View {
 
     // MARK: 浮层
 
+    /// 顾客模式（没有底部 Tab，设置从右上角进）
+    private var customer: Bool { onOpenSettings != nil }
+
+    /// 正在跟着路线走（点了「开始」）；预览路线时为 false
+    private var inNav: Bool {
+        if demo { return phase == .navigating }
+        return engine.navLabel != nil && navStarted && !engine.navArrived
+    }
+    private var arrived: Bool { !demo && engine.navLabel != nil && navStarted && engine.navArrived }
+    private var previewing: Bool { !demo && engine.navLabel != nil && !navStarted }
+
     private var overlays: some View {
-        VStack(spacing: 0) {
-            topBar
-                .padding(.horizontal, DS.Spacing.l)
-                .padding(.top, DS.Spacing.s)
-            if let n = notice {
-                ErrorBanner(message: n, onDismiss: { notice = nil })
-                    .padding(.horizontal, DS.Spacing.l)
-                    .padding(.top, DS.Spacing.s)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-            if let err = engine.lastError, !demo {
-                ErrorBanner(message: err, onDismiss: { engine.clearError() })
-                    .padding(.horizontal, DS.Spacing.l)
-                    .padding(.top, DS.Spacing.s)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-            HStack {
-                Spacer()
-                sideControls
-            }
-            .padding(.horizontal, DS.Spacing.l)
-            .padding(.top, DS.Spacing.m)
-            Spacer()
-            bottomCard
+        ZStack(alignment: .top) {
+            VStack(spacing: DS.Spacing.s) {
+                if inNav {
+                    navBanner.padding(.horizontal, DS.Spacing.s)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                } else {
+                    topBar.padding(.horizontal, DS.Spacing.m)
+                        .transition(.opacity)
+                }
+                if let n = notice {
+                    ErrorBanner(message: n, onDismiss: { notice = nil })
+                        .padding(.horizontal, DS.Spacing.l)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                if let err = engine.lastError, !demo {
+                    ErrorBanner(message: err, onDismiss: { engine.clearError() })
+                        .padding(.horizontal, DS.Spacing.l)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                HStack {
+                    Spacer()
+                    sideControls
+                }
                 .padding(.horizontal, DS.Spacing.m)
-                .padding(.bottom, DS.Spacing.s)
+                .opacity(detent == .large ? 0 : 1)
+                Spacer()
+            }
+            .padding(.top, DS.Spacing.xs)
+
+            NavBottomSheet(detent: $detent, allowed: inNav ? [.peek] : (arrived ? [.medium] : SheetDetent.allCases)) {
+                sheetContent
+            }
         }
+        .animation(.spring(response: 0.4, dampingFraction: 0.86), value: inNav)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: phase)
     }
 
     private var topBar: some View {
         HStack(spacing: DS.Spacing.s) {
             HStack(spacing: 6) {
-                Image(systemName: "building.2")
-                    .foregroundStyle(DS.Palette.accent)
-                    .accessibilityHidden(true)
+                Circle().fill(venueDotColor).frame(width: 8, height: 8).accessibilityHidden(true)
                 if demo {
                     Text("示例场地").font(.footnote.weight(.semibold))
                 } else {
                     MapPickerMenu(disabled: engine.phase != .idle)
+                        .foregroundStyle(DS.Palette.textPrimary)
                 }
             }
-            .padding(.horizontal, DS.Spacing.m)
-            .frame(minHeight: 40)
-            .dsFloating(cornerRadius: 20)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 38)
+            .background(.regularMaterial, in: Capsule())
+            .shadow(color: .black.opacity(0.1), radius: 10, x: 0, y: 2)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("场地，\(venueStatusText)")
             Spacer(minLength: DS.Spacing.s)
-            statusPill
-                .padding(4)
-                .dsFloating(cornerRadius: 20)
+            if let onOpenSettings {
+                Button {
+                    Haptics.tap()
+                    onOpenSettings()
+                } label: {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 34))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(DS.Palette.textSecondary)
+                        .background(.regularMaterial, in: Circle())
+                        .shadow(color: .black.opacity(0.1), radius: 10, x: 0, y: 2)
+                        .frame(width: DS.minTap, height: DS.minTap)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("设置")
+            }
         }
     }
 
-    @ViewBuilder private var statusPill: some View {
+    private var venueDotColor: Color {
         switch phase {
-        case .noMap, .idle:
-            StatusPill(text: "未定位", systemImage: "location.slash", tone: .neutral)
-        case .needFix:
-            StatusPill(text: "等你定位", systemImage: "hand.tap", tone: .info)
-        case .searching:
-            StatusPill(text: "正在定位", tone: .info, busy: true)
-        case .needHeading:
-            StatusPill(text: "确认朝向", systemImage: "location.north.line", tone: .info)
-        case .tracking, .navigating:
-            StatusPill(text: "已定位 ±\(Fmt.f(max(shownUncertainty / 100, 0.5), 1)) m", systemImage: "location.fill", tone: .success)
-        case .lost:
-            StatusPill(text: "信号弱", systemImage: "exclamationmark.triangle.fill", tone: .warning)
+        case .tracking, .navigating: return DS.Palette.success
+        case .lost: return DS.Palette.warning
+        case .searching, .needFix, .needHeading: return DS.Palette.accent
+        default: return DS.Palette.neutral
+        }
+    }
+
+    private var venueStatusText: String {
+        switch phase {
+        case .tracking, .navigating: return "已定位"
+        case .lost: return "定位信号弱"
+        case .searching, .needFix: return "正在定位"
+        case .needHeading: return "确认朝向"
+        default: return "未定位"
         }
     }
 
@@ -298,244 +348,444 @@ struct NavigateView: View {
     }
 
     private var sideControls: some View {
-        VStack(spacing: DS.Spacing.m) {
-            FloorSwitcher(floors: floors, selection: $floorIndex)
-            VStack(spacing: DS.Spacing.s) {
-                DSIconButton(systemImage: follow ? "location.fill" : "location",
-                             label: follow ? "正在跟随我的位置" : "跟随我的位置",
-                             active: follow && shownPosition != nil) {
-                    follow = true
-                }
-                .disabled(shownPosition == nil)
-                .opacity(shownPosition == nil ? 0.5 : 1)
-                DSIconButton(systemImage: "map", label: "显示全图") {
-                    follow = false
-                    resetToken += 1
-                    overviewToken += 1
-                }
-                Button {
-                    Haptics.tap()
+        VStack(spacing: DS.Spacing.s) {
+            NavControlGroup {
+                NavControlButton(label: show3D ? "切换到 2D 地图" : "切换到 3D 地图", text: show3D ? "3D" : "2D", active: show3D) {
                     set3D(!show3D)
-                } label: {
-                    Text(show3D ? "2D" : "3D")
-                        .font(.system(.footnote).weight(.bold))
-                        .foregroundStyle(DS.Palette.accent)
-                        .frame(width: DS.minTap, height: DS.minTap)
-                        .background(Circle().fill(.regularMaterial))
-                        .shadow(color: .black.opacity(0.10), radius: 8, x: 0, y: 3)
                 }
-                .buttonStyle(.plain)
                 .disabled(mapForCanvas == nil)
-                .accessibilityLabel(show3D ? "切换到 2D 地图" : "切换到 3D 地图")
                 if canShowAR {
-                    Button {
-                        Haptics.tap()
+                    Divider()
+                    NavControlButton(label: "打开 AR 实景导航", systemImage: "arkit") {
                         AppLog.tap("导航·AR", "打开")
+                        if !navStarted { startNavigation() }
                         showAR = true
-                    } label: {
-                        Text("AR")
-                            .font(.system(.footnote).weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: DS.minTap, height: DS.minTap)
-                            .background(Circle().fill(DS.Palette.accent))
-                            .shadow(color: .black.opacity(0.10), radius: 8, x: 0, y: 3)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("打开 AR 实景导航")
                     .transition(.scale.combined(with: .opacity))
                 }
             }
-        }
-    }
-
-    // MARK: 底部卡片
-
-    private var bottomCard: some View {
-        VStack(alignment: .leading, spacing: DS.Spacing.m) {
-            Capsule().fill(DS.Palette.separator).frame(width: 36, height: 5)
-                .frame(maxWidth: .infinity)
-                .accessibilityHidden(true)
-            cardContent
-        }
-        .padding(.horizontal, DS.Spacing.l)
-        .padding(.top, DS.Spacing.s)
-        .padding(.bottom, DS.Spacing.l)
-        .dsFloating(cornerRadius: DS.Radius.sheet)
-    }
-
-    @ViewBuilder private var cardContent: some View {
-        switch phase {
-        case .noMap:
-            EmptyView()
-        case .idle:
-            VStack(alignment: .leading, spacing: DS.Spacing.s) {
-                Text("开始室内定位").font(DS.Typography.title)
-                Text("只用手机的运动传感器和地磁信号找到你的位置，不需要额外硬件，也不用摄像头。手机拿在手里看屏最准；放口袋、包里或打电话时也会继续定位，但这些携带方式还在实测验证中，可能找回得慢、偏得多。")
-                    .font(.callout).foregroundStyle(DS.Palette.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Button {
-                startPositioning()
-            } label: {
-                Label("开始定位", systemImage: "location.fill")
-            }
-            .buttonStyle(.dsPrimary)
-            Button("为什么需要这些权限？") { showPermissions = true }
-                .font(.footnote.weight(.medium))
-                .frame(maxWidth: .infinity)
-            // 只有连着云端后台（测试机）才有：上次实测上传后，直接在手机上看分析报告
-            if tel.enabled, let s = tel.lastLiveSession, let u = tel.reportURL(session: s) {
-                Link(destination: u) { Label("看上次实测的分析报告", systemImage: "doc.text.magnifyingglass") }
-                    .font(.footnote.weight(.medium))
-                    .frame(maxWidth: .infinity)
-            }
-        case .needFix:
-            Text("你在哪里？").font(DS.Typography.title)
-            Text(canAutoLocate ? "可以让 App 自动找你，也可以在地图上长按你所在的位置。"
-                               : "在地图上长按你所在的位置（这张地图还没有可用于自动定位的数据）。")
-                .font(.callout).foregroundStyle(DS.Palette.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if canAutoLocate {
-                Button {
-                    Haptics.tap()
-                    engine.startColdSearch()
-                } label: { Label("自动找我的位置", systemImage: "location.magnifyingglass") }
-                .buttonStyle(.dsPrimary)
-            }
-            stopButton
-        case .searching:
-            HStack(spacing: DS.Spacing.m) {
-                ProgressView().controlSize(.large)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("正在找你的位置").font(DS.Typography.title)
-                    if let s = engine.searchStarted {
-                        TimelineView(.periodic(from: s, by: 1)) { ctx in
-                            Text("已用 \(Int(ctx.date.timeIntervalSince(s))) 秒")
-                                .font(.footnote).monospacedDigit().foregroundStyle(DS.Palette.textSecondary)
-                        }
+            NavControlGroup {
+                if inNav {
+                    NavControlButton(label: follow ? "查看全程" : "回到我的位置", systemImage: follow ? "map" : "location.fill") {
+                        if follow { follow = false; resetToken += 1; overviewToken += 1 } else { follow = true }
+                    }
+                } else {
+                    NavControlButton(label: follow ? "正在跟随我的位置" : "跟随我的位置",
+                                     systemImage: follow && shownPosition != nil ? "location.fill" : "location") {
+                        if shownPosition == nil { notice = "还在定位，拿着手机往前走几步"; return }
+                        follow = true
+                    }
+                    Divider()
+                    NavControlButton(label: "显示全图", systemImage: "map") {
+                        follow = false
+                        resetToken += 1
+                        overviewToken += 1
                     }
                 }
             }
-            .accessibilityElement(children: .combine)
-            tipRow("figure.walk", "沿走廊正常往前走 10～20 米，不要原地转圈")
-            tipRow("hand.tap", "知道自己在哪：长按地图上的位置")
-            stopButton
-        case .needHeading:
+        }
+    }
+
+    // MARK: 抽屉内容
+
+    @ViewBuilder private var sheetContent: some View {
+        if arrived {
+            arrivedCard
+        } else if inNav {
+            navBar
+        } else if previewing, let place = selected {
+            placeCard(place)
+        } else {
+            switch phase {
+            case .noMap:
+                EmptyView()
+            case .idle:
+                startCard
+            case .needHeading:
+                headingCard
+            default:
+                homeContent
+            }
+        }
+    }
+
+    /// 员工模式：手动开始定位（顾客模式打开就自动开始）
+    private var startCard: some View {
+        VStack(alignment: .leading, spacing: DS.Spacing.m) {
+            Text("开始室内定位").font(DS.Typography.title)
+            Text("只用运动传感器和地磁，不需要摄像头。").font(.callout).foregroundStyle(DS.Palette.textSecondary)
+            Button { startPositioning() } label: { Label("开始定位", systemImage: "location.fill") }
+                .buttonStyle(.dsPrimary)
+            HStack {
+                Button("为什么需要这些权限？") { showPermissions = true }
+                Spacer()
+                // 只有连着云端后台（测试机）才有：上次实测上传后，直接在手机上看分析报告
+                if tel.enabled, let s = tel.lastLiveSession, let u = tel.reportURL(session: s) {
+                    Link("上次实测报告", destination: u)
+                }
+            }
+            .font(.footnote.weight(.medium))
+        }
+        .padding(.horizontal, DS.Spacing.l)
+    }
+
+    private var headingCard: some View {
+        VStack(alignment: .leading, spacing: DS.Spacing.m) {
             Text(engine.headingEditing ? "在地图上点一下你面朝的方向" : "确认你面朝的方向").font(DS.Typography.title)
-            Text("橙色箭头指向你正前方后点「确定」。也可以双击地图开始 / 结束。")
-                .font(.callout).foregroundStyle(DS.Palette.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text("箭头指向你正前方后点「确定」。").font(.callout).foregroundStyle(DS.Palette.textSecondary)
             Button(engine.headingEditing ? "确定" : "设置朝向") {
                 Haptics.tap()
                 engine.toggleHeadingEdit()
             }
             .buttonStyle(.dsPrimary)
-            stopButton
-        case .tracking:
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("你在这里").font(DS.Typography.title)
-                    Text(show3D ? "位置偏了：切到 2D 后长按正确位置即可修正" : "位置偏了：长按地图上的正确位置即可修正")
-                        .font(.footnote).foregroundStyle(DS.Palette.textSecondary)
-                }
-                Spacer()
-                Button(role: .destructive) { stopPositioning() } label: {
-                    Image(systemName: "stop.fill")
-                        .frame(width: 40, height: 40)
-                        .background(DS.Palette.danger.opacity(0.12), in: Circle())
-                        .foregroundStyle(DS.Palette.danger)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("停止定位")
+            Button("停止定位", role: .destructive) { stopPositioning() }
+                .buttonStyle(.dsSecondaryTint(DS.Palette.danger))
+        }
+        .padding(.horizontal, DS.Spacing.l)
+    }
+
+    // 首页：搜索 + 状态 + 快速前往 + 全部地点
+
+    private var places: [NavPlace] { NavPlace.all(map: storeData.map, points: store.points) }
+
+    private var filteredPlaces: [NavPlace] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return Array(places.prefix(80)) }
+        return Array(places.filter { $0.title.localizedCaseInsensitiveContains(q) || ($0.code?.localizedCaseInsensitiveContains(q) ?? false) }.prefix(80))
+    }
+
+    private var homeContent: some View {
+        VStack(spacing: DS.Spacing.m) {
+            NavSearchField(text: $query, focused: $searchFocused) {
+                query = ""
+                searchFocused = false
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { detent = .medium }
             }
-            Button {
-                showSearch = true
-            } label: {
-                HStack(spacing: DS.Spacing.s) {
-                    Image(systemName: "magnifyingglass")
-                    Text("搜索目的地").foregroundStyle(DS.Palette.textSecondary)
-                    Spacer()
+            .padding(.horizontal, DS.Spacing.l)
+            ScrollView {
+                VStack(alignment: .leading, spacing: DS.Spacing.m) {
+                    if !searchFocused && query.isEmpty {
+                        statusRow
+                        let quick = places.filter(\.isEssential).prefix(4)
+                        if !quick.isEmpty {
+                            sectionTitle("快速前往")
+                            HStack(alignment: .top, spacing: DS.Spacing.s) {
+                                ForEach(Array(quick)) { p in NavQuickButton(place: p) { choose(p) } }
+                            }
+                        }
+                    }
+                    if places.isEmpty {
+                        Text("这张地图还没有标注地点。").font(.callout).foregroundStyle(DS.Palette.textSecondary)
+                            .frame(maxWidth: .infinity).padding(.vertical, DS.Spacing.xl)
+                    } else if filteredPlaces.isEmpty {
+                        Text("没有找到「\(query)」").font(.callout).foregroundStyle(DS.Palette.textSecondary)
+                            .frame(maxWidth: .infinity).padding(.vertical, DS.Spacing.xl)
+                    } else {
+                        sectionTitle(query.isEmpty ? "全部地点" : "结果")
+                        LazyVStack(spacing: 0) {
+                            ForEach(filteredPlaces) { p in
+                                Button { choose(p) } label: {
+                                    NavPlaceRow(place: p, detail: distanceText(p))
+                                        .padding(.horizontal, DS.Spacing.m)
+                                }
+                                .buttonStyle(.plain)
+                                if p.id != filteredPlaces.last?.id { Divider().padding(.leading, 60) }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .background(DS.Palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
                 }
-                .padding(.horizontal, DS.Spacing.m)
-                .frame(minHeight: 46)
-                .background(DS.Palette.surfaceRaised.opacity(0.8), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, DS.Spacing.l)
+                .padding(.bottom, 40)
+            }
+            .scrollDismissesKeyboard(.immediately)
+        }
+        .onChange(of: searchFocused) { f in
+            if f { withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { detent = .large } }
+        }
+    }
+
+    @ViewBuilder private var statusRow: some View {
+        switch phase {
+        case .searching, .needFix:
+            NavStatusRow(tone: .locating, title: "正在确定你的位置", message: "拿着手机正常往前走，几步后就好")
+        case .lost:
+            NavStatusRow(tone: .weak, title: "定位信号弱", message: "走回常走的通道会自动恢复")
+        default:
+            EmptyView()
+        }
+    }
+
+    private func sectionTitle(_ t: String) -> some View {
+        Text(t).font(.footnote.weight(.semibold)).foregroundStyle(DS.Palette.textSecondary)
+            .padding(.leading, 4).padding(.top, 4)
+    }
+
+    private func distanceText(_ p: NavPlace) -> String? {
+        guard let here = engine.position, engine.phase == .live else { return nil }
+        return NavText.distance(here.distance(to: p.position) * 1.2)
+    }
+
+    // 地点卡：名称、开始 / 实景、距离 / 步行 / 到达、路线步骤
+
+    private func placeCard(_ p: NavPlace) -> some View {
+        let total = engine.navHint?.remainingDistance ?? engine.navRoute?.length ?? 0
+        return ScrollView {
+            VStack(alignment: .leading, spacing: DS.Spacing.l) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(p.title).font(.title.weight(.bold))
+                        Text("\(p.subtitle) · \(floors.first ?? "1F")").font(.subheadline).foregroundStyle(DS.Palette.textSecondary)
+                    }
+                    Spacer()
+                    Button { closePreview() } label: {
+                        Image(systemName: "xmark").font(.footnote.weight(.bold))
+                            .foregroundStyle(DS.Palette.textSecondary)
+                            .frame(width: 30, height: 30)
+                            .background(Color(uiColor: .tertiarySystemFill), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭")
+                }
+                HStack(spacing: DS.Spacing.s) {
+                    Button { startNavigation() } label: {
+                        Label(engine.navRoute == nil ? "开始" : "开始 · \(NavText.duration(total))", systemImage: "figure.walk")
+                    }
+                    .buttonStyle(.dsPrimary)
+                    .layoutPriority(1)
+                    if NavARController.isSupported {
+                        Button {
+                            startNavigation()
+                            showAR = true
+                        } label: { Label("实景", systemImage: "arkit") }
+                        .buttonStyle(.dsSecondary)
+                        .frame(maxWidth: 130)
+                    }
+                }
+                if engine.navRoute != nil {
+                    HStack(spacing: 0) {
+                        fact("距离", NavText.distance(total))
+                        Divider().frame(height: 34)
+                        fact("步行", NavText.duration(total)).padding(.leading, DS.Spacing.m)
+                        Divider().frame(height: 34)
+                        fact("到达", NavText.arrival(total)).padding(.leading, DS.Spacing.m)
+                    }
+                    .padding(.top, DS.Spacing.xs)
+                    if let r = engine.navRoute, !routeSteps(r, place: p).isEmpty {
+                        sectionTitle("路线")
+                        VStack(alignment: .leading, spacing: 0) {
+                            let steps = routeSteps(r, place: p)
+                            ForEach(Array(steps.enumerated()), id: \.offset) { i, s in
+                                HStack(alignment: .top, spacing: DS.Spacing.m) {
+                                    VStack(spacing: 0) {
+                                        Image(systemName: s.symbol)
+                                            .font(.footnote.weight(.bold)).foregroundStyle(.white)
+                                            .frame(width: 30, height: 30)
+                                            .background(i == steps.count - 1 ? p.style.tint : DS.Palette.accent, in: Circle())
+                                        if i < steps.count - 1 {
+                                            Capsule().fill(DS.Palette.accent.opacity(0.35)).frame(width: 3).frame(minHeight: 18)
+                                        }
+                                    }
+                                    Text(s.text).font(.body.weight(.medium)).padding(.top, 5)
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                } else {
+                    HStack(spacing: DS.Spacing.s) {
+                        ProgressView()
+                        Text("正在规划路线…").foregroundStyle(DS.Palette.textSecondary)
+                    }
+                }
+            }
+            .padding(.horizontal, DS.Spacing.l)
+            .padding(.bottom, 40)
+        }
+    }
+
+    private func fact(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(DS.Palette.textSecondary)
+            Text(value).font(.headline).monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private struct Step { let symbol: String; let text: String }
+
+    private func routeSteps(_ r: Route, place: NavPlace) -> [Step] {
+        var out: [Step] = []
+        var last = 0.0
+        for t in r.turns where t.direction != .straight {
+            let seg = NavText.distance(max(0, t.chainage - last))
+            switch t.direction {
+            case .left: out.append(Step(symbol: "arrow.turn.up.left", text: "\(out.isEmpty ? "直行" : "再走") \(seg)，左转"))
+            case .right: out.append(Step(symbol: "arrow.turn.up.right", text: "\(out.isEmpty ? "直行" : "再走") \(seg)，右转"))
+            case .uturn: out.append(Step(symbol: "arrow.uturn.down", text: "\(out.isEmpty ? "直行" : "再走") \(seg)，掉头"))
+            case .straight: break
+            }
+            last = t.chainage
+        }
+        out.append(Step(symbol: place.style.symbol, text: "\(out.isEmpty ? "直行" : "再走") \(NavText.distance(max(0, r.length - last)))，到达\(place.title)"))
+        return out
+    }
+
+    // 导航中：剩余时间 / 距离 / 结束
+
+    private var navBar: some View {
+        let rem = demo ? 2700 : (engine.navHint?.remainingDistance ?? engine.navRoute?.length ?? 0)
+        return HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(NavText.duration(rem))
+                    .font(.system(.title, design: .rounded).weight(.bold))
+                    .foregroundStyle(DS.Palette.success)
+                Text("\(NavText.distance(rem)) · \(NavText.arrival(rem)) 到达")
+                    .font(.subheadline).foregroundStyle(DS.Palette.textSecondary).monospacedDigit()
+            }
+            .accessibilityElement(children: .combine)
+            Spacer()
+            Button {
+                endNavigation()
+            } label: {
+                Text("结束").font(.headline).foregroundStyle(.white)
+                    .padding(.horizontal, 24).frame(height: 46)
+                    .background(DS.Palette.danger, in: Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("搜索目的地")
-        case .navigating:
-            turnCard
-        case .lost:
-            HStack(spacing: DS.Spacing.m) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.title2).foregroundStyle(DS.Palette.warning)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("定位信号弱").font(DS.Typography.title)
-                    Text("灰点是最后可信的位置。走回已建图的区域会自动恢复。")
-                        .font(.footnote).foregroundStyle(DS.Palette.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            .accessibilityLabel("结束导航")
+        }
+        .padding(.horizontal, DS.Spacing.l)
+    }
+
+    private var arrivedCard: some View {
+        VStack(spacing: DS.Spacing.s) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 30, weight: .bold)).foregroundStyle(.white)
+                .frame(width: 64, height: 64)
+                .background(DS.Palette.success, in: Circle())
+                .padding(.top, DS.Spacing.xs)
+            Text("已到达\(engine.navLabel.map { selected?.title ?? $0 } ?? "")").font(.title2.weight(.bold))
+            if let s = startedAt {
+                Text("用时 \(Self.durationText(Date().timeIntervalSince(s)))")
+                    .font(.subheadline).foregroundStyle(DS.Palette.textSecondary)
             }
-            tipRow("hand.tap", "也可以长按地图，手动告诉 App 你在哪")
-            stopButton
+            Button("完成") { endNavigation() }
+                .buttonStyle(.dsPrimary)
+                .padding(.top, DS.Spacing.m)
         }
+        .padding(.horizontal, DS.Spacing.l)
+        .accessibilityElement(children: .contain)
     }
 
-    private var stopButton: some View {
-        Button("停止定位", role: .destructive) { stopPositioning() }
-            .buttonStyle(.dsSecondaryTint(DS.Palette.danger))
+    static func durationText(_ s: TimeInterval) -> String {
+        let n = Int(s.rounded())
+        return n < 60 ? "\(n) 秒" : "\(n / 60) 分 \(n % 60) 秒"
     }
 
-    private func tipRow(_ icon: String, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: DS.Spacing.s) {
-            Image(systemName: icon).foregroundStyle(DS.Palette.accent).frame(width: 22).accessibilityHidden(true)
-            Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
-        }
-    }
+    // 顶部转向横幅
 
-    @ViewBuilder private var turnCard: some View {
+    @ViewBuilder private var navBanner: some View {
         if demo {
-            TurnCard(maneuver: .left, primary: "8 m 后左转", secondary: "前往 位置 A-12",
-                     remaining: "27 m", onEnd: {})
+            NavBanner(maneuver: .left, distance: "8 米", instruction: "左转", then: "然后到达 位置 A-12")
         } else {
-            TurnCard(maneuver: maneuver, primary: turnPrimary, secondary: engine.navLabel.map { "前往 \($0)" },
-                     remaining: engine.navHint.map { NavInstruction.meters($0.remainingDistance) },
-                     onEnd: { engine.stopNavigation(); Haptics.tap() })
+            let b = bannerContent
+            NavBanner(maneuver: b.0, distance: b.1, instruction: b.2, then: b.3)
         }
     }
 
-    private var maneuver: TurnCard.Maneuver {
-        if engine.navArrived { return .arrived }
-        guard let h = engine.navHint else { return .planning }
-        if h.isOffRoute { return .offRoute }
+    private var bannerContent: (NavBanner.Maneuver, String?, String, String?) {
+        let name = selected?.title ?? engine.navLabel ?? "目的地"
+        guard let h = engine.navHint else {
+            return (.wait, nil, engine.position == nil ? "等待定位…" : "正在规划路线…", nil)
+        }
+        if h.isOffRoute { return (.offRoute, nil, "偏离路线，正在重新规划", nil) }
+        if h.quality.pausesNavigation { return (.wait, nil, "正在确认位置…", nil) }
+        if h.quality == .coarse { return (.straight, nil, "先朝目的地方向走", nil) }
+        if h.remainingDistance <= NavInstruction.arriveCm { return (.arrive, nil, "快到了，\(name)就在附近", nil) }
         // 定位不够准时不出转向箭头（NAV-004）
-        guard h.quality.allowsTurnInstructions, let t = NavInstruction.nextTurn(h), t.distanceCm <= 1500 else { return .straight }
-        switch t.direction {
-        case .left: return .left
-        case .right: return .right
-        case .uturn: return .uturn
-        case .straight: return .straight
+        if h.quality.allowsTurnInstructions, let t = NavInstruction.nextTurn(h), t.direction != .straight, t.distanceCm <= 1500 {
+            let m: NavBanner.Maneuver = t.direction == .left ? .left : (t.direction == .right ? .right : .uturn)
+            let word = t.direction == .left ? "左转" : (t.direction == .right ? "右转" : "掉头")
+            return (m, NavText.distance(t.distanceCm), word, thenText(after: h.alongDistance + t.distanceCm, h: h, name: name))
         }
+        let d = h.distanceToNextTurn ?? h.remainingDistance
+        return (.straight, NavText.distance(d), "沿路线直行", thenText(after: h.alongDistance + d - 1, h: h, name: name))
     }
 
-    private var turnPrimary: String {
-        if engine.navArrived { return "已到达" }
-        guard let h = engine.navHint else { return engine.position == nil ? "等待定位…" : "正在规划路线…" }
-        if h.isOffRoute { return "偏离路线，正在重新规划" }
-        if h.quality.pausesNavigation { return "正在确认位置…" }
-        if h.quality == .coarse { return "位置还不太准，先朝目标方向走" }
-        // 是否到达只看 engine.navArrived（ArrivalPolicy 连续确认过）；剩余里程短只说快到了
-        if h.remainingDistance <= NavInstruction.arriveCm { return "快到了" }
-        if h.quality.allowsTurnInstructions, let t = NavInstruction.nextTurn(h), t.distanceCm <= 1500 {
-            let d = NavInstruction.meters(t.distanceCm)
+    private func thenText(after chainage: Double, h: NavHint, name: String) -> String? {
+        if let t = h.route.turns.first(where: { $0.chainage > chainage + 1 && $0.direction != .straight }) {
             switch t.direction {
-            case .left: return "\(d) 后左转"
-            case .right: return "\(d) 后右转"
-            case .uturn: return "\(d) 后掉头"
-            case .straight: return "继续直行"
+            case .left: return "然后左转"
+            case .right: return "然后右转"
+            case .uturn: return "然后掉头"
+            case .straight: return nil
             }
         }
-        return "沿路线直行"
+        return "然后到达\(name)"
+    }
+
+    /// AR 页底部用的提示（和顶部横幅同一份内容）
+    @ViewBuilder private var turnCard: some View {
+        navBanner
+    }
+
+    // MARK: 导航动作
+
+    private func choose(_ p: NavPlace) {
+        guard demo || engine.position != nil, engine.phase == .live else {
+            Haptics.warning()
+            notice = "还在定位，拿着手机往前走几步就能规划路线"
+            return
+        }
+        Haptics.tap()
+        searchFocused = false
+        query = ""
+        selected = p
+        navStarted = false
+        if let code = p.code, p.kind == .area, !code.hasPrefix("Room-") {
+            engine.navigateToShelf(code: code)
+        } else {
+            engine.navigate(to: p.position, label: p.title)
+        }
+        AppLog.tap("导航·目的地", p.title)
+        follow = false
+        resetToken += 1
+        overviewToken += 1
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { detent = .medium }
+    }
+
+    private func startNavigation() {
+        Haptics.success()
+        navStarted = true
+        startedAt = Date()
+        follow = true
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { detent = .peek }
+        AppLog.tap("导航·开始", selected?.title ?? engine.navLabel ?? "")
+    }
+
+    private func closePreview() {
+        Haptics.tap()
+        engine.stopNavigation()
+        resetNavUI()
+    }
+
+    private func endNavigation() {
+        Haptics.tap()
+        engine.stopNavigation()
+        resetNavUI()
+    }
+
+    private func resetNavUI() {
+        selected = nil
+        navStarted = false
+        startedAt = nil
+        showAR = false
+        follow = true
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) { detent = .medium }
     }
 
     // MARK: 空状态
@@ -543,13 +793,24 @@ struct NavigateView: View {
     private var noMapState: some View {
         VStack {
             Spacer()
-            EmptyStateView(systemImage: "map",
-                           title: "还没有可用的地图",
-                           message: "先在地图库里下载场地地图，或者自己走一遍生成地图，然后就能在室内定位和导航了。",
-                           actionTitle: "打开地图库",
-                           action: { tab = .library },
-                           secondaryTitle: "去建图",
-                           secondaryAction: { tab = .mapping })
+            if onOpenSettings != nil {
+                // 顾客：地图由云端自动下发，这里只给「重试」
+                EmptyStateView(systemImage: "map",
+                               title: "这里还没有地图",
+                               message: "连上网络后会自动下载这个场地的地图。",
+                               actionTitle: "重试",
+                               action: { Task { await CloudMaps.shared.refresh() } },
+                               secondaryTitle: "设置",
+                               secondaryAction: { onOpenSettings?() })
+            } else {
+                EmptyStateView(systemImage: "map",
+                               title: "还没有可用的地图",
+                               message: "先在地图库里下载场地地图，或者自己走一遍生成地图，然后就能在室内定位和导航了。",
+                               actionTitle: "打开地图库",
+                               action: { tab = .library },
+                               secondaryTitle: "去建图",
+                               secondaryAction: { tab = .mapping })
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity)
@@ -568,6 +829,12 @@ struct NavigateView: View {
         engine.startLive()
         // 有地图数据就直接开始自动找位置，用户只需要往前走
         if engine.phase == .live && canAutoLocate { engine.startColdSearch() }
+    }
+
+    private func autoStartIfCustomer() {
+        guard customer, !demo, phase == .idle, engine.phase == .idle else { return }
+        AppLog.i("导航", "顾客模式：自动开始定位")
+        startPositioning()
     }
 
     private func stopPositioning() {
@@ -590,117 +857,5 @@ struct NavigateView: View {
                                headingRad: engine.headingRad, loc: loc, ble: engine.bleTagsHeard,
                                extra: ["visualFixes": engine.visualFixes, "changedSpots": engine.changedSpots.count,
                                        "outside": engine.bleOutside])
-    }
-}
-
-// MARK: - 搜索目的地
-
-/// 目的地：地图里的区域 / 物体，加上手动标的点。
-struct DestinationSearchSheet: View {
-    @ObservedObject var engine: MagneticEngine
-    var onPick: () -> Void
-
-    @ObservedObject private var storeData = StoreDataStore.shared
-    @ObservedObject private var store = MagMapStore.shared
-    @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
-
-    private struct Place: Identifiable {
-        enum Kind { case area, point }
-        let id: String
-        let title: String
-        let subtitle: String
-        let kind: Kind
-        let code: String?
-        let position: Point2
-    }
-
-    private var places: [Place] {
-        var out: [Place] = []
-        if let m = storeData.map {
-            for s in m.shelves where s.kind == .standard || s.code.hasPrefix("Room-") {
-                let title: String
-                if s.code.hasPrefix("Room-") {
-                    let parts = s.code.split(separator: "-")
-                    title = parts.count >= 2 ? RoomCategory.label(String(parts[1])) : s.code
-                } else {
-                    title = "位置 \(s.code)"
-                }
-                out.append(Place(id: "s-" + s.code, title: title, subtitle: "地图上的区域", kind: .area,
-                                 code: s.code, position: Point2(s.x, s.y)))
-            }
-        }
-        for p in store.points {
-            out.append(Place(id: "p-" + p.id, title: "标记点 \(p.id)", subtitle: "手动标记的位置", kind: .point,
-                             code: nil, position: p.position))
-        }
-        return out
-    }
-
-    private var filtered: [Place] {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        let all = places
-        guard !q.isEmpty else { return Array(all.prefix(60)) }
-        return Array(all.filter { $0.title.localizedCaseInsensitiveContains(q) || ($0.code?.localizedCaseInsensitiveContains(q) ?? false) }.prefix(60))
-    }
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if places.isEmpty {
-                    EmptyStateView(systemImage: "mappin.slash", title: "这张地图还没有目的地",
-                                   message: "地图里没有标注区域。可以在「设置 → 开发者 → 高级控制台」里长按地图添加标记点。")
-                } else if filtered.isEmpty {
-                    EmptyStateView(systemImage: "magnifyingglass", title: "没有找到「\(query)」",
-                                   message: "换个关键词试试。")
-                } else {
-                    List(filtered) { p in
-                        Button {
-                            pick(p)
-                        } label: {
-                            HStack(spacing: DS.Spacing.m) {
-                                Image(systemName: p.kind == .area ? "square.dashed.inset.filled" : "mappin.circle.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(p.kind == .area ? DS.Palette.accent : DS.Palette.danger)
-                                    .frame(width: 30)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(p.title).foregroundStyle(DS.Palette.textPrimary)
-                                    Text(distanceText(p) ?? p.subtitle).font(.caption).foregroundStyle(DS.Palette.textSecondary)
-                                }
-                                Spacer()
-                                Image(systemName: "arrow.triangle.turn.up.right.circle.fill")
-                                    .font(.title2).foregroundStyle(DS.Palette.accent)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .accessibilityHint("开始导航")
-                    }
-                    .listStyle(.plain)
-                }
-            }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索区域或标记点")
-            .navigationTitle("去哪里")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
-    private func distanceText(_ p: Place) -> String? {
-        guard let here = engine.position else { return nil }
-        return "直线约 " + NavInstruction.meters(here.distance(to: p.position))
-    }
-
-    private func pick(_ p: Place) {
-        Haptics.success()
-        if let code = p.code, p.kind == .area, !code.hasPrefix("Room-") {
-            engine.navigateToShelf(code: code)
-        } else {
-            engine.navigate(to: p.position, label: p.title)
-        }
-        AppLog.tap("导航·目的地", p.title)
-        onPick()
-        dismiss()
     }
 }
