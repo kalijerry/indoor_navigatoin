@@ -264,6 +264,7 @@ struct NavigateView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 } else {
                     topBar.padding(.horizontal, DS.Spacing.m)
+                        .opacity(detent == .large ? 0 : 1)
                         .transition(.opacity)
                 }
                 if let n = notice {
@@ -454,7 +455,7 @@ struct NavigateView: View {
 
     // 首页：搜索 + 状态 + 快速前往 + 全部地点
 
-    private var places: [NavPlace] { NavPlace.all(map: storeData.map, points: store.points) }
+    private var places: [NavPlace] { NavPlace.all(map: storeData.map, points: store.points, includeMarks: !customer) }
 
     private var filteredPlaces: [NavPlace] {
         let q = query.trimmingCharacters(in: .whitespaces)
@@ -483,8 +484,13 @@ struct NavigateView: View {
                         }
                     }
                     if places.isEmpty {
-                        Text("这张地图还没有标注地点。").font(.callout).foregroundStyle(DS.Palette.textSecondary)
-                            .frame(maxWidth: .infinity).padding(.vertical, DS.Spacing.xl)
+                        VStack(spacing: 6) {
+                            Image(systemName: "mappin.slash").font(.title2).foregroundStyle(DS.Palette.textTertiary)
+                            Text("这个场地还没有可以搜索的地点").font(.callout.weight(.medium))
+                            Text(customer ? "场地标注好房间和设施后，会显示在这里。" : "在地图库或高级控制台给房间起名字、设类别后会显示在这里。")
+                                .font(.footnote).foregroundStyle(DS.Palette.textSecondary).multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, DS.Spacing.xl)
                     } else if filteredPlaces.isEmpty {
                         Text("没有找到「\(query)」").font(.callout).foregroundStyle(DS.Palette.textSecondary)
                             .frame(maxWidth: .infinity).padding(.vertical, DS.Spacing.xl)
