@@ -111,6 +111,8 @@ public struct FusionConfig {
     public var turnAwarePDR = false
     /// #109 手机航向 + IMU 估计的手机—行走夹角；转动含糊时仅临时扩大方向分布。
     public var walkingDirectionPDR = false
+    /// 手持看屏时从步态判断「倒着走 / 横着走」，按真实行走方向推步（见 GaitDirectionDetector）。
+    public var gaitDirectionPDR = false
     /// 步长整体缩放（默认 1）。用计步器的距离校正步长时，由调用方调整。
     public var stepLengthScale: Double = 1
     /// 是否启用通道约束。
