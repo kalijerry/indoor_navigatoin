@@ -4,7 +4,7 @@ import Foundation
 public enum SurveyPathScreening {
     /// 格号只在同一张图、同一几何版本和同一栅格下有意义。
     /// gridID 由调用方绑定楼层、坐标系、原点、格宽和行列布局；不能只用格数。
-    public struct Grid: Equatable {
+    public struct Grid: Equatable, Decodable {
         public let mapID: String
         public let geometryVersion: Int64
         public let gridID: String
@@ -18,7 +18,7 @@ public enum SurveyPathScreening {
 
     /// 一次真实完成的调查一条，重传沿用 walkID。调用方只提供获准使用的 survey；
     /// 不从定位、盲测、封存或云端累计涂色推断格证据。旧记录的未知值保留 nil。
-    public struct Summary: Equatable {
+    public struct Summary: Equatable, Decodable {
         public let walkID: String
         public var grid: Grid?
         public var capturedAtMs: Int64?
