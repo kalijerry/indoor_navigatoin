@@ -112,9 +112,12 @@ final class ColdMagneticSequenceTests: XCTestCase {
             Point2(150, 150), Point2(250, 150), Point2(350, 150), Point2(450, 150),
             Point2(450, 250), Point2(450, 350), Point2(450, 450), Point2(450, 550)
         ]
-        let cells: [MagneticFeature?] = (0..<64).map { index in
-            MagneticFeature(total: 50, vertical: 27 + Double(index * 13 % 17),
-                            horizontal: 18 + Double(index * 7 % 11))
+        let cells: [MagneticFeature?] = (0..<64).map { (index: Int) -> MagneticFeature? in
+            let verticalStep: Int = (index * 13) % 17
+            let horizontalStep: Int = (index * 7) % 11
+            let vertical: Double = 27.0 + Double(verticalStep)
+            let horizontal: Double = 18.0 + Double(horizontalStep)
+            return MagneticFeature(total: 50, vertical: vertical, horizontal: horizontal)
         }
         let sigma = MagneticFeature(total: 1, vertical: 1, horizontal: 1)
         let map = MagneticFieldMap(widthCm: 800, heightCm: 800, cellCm: 100, cells: cells,
