@@ -86,6 +86,83 @@ final class SustainedClusterTests: XCTestCase {
         XCTAssertNil(e.positionChange)
     }
 
+    /// 25% 留在发布锚点，75% 在墙另一侧 5.5 m 处。全云均值距锚点约 4.125 m，
+    /// 旧全云 RMS 约 4.76 m，虽已覆盖均值，却不足以覆盖最重簇。不能靠挪动锚点来通过。
+    func testReportedUncertaintyCoversPersistentCloudDisagreement() throws {
+        let l = localizer(wall: true)
+        l.config.honestUncertainty = true
+        l.includeDisplayUncertainty = true
+        l.config.reportScaleSigma = 0
+        l.config.corridorHeadingWeight = 0 // 隔离不确定度：两簇权重只由这个固定后验决定。
+        l.reset(start: Point2(275, 225), spreadCm: 0)
+        l.setParticleCloudForTesting { Point2($0 < 25 ? 275 : 825, 225) }
+
+        for tick in 1...4 {
+            // 交替开关诊断：不写 track 时也必须使用同一下限。
+            let recording = tick.isMultiple(of: 2)
+            let e = l.step(delta: Point2(0, 50), feature: sample, recordDiagnostics: recording)
+            XCTAssertEqual(e.updates, tick)
+            XCTAssertTrue(e.converged)
+            XCTAssertEqual(e.position.x, 275, accuracy: 1e-6)
+            XCTAssertEqual(e.position.y, 225 + 50 * Double(tick), accuracy: 1e-6)
+            let gap = e.position.distance(to: l.particleMean)
+            XCTAssertGreaterThan(gap, 400)
+            XCTAssertEqual(e.uncertaintyCm, 550 * sqrt(0.75), accuracy: 1e-6) // main: RMS, not the far mode
+            XCTAssertEqual(e.reportedUncertaintyCm, 550, accuracy: 1e-6)
+            XCTAssertEqual(l.estimate().uncertaintyCm, e.uncertaintyCm, accuracy: 1e-6)
+            XCTAssertEqual(l.estimate().reportedUncertaintyCm, e.reportedUncertaintyCm, accuracy: 1e-6)
+            // The two values straddle the default 500 cm reliable/degraded threshold.
+            var classifier = FixQualityClassifier()
+            let fix = LocalizationFix.from(e, timestampMs: Int64(tick), pdrHeadingRad: nil, classifier: &classifier)
+            XCTAssertEqual(fix.uncertaintyCm, e.uncertaintyCm)
+            XCTAssertEqual(fix.quality, .reliable)
+            if recording {
+                let d = try XCTUnwrap(e.publicationEvidence)
+                XCTAssertEqual(d.clusterGate, "path")
+                XCTAssertEqual(d.anchorMeanCm, gap, accuracy: 1e-6)
+                XCTAssertEqual(d.anchorBestCm, 550, accuracy: 1e-6)
+                XCTAssertEqual(d.bestMass, 0.75, accuracy: 1e-6)
+                XCTAssertEqual(try XCTUnwrap(d.bestMappedShare), 1, accuracy: 1e-6)
+            } else {
+                XCTAssertNil(e.publicationEvidence)
+            }
+        }
+        // 两簇重新一致后，下限随分歧消退；纯预测不能沿用上一拍的拒因。
+        let anchor = l.estimate().position
+        l.setParticleCloudForTesting { _ in anchor }
+        let aligned = l.step(delta: .zero, feature: nil, recordDiagnostics: true)
+        XCTAssertEqual(aligned.uncertaintyCm, 0, accuracy: 1e-6)
+        XCTAssertEqual(aligned.reportedUncertaintyCm, 0, accuracy: 1e-6)
+        XCTAssertEqual(aligned.publicationEvidence?.clusterGate, "no_update")
+    }
+
+    func testRecordingDiagnosticsPreservesRadioAssistedEstimateSequence() {
+        let plain = localizer(), recording = localizer() // same seed
+        for loc in [plain, recording] {
+            loc.config.honestUncertainty = true
+            loc.config.positionNoiseFloorCm = 2 // a consumed RNG draw must show up on the next step
+            loc.reset(start: nil)
+            loc.setParticleCloudForTesting { Point2($0 < 75 ? 275 : 825, 225) }
+            loc.applyTagRanges([(Point2(275, 225), 150), (Point2(300, 250), 180)], injectFraction: 0.2)
+        }
+        var sawSearch = false, sawLock = false
+        for tick in 0..<24 {
+            let feature: MagneticFeature? = tick.isMultiple(of: 3) ? nil : sample
+            let d = Point2(0, 25)
+            let a = plain.step(delta: d, feature: feature)
+            let b = recording.step(delta: d, feature: feature, recordDiagnostics: true)
+            XCTAssertNil(a.publicationEvidence)
+            XCTAssertNotNil(b.publicationEvidence)
+            XCTAssertEqual(a.position.x.bitPattern, b.position.x.bitPattern, "tick \(tick)")
+            XCTAssertEqual(a.position.y.bitPattern, b.position.y.bitPattern, "tick \(tick)")
+            XCTAssertEqual(a.uncertaintyCm.bitPattern, b.uncertaintyCm.bitPattern, "tick \(tick)")
+            XCTAssertEqual(a.converged, b.converged, "tick \(tick)")
+            sawSearch = sawSearch || !a.converged
+            sawLock = sawLock || a.converged
+        }
+        XCTAssertTrue(sawSearch && sawLock)
+    }
+
     func testOrdinarySwitchCannotCrossWallEvenWithSustainedEvidence() {
         for hasWall in [true, false] {
             let l = localizer(wall: hasWall)

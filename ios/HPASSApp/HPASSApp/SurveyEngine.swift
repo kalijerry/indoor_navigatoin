@@ -1096,7 +1096,11 @@ final class SurveyEngine: ObservableObject {
                                           header: "t_ms,est_x_cm,est_y_cm,unc_cm,converged,ref_x_cm,ref_y_cm")
         }
         let box = shadowBox
-        shadowQueue.async { box.sh = ShadowLocalizer(field: field, walkable: walk, useRawMag: raw) }
+        shadowQueue.async {
+            let sh = ShadowLocalizer(field: field, walkable: walk, useRawMag: raw)
+            sh.localizer.includeDisplayUncertainty = true
+            box.sh = sh
+        }
     }
 
     private func stopShadow() {
@@ -1109,7 +1113,7 @@ final class SurveyEngine: ObservableObject {
     private func handleShadow(t: Int64, _ e: MagneticEstimate, stable: Double, phi: Double?, a: Point2?) {
         let ref = stage == .tracking ? position : nil
         shadowWriter?.append([
-            "\(t)", Fmt.f(e.position.x, 1), Fmt.f(e.position.y, 1), Fmt.f(e.uncertaintyCm, 0), e.converged ? "1" : "0",
+            "\(t)", Fmt.f(e.position.x, 1), Fmt.f(e.position.y, 1), Fmt.f(e.reportedUncertaintyCm, 0), e.converged ? "1" : "0",
             ref.map { Fmt.f($0.x, 1) } ?? "", ref.map { Fmt.f($0.y, 1) } ?? "",
         ].joined(separator: ","))
         switch stage {
@@ -1119,7 +1123,7 @@ final class SurveyEngine: ObservableObject {
             } else if stable < Self.autoStartStableCm || phi == nil {
                 shadowStatus = "已经定到，确认中（\(Int(stable / 100)) / \(Int(Self.autoStartStableCm / 100)) m）"
             } else if let phi, let a {
-                autoStart(at: e.position, ar: a, phi: phi, uncertainty: e.uncertaintyCm)
+                autoStart(at: e.position, ar: a, phi: phi, uncertainty: e.reportedUncertaintyCm)
             }
         case .tracking where evaluate:
             guard let r = ref else { return }

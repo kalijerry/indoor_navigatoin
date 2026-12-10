@@ -405,7 +405,31 @@ public enum MagneticPositionChange: String, Sendable {
     case wallStallSidestep = "wall_stall_sidestep"
 }
 
+/// Filter evidence on the same map and tick as the published estimate (not the smoothed UI point).
+public struct MagneticPublicationEvidence {
+    public let anchor: Point2
+    public let cloudMean: Point2
+    public let bestCenter: Point2
+    public let bestMass: Double
+    public let bestMappedShare: Double?
+    public let clusterGate: String
+    public let challengerCenter: Point2?
+    public let challengerGate: String?
+
+    public var anchorMeanCm: Double { anchor.distance(to: cloudMean) }
+    public var anchorBestCm: Double { anchor.distance(to: bestCenter) }
+    public var meanBestCm: Double { cloudMean.distance(to: bestCenter) }
+}
+
 public struct MagneticEstimate {
+    /// Only populated when the caller is recording filter publications.
+    public internal(set) var publicationEvidence: MagneticPublicationEvidence? = nil
+    var displayDisagreementCm: Double? = nil
+    /// UI/CSV radius. Falls back to the original σ when no display projection was requested.
+    /// Navigation, radio priors and scoring must use `uncertaintyCm`, not this value.
+    public var reportedUncertaintyCm: Double {
+        displayDisagreementCm.map { max(uncertaintyCm, $0) } ?? uncertaintyCm
+    }
     /// 位置，cm，地图系。
     public var position: Point2
     /// 报的 1σ 位置不确定度（cm，均方根半径 √(σx² + σy²)）。`MagneticConfig.honestUncertainty` 打开时是误差模型
@@ -470,7 +494,7 @@ public struct MagneticEstimate {
 /// 2. 粒子的步长比例散布会塌：通道 / 墙把「走得太远」的粒子不断挡掉、重采样，步长比例的加权标准差从先验的 0.06
 ///    掉到 0.01～0.03，粒子云沿走向的散布跟着变窄——但滤波器其实学不到步长（真实步长比例偏 1 的 0.1～0.2 在先验 2σ 外），
 ///    塌了的时候误差反而最大（开发集：步长散布 < 0.04 的点误差中位 5～10 m，簇内散布才 0.5～1 m）。
-/// 所以报的 1σ² = 全部粒子相对报的位置的均方距离 + (√(σ_真² − σ_粒子²)₊ · min(L, 地图外框边长))²：
+/// 基础 1σ² = 全部粒子相对报的位置的均方距离 + (√(σ_真² − σ_粒子²)₊ · min(L, 地图外框边长))²：
 /// σ_真 = 这次推算的步长比例真实有多不准（`MagneticConfig.reportScaleSigma`：计步 0.10 = 实测同一台 iPhone 各次的离散，
 /// 设备之间的偏差 0.84～1.18 更大；视觉里程计 0.02），σ_粒子 = 粒子步长比例的加权标准差，
 /// L = 上一次定位依据（已知起点、收敛、换成挑战者）之后走过的推算路程。粒子还留着这么大的步长散布时第二项为 0（散布本身就诚实）；
@@ -479,8 +503,9 @@ public struct MagneticEstimate {
 /// 开发集 误差 / 1σ 的中位（目标 0.83，见 docs/lab-ci.md），σ_真 = 0.08 / 0.10 / 0.12：真实计步 1.22 / 1.08 / 0.98、
 /// 合成办公室 1.15 / 0.92 / 0.78、合成办公室冷启动 1.25 / 1.16 / 1.09；封顶改成 0.5 / 2 倍边长时差别不大（办公室 1.3 / 0.6 是两头）。
 /// 合成的「无偏」漂移（public/pdr、public/vio：起点就是真值、尺度误差零均值）本来就偏保守（0.3～0.7），这里只会更保守。
-/// 计算量：每次对外报位置（step / estimate()）多扫一遍粒子（N 次 exp，和找簇的那一遍同量级，远小于似然更新；
-/// 内部的收敛 / 丢失判定、挑战者比较不算这个数）。
+/// 显示半径另取下限：发布点到全云加权均值、到最重簇中心两段距离的较大值。RMS 本已覆盖均值差，
+/// 但多峰时远处最重簇仍可能比 RMS 更远。这不是外部真值，不能检测粒子与发布点一起走错的共同偏差。
+/// 只有显示 / 录制端请求这个下限；有录制才查簇内地图覆盖。融合、导航和评测仍用原 1σ。
 public enum ReportedUncertainty {
     /// 计步的步长比例真实离散（1σ）
     public static let pdrScaleSigma: Double = 0.10
@@ -628,6 +653,25 @@ public final class MagneticLocalizer {
     private var magneticWindowHasFreshEvidence = false
     private var coldEvidence = ClusterEvidence()
     private var switchEvidence = ClusterEvidence()
+    // Per-step reporting only; never inputs to prediction, convergence or challenger arbitration.
+    private enum ClusterGate: String {
+        case noUpdate = "no_update", accepted, path, fresh, mapped, mass, confirmation, coverage
+        case wallProbe = "wall_probe", wallRetry = "wall_retry", wallReanchor = "wall_reanchor"
+        case coast, coastHandoff = "coast_handoff"
+    }
+    private enum ChallengerGate: String {
+        case wallRetry = "wall_retry", near, window, incomparable, evidence, frozen, coverage, path, adopted
+    }
+    /// UI/CSV consumers opt in; replay scoring and independent challengers need only the original σ.
+    public var includeDisplayUncertainty = false
+    private struct StepPublication {
+        var clusterGate: ClusterGate = .noUpdate
+        var challengerGate: ChallengerGate?
+        var comparedChallenger: Point2?
+        // Reuse this tick's winner (including ties) until the posterior changes.
+        var comparedBest: Point2?
+    }
+    private var stepPublication: StepPublication?
     private var positionChange: MagneticPositionChange?
     private var hasLockedSinceReset = false
     private var latLeftSum = 0.0, latLeftN = 0
@@ -1324,7 +1368,11 @@ public final class MagneticLocalizer {
     @discardableResult
     public func step(delta: Point2, feature: MagneticFeature?, trust: Double = 1,
                      lateral: LateralObservation? = nil, magneticReadingFresh: Bool = true,
-                     walkingDirection: WalkingDirectionMotion? = nil) -> MagneticEstimate {
+                     walkingDirection: WalkingDirectionMotion? = nil, recordDiagnostics: Bool = false) -> MagneticEstimate {
+        if recordDiagnostics || (includeDisplayUncertainty && config.honestUncertainty) {
+            stepPublication = StepPublication()
+        }
+        defer { stepPublication = nil }
         positionChange = nil
         lastWallHits = nil
         lastWallMotion = nil
@@ -1379,7 +1427,7 @@ public final class MagneticLocalizer {
                         leaveTrackingProfile()
                         if usesExplicitGlobalSequenceReset {
                             resetGlobalSequenceSearch()
-                            return estimate()
+                            return publishedEstimate(recordDiagnostics: recordDiagnostics)
                         }
                     }
                 }
@@ -1438,20 +1486,22 @@ public final class MagneticLocalizer {
                           walkingDirection: walkingDirection)
         }
         handOffCoastIfReady(hasFreshReading: freshFeature != nil)
-        var e = estimate()
-        if roomFollowIfPosteriorLeft(dist: dist) { e = estimate() }
+        // Wall-stall handling can seed new particles. Keep main's pre-probe σ unless
+        // the anchor itself is re-estimated; decorate the final result only after all decisions.
+        var e = estimate(reportingUncertainty: true)
+        if roomFollowIfPosteriorLeft(dist: dist) { e = estimate(reportingUncertainty: true) }
         if let w = activeWallMotionMap, coastDistanceCm == nil, !externalPriorApplied, dist > 0,
            updateReportedWallStall(w, position: e.position, dist: dist) {
             loseTrack()
-            return estimate()
+            return publishedEstimate(recordDiagnostics: recordDiagnostics)
         }
-        if positionChange == .wallStallSidestep { e = estimate() }
+        if positionChange == .wallStallSidestep { e = estimate(reportingUncertainty: true) }
         e.wallProbeActive = wallProbe != nil
         if e.wallProbeActive { e.uncertaintyCm = max(e.uncertaintyCm, Self.wallProbeRadiusCm) }
         if config.inertialCoast || config.sustainedClusterEvidence || config.wallTangentMotion {
             lastTrackedPosition = e.converged ? e.position : nil
         }
-        return e
+        return publication(e, recordDiagnostics: recordDiagnostics)
     }
 
     private func clearMagneticWindow() {
@@ -1949,6 +1999,7 @@ public final class MagneticLocalizer {
             logw[i] = -log(Double(xs.count))
             forgetWallProbeHistory(at: i)
         }
+        stepPublication?.comparedBest = nil // Probe seeding changed the posterior after the cluster comparison.
         wallProbe = WallProbe(startedAtCm: pathSinceResetCm, origin: c, alternate: alternate)
         lowStreak = 0
     }
@@ -2640,13 +2691,14 @@ public final class MagneticLocalizer {
         lastEffectiveRatio = neff / Double(xs.count)
         // Preserve both sides while awaiting a second fresh magnetic window.
         if lastEffectiveRatio < config.resampleThreshold, wallProbe?.magneticWins != 1 { resample(to: xs.count) }
-        if positionChange == .wallStallReanchor { return }
+        if positionChange == .wallStallReanchor { stepPublication?.clusterGate = .wallReanchor; return }
         if coastDistanceCm != nil {
+            stepPublication?.clusterGate = .coast
             confirmCoastReanchor()
             return
         }
         if coastHandoffSigmaCm != nil {
-            guard magneticWindowHasFreshEvidence, lastMappedWeight > 0 else { return }
+            guard magneticWindowHasFreshEvidence, lastMappedWeight > 0 else { stepPublication?.clusterGate = .coastHandoff; return }
             coastHandoffSigmaCm = nil
         }
         if usesSequenceHandoff && sequenceHandoffAvailable && !convergenceBlocked && !magOnlyColdStartSuppressed {
@@ -2784,13 +2836,16 @@ public final class MagneticLocalizer {
     private func decideCluster() {
         holdingAgainstFar = false
         let best = cluster(from: nil)
+        stepPublication?.clusterGate = .accepted
         guard hasConverged, let c = committed else { committed = best.center; switchStreak = 0; return }
+        stepPublication?.comparedBest = best.center
         if config.sustainedClusterEvidence {
             decideSustainedCluster(best: best, from: c, previous: lastTrackedPosition ?? c)
             return
         }
-        if config.wallStallRecovery && best.center.distance(to: c) > config.jumpGateCm
-            && (wallProbe != nil || tryingWallLocally || !hasRelocationCoverage(at: best.center)) {
+        if config.wallStallRecovery, best.center.distance(to: c) > config.jumpGateCm,
+           let gate = wallSwitchGate(at: best.center) {
+            stepPublication?.clusterGate = gate
             committed = cluster(from: c).center
             switchStreak = 0
             return
@@ -2804,6 +2859,7 @@ public final class MagneticLocalizer {
             if best.mass > max(1.5 * mine.mass, 0.4) || mine.mass < config.keepClusterMinMass {
                 commitCluster(best.center, from: c)
             } else {
+                stepPublication?.clusterGate = .mass
                 committed = mine.center
             }
             return
@@ -2826,14 +2882,24 @@ public final class MagneticLocalizer {
             commitCluster(best.center, from: c)
             switchStreak = 0
         } else {
+            stepPublication?.clusterGate = .confirmation
             committed = mine.center
             // 原来的簇已经很轻、远处的簇还在确认：这几次不算「走向丢失」，否则判丢后估计直接取远处的簇，绕过确认
             if config.keepClusterRequiresNear && mine.mass < config.keepClusterMinMass { holdingAgainstFar = true }
         }
     }
 
+    private func wallSwitchGate(at point: Point2) -> ClusterGate? {
+        if wallProbe != nil { return .wallProbe }
+        if tryingWallLocally { return .wallRetry }
+        return hasRelocationCoverage(at: point) ? nil : .coverage
+    }
+
     private func commitCluster(_ point: Point2, from previous: Point2) {
-        if let w = activeWallMotionMap, !wallMotionIsClear(w, from: lastTrackedPosition ?? previous, to: point) { return }
+        if let w = activeWallMotionMap, !wallMotionIsClear(w, from: lastTrackedPosition ?? previous, to: point) {
+            stepPublication?.clusterGate = .path
+            return
+        }
         committed = point
         if previous.distance(to: point) > 300 { positionChange = .clusterSwitch }
     }
@@ -2854,14 +2920,24 @@ public final class MagneticLocalizer {
         if distance <= threshold {
             switchEvidence = ClusterEvidence()
             if isOrdinaryCorrectionClear(from: previous, to: best.center) { committed = best.center }
+            else { stepPublication?.clusterGate = .path }
             return
         }
         let mine = cluster(from: c, refine: false)
         let clear = isOrdinaryCorrectionClear(from: c, to: best.center)
             && isOrdinaryCorrectionClear(from: previous, to: best.center)
-        if clear, magneticWindowHasFreshEvidence, lastMappedWeight > 0,
-           best.mass > max(1.5 * mine.mass, 0.4),
-           wallProbe == nil, !config.wallStallRecovery || (!tryingWallLocally && hasRelocationCoverage(at: best.center)) {
+        // Name the first rejecting gate, in the same short-circuit order as the switch decision.
+        let rejection: ClusterGate?
+        if !clear { rejection = .path }
+        else if !magneticWindowHasFreshEvidence { rejection = .fresh }
+        else if !(lastMappedWeight > 0) { rejection = .mapped }
+        else if !(best.mass > max(1.5 * mine.mass, 0.4)) { rejection = .mass }
+        else if config.wallStallRecovery { rejection = wallSwitchGate(at: best.center) }
+        else { rejection = wallProbe == nil ? nil : .wallProbe }
+        if let rejection {
+            stepPublication?.clusterGate = rejection
+            switchEvidence = ClusterEvidence()
+        } else {
             // 走廊无墙不等于磁场能区分位置。超过近距门槛的切换即使旧簇很弱，也走完整的确认窗口。
             if switchEvidence.confirm(best.center, motion: motionSinceUpdate, pathCm: pathSinceResetCm,
                                       updates: max(4, config.jumpConfirmUpdates), minPathCm: 150) {
@@ -2869,8 +2945,7 @@ public final class MagneticLocalizer {
                 switchEvidence = ClusterEvidence()
                 return
             }
-        } else {
-            switchEvidence = ClusterEvidence()
+            stepPublication?.clusterGate = .confirmation
         }
         // 暂不切到远簇，也可以用原锚点附近的后验做小幅校正。只推算而不重新居中，会让锚点
         // 逐步偏离粒子云，固定半径算出的置信度便可能误触判丢。校正不能越过近距门槛或穿墙。
@@ -3045,6 +3120,7 @@ public final class MagneticLocalizer {
 
     /// 自己判定丢了（置信度持续低）：退回没把握的状态；已知起点开始时保留最后一次可靠位置做局部找回。
     func loseTrack() {
+        stepPublication?.comparedBest = nil
         clearWallStall()
         clearInertialCoast()
         clearClusterEvidence()
@@ -3227,13 +3303,20 @@ public final class MagneticLocalizer {
         guard let ch = challenger else { spawnChallenger(); return }
         let cu = ch.updateCount
         ch.step(delta: delta, feature: feature, trust: trust, walkingDirection: walkingDirection)
-        guard ch.hasConverged, !tryingWallLocally else { duel = ChallengerDuel(); return }
+        guard ch.hasConverged, !tryingWallLocally else {
+            if ch.hasConverged { stepPublication?.challengerGate = .wallRetry }
+            duel = ChallengerDuel()
+            return
+        }
         let candidate = ch.estimate(reportingUncertainty: false).position
+        stepPublication?.comparedChallenger = candidate
         if candidate.distance(to: estimate(reportingUncertainty: false).position) <= config.coldChallengerSeparationCm {
+            stepPublication?.challengerGate = .near
             spawnChallenger()           // 印证了主滤波器：重新从零搜
             return
         }
         guard mainUpdated, ch.updateCount != cu else {
+            stepPublication?.challengerGate = .window
             if coastDistanceCm != nil && ch.updateCount != cu {
                 // 主滤波器没图就没有可比证据，不能自动判负；保留挑战者已经搜到的位置。
                 duel = ChallengerDuel()
@@ -3246,22 +3329,35 @@ public final class MagneticLocalizer {
         if let last = duel.lastCandidate, last.distance(to: candidate) > 100 + pathSinceResetCm - duel.lastPathCm {
             duel = ChallengerDuel()
         }
-        guard duel.record(gain: ch.lastLogEvidence - lastLogEvidence, comparable: comparable) else { return }
+        guard duel.record(gain: ch.lastLogEvidence - lastLogEvidence, comparable: comparable) else {
+            stepPublication?.challengerGate = .incomparable
+            return
+        }
         duel.lastCandidate = candidate
         duel.lastPathCm = pathSinceResetCm
         if duel.updates == 1 { challengerDuels += 1 }
-        if duel.supportsRelocation(threshold: config.coldChallengerLogBayesFactor, corroborate: corroborate) && !stationaryFrozen {
+        let supported = duel.supportsRelocation(threshold: config.coldChallengerLogBayesFactor, corroborate: corroborate)
+        if supported && !stationaryFrozen {
             // 接管前检查：从上一个发布点到候选的线段必须是合法路径（不穿墙、不跨无门的房间）
-            guard hasRelocationCoverage(at: candidate),
-                  walkable?.wallMotionIsClear(from: lastTrackedPosition ?? candidate, to: candidate) ?? true else {
+            guard hasRelocationCoverage(at: candidate) else {
+                stepPublication?.challengerGate = .coverage
                 spawnChallenger()
                 return
             }
+            guard walkable?.wallMotionIsClear(from: lastTrackedPosition ?? candidate, to: candidate) ?? true else {
+                stepPublication?.challengerGate = .path
+                spawnChallenger()
+                return
+            }
+            stepPublication?.challengerGate = .adopted
             adopt(ch, candidate: candidate)
             challengerSwaps += 1
             spawnChallenger()
-        } else if duel.logRatio <= -config.coldChallengerLogBayesFactor || duel.updates >= config.coldChallengerWindowUpdates {
-            spawnChallenger()
+        } else {
+            stepPublication?.challengerGate = supported ? .frozen : .evidence
+            if duel.logRatio <= -config.coldChallengerLogBayesFactor || duel.updates >= config.coldChallengerWindowUpdates {
+                spawnChallenger()
+            }
         }
     }
 
@@ -3270,6 +3366,7 @@ public final class MagneticLocalizer {
         clearWallStall()
         clearInertialCoast()
         clearClusterEvidence()
+        stepPublication?.comparedBest = nil
         positionChange = .challengerRelocation
         xs = o.xs; ys = o.ys; bias = o.bias; scale = o.scale; logw = o.logw
         walkingOffsets = o.walkingOffsets; walkingOffsetStep = o.walkingOffsetStep
@@ -3519,7 +3616,43 @@ public final class MagneticLocalizer {
         return (Point2(cx, cy), refine ? m : sw / total, unc)
     }
 
-    public func estimate() -> MagneticEstimate { estimate(reportingUncertainty: true) }
+    public func estimate() -> MagneticEstimate { publishedEstimate(recordDiagnostics: false) }
+
+    private func publishedEstimate(recordDiagnostics: Bool) -> MagneticEstimate {
+        publication(estimate(reportingUncertainty: true), recordDiagnostics: recordDiagnostics)
+    }
+
+    private func publication(_ estimate: MagneticEstimate, recordDiagnostics: Bool) -> MagneticEstimate {
+        guard recordDiagnostics || (includeDisplayUncertainty && config.honestUncertainty), !xs.isEmpty else { return estimate }
+        // In search the estimate already used the unseeded winner; in tracking it used the anchor.
+        let best = hasConverged ? (stepPublication?.comparedBest ?? cluster(from: nil).center) : estimate.position
+        guard let mx = logw.max(), mx.isFinite else { return estimate }
+        var sw = 0.0, sx = 0.0, sy = 0.0, mass = 0.0, mapped = 0.0
+        let r2 = config.clusterRadiusCm * config.clusterRadiusCm
+        for i in xs.indices {
+            let w = exp(logw[i] - mx), p = Point2(xs[i], ys[i])
+            sw += w; sx += w * p.x; sy += w * p.y
+            if recordDiagnostics {
+                let dx = p.x - best.x, dy = p.y - best.y
+                if dx * dx + dy * dy <= r2 {
+                    mass += w
+                    if field.sample(at: p) != nil { mapped += w }
+                }
+            }
+        }
+        guard sw > 0, sw.isFinite else { return estimate }
+        var e = estimate
+        let mean = Point2(sx / sw, sy / sw)
+        if config.honestUncertainty {
+            e.displayDisagreementCm = max(e.position.distance(to: mean), e.position.distance(to: best))
+        }
+        if recordDiagnostics, let trace = stepPublication {
+            e.publicationEvidence = MagneticPublicationEvidence(anchor: e.position, cloudMean: mean,
+                bestCenter: best, bestMass: mass / sw, bestMappedShare: mass > 0 ? mapped / mass : nil,
+                clusterGate: trace.clusterGate.rawValue, challengerCenter: trace.comparedChallenger, challengerGate: trace.challengerGate?.rawValue)
+        }
+        return e
+    }
 
     /// reportingUncertainty = false：内部只要位置 / 簇内散布（收敛判定、挑战者比较、房间兜底），不多扫一遍粒子算报的不确定度
     func estimate(reportingUncertainty: Bool) -> MagneticEstimate {

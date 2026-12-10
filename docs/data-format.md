@@ -178,7 +178,7 @@ mx..mz = 0,0,0 的行（没有偏置时）不是校准值：离线估偏置（`S
 `track.csv`：
 
 ```
-t_ms,x_cm,y_cm,unc_cm,conf,pdr_x,pdr_y,heading_deg,steps,b_total,b_vert,b_horiz,check,src,trust,posture,lat_left_cm,lat_right_cm,room_id,carry_mode,room_mass,carry_auto,frozen
+t_ms,x_cm,y_cm,unc_cm,conf,pdr_x,pdr_y,heading_deg,steps,b_total,b_vert,b_horiz,check,src,trust,posture,lat_left_cm,lat_right_cm,room_id,carry_mode,room_mass,carry_auto,frozen,mag_updates,mean_x_cm,mean_y_cm,best_x_cm,best_y_cm,anchor_mean_cm,anchor_best_cm,mean_best_cm,best_mass,best_mapped_share,cluster_gate,ch_x_cm,ch_y_cm,challenger_gate,wall_probe,sidestep
 ```
 
 - `src`：终端用户定位里恒为 `pdr`（计步永远推粒子）。旧版本出现的 `visual` / `vio` / `vio-raw` 不再产生。
@@ -188,6 +188,16 @@ t_ms,x_cm,y_cm,unc_cm,conf,pdr_x,pdr_y,heading_deg,steps,b_total,b_vert,b_horiz,
 - `carry_auto`：惯导引擎自动判的携带方式（texting / upright / calling / swinging / pocket / bag / still / unknown；「按携带方式调整」关着时恒为 unknown）。
 - `frozen`：1 = 静止冻结中（房间图地图上坐着不动够久，粒子不随伪步移动）。
 
+以下为追加的诊断列（旧文件没有；无粒子滤波估计时留空），不另起文件。每个发布节拍一行，按 `t_ms` 与 UI 对齐：
+
+- `mag_updates` 是已完成的磁更新数，不是发布行号。原有 `x_cm,y_cm` 是滤波器本拍发布的位置（下称锚点），不是 PDR、全云均值或屏幕平滑后的点；搜索中只是候选。
+- `mean_x_cm,mean_y_cm` 是全云后验加权均值；`best_x_cm,best_y_cm` 是不以锚点为种子、从最重网格开始找出的簇中心。`anchor_mean_cm,anchor_best_cm,mean_best_cm` 分别是三对点的直线距离。均为地图系 cm。
+- `unc_cm`：实时档保留原簇内散布、全云 RMS 与步长误差模型，以及试探/续航等下限；另外不小于 `max(anchor_mean_cm, anchor_best_cm)`。这是显示值（`MagneticEstimate.reportedUncertaintyCm`），不替换供导航质量和回放评测使用的原 1σ（`uncertaintyCm`）。没录制时蓝点也用同一下限；若云与锚点一致地走错，它们的分歧仍可以很小。
+- `best_mass` 是该中心一个簇半径内的粒子权重占全云的比例；`best_mapped_share` 是其中能采样到磁图的权重占**该簇**的比例（0–1；簇权重为零时留空）。衡量地图覆盖，不代表这一拍有新读数或匹配正确。
+- `cluster_gate` 记本拍主滤波器普通换簇的结果，不猜挑战者的原因。`accepted`＝选中，`no_update`＝没有比较；`path/fresh/mapped/mass` 分别表示路径不合法、缺新鲜磁证据、磁更新没有有图权重、候选优势不足；`wall_probe/wall_retry/coverage` 是局部试探、沿墙重试、候选附近覆盖不足；`confirmation` 是连续确认尚不足。若走了其他分支而未做普通比较，磁更新记 `coast/coast_handoff/wall_reanchor`。即使远簇被拒，本地小幅校正仍可能发生。
+- 独立挑战者只在原比较分支实际取了候选时记录 `ch_x_cm,ch_y_cm`；`challenger_gate` 空表示本拍无已收敛挑战者参与。已收敛但局部试墙暂停比较时只记 `wall_retry`，不补算坐标。`near/window/incomparable/evidence/frozen/coverage/path` 依次表示与主点太近、未同步磁更新、证据不可比、胜窗不足、已赢但冻结、候选覆盖不足、路径不通；`adopted` 表示接管。门名来自本拍决策，均值与最重簇来自最终发布时的主云（含接管或试探撒点）。
+- `wall_probe` 为本拍末是否在试探；`sidestep` 为本拍是否发布了 `wall_stall_sidestep` 重锚（均为 0/1，可同时为 1）；静止冻结仍读原有 `frozen`。三者独立，不用跳点阈值推断。
+
 `ui.csv`（随会话目录导出、上传；旧会话可能没有）：
 
 ```csv
@@ -195,7 +205,7 @@ t_ms,x_cm,y_cm,converged,loc_state,unc_cm,jump_reason,wall_recovery
 ```
 
 - 普通发布和 `track.csv` 共用传感器时间戳，坐标是平滑后实际送去绘制的蓝点，不是候选坐标。开始搜索、手动修正、直接视觉定点等即时事件用事件时刻，未必有对应的 `track.csv` 行。
-- 没有蓝点时坐标和 `unc_cm` 留空；丢失时保留最后画出的点和它的不确定度。距离及不确定度单位均为 cm；`converged` 为 0/1；`loc_state` 为 `searching`、`tracking`、`lost` 或 `coasting`。
+- `unc_cm` 与蓝点显示的不确定度相同。没有蓝点时坐标和 `unc_cm` 留空；丢失时保留最后画出的点和它的不确定度。距离及不确定度单位均为 cm；`converged` 为 0/1；`loc_state` 为 `searching`、`tracking`、`lost` 或 `coasting`。
 - 只有蓝点比上一次可见位置移动 **>3 m** 时才写 `jump_reason`，中间无点也保留比较基准；首次出现不是跳点。原因码：`cluster_switch`、`challenger_relocation`、`recovery_after_lost`（局部找回或旧版回捕兜底）、`reacquisition`（全局重获）、`manual_fix`、`coast_reanchor`、`visual_fix`、`unknown`。
 - `wall_recovery`（旧会话没有）：`probing` 是局部粒子试探；`wall_stall_sidestep` 是同侧绕墙端的有界重锚，`wall_stall_reanchor` 是磁证据支持的换侧。没有事件或试探时为空；此列不受 3 m 阈值限制。
 - `review.csv` 仍专供视觉真值复核，可能只有表头；缺少 `ui.csv` 不能解读为零跳点。
