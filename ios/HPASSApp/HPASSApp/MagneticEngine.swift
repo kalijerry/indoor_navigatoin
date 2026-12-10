@@ -262,7 +262,7 @@ final class MagneticEngine: ObservableObject {
     /// 实时定位结束（不管从哪个页面结束）之后调一次：盲测模式在这里收尾（关近距离传感器、后台保活、敲击记录）
     var onLiveStopped: (() -> Void)?
     /// 这次实时定位允许用摄像头（视觉复核时不管「视觉增强」开没开，摄像头都要开着当裁判）
-    var cameraAllowed: Bool { (visualEnhancement || reviewMode) && !forceCameraOff && ARKitLogger.isSupported }
+    var cameraAllowed: Bool { liveRewalk == nil && (visualEnhancement || reviewMode) && !forceCameraOff && ARKitLogger.isSupported }
 
     // MARK: 视觉复核（PositionReviewSession 在 startLive 之前设好）
     /// 视觉复核：摄像头全程开着，ARKit 认出房间后的位置只当真值，**不喂给定位**（不当观测、不抓定位、深度不参与），
@@ -284,6 +284,8 @@ final class MagneticEngine: ObservableObject {
     static let reviewTrailCapacity = 1500
     /// 实时定位录制的附加 meta（盲测模式填），开始和结束时各取一次
     var liveExtraMeta: (() -> [String: Any])?
+    // The rewalk's separate, log-only truth camera has no callbacks into this engine.
+    private var liveRewalk: [String: Any]?
     /// 这次实时定位的录制目录（imu.csv、mag_raw.csv、ble.csv、meta.json；结束时拷进 track.csv）
     @Published private(set) var liveSessionDir: URL?
     /// 激光雷达测左右货架距离：关 / 只记录（用来核对）/ 参与定位。
@@ -519,19 +521,21 @@ final class MagneticEngine: ObservableObject {
     // MARK: - 实时定位：校准传感器 → 长按定点 → 双击设朝向 → 走
 
     /// 打开传感器。此时就能看磁场精度和步数；定点、设好朝向后才开始推算位置。
-    func startLive() {
+    func startLive(rewalk: [String: Any]? = nil) {
         guard phase == .idle else { return }
         guard motion.isAvailable else {
             lastError = "设备运动传感器不可用"
             return
         }
         lastError = nil
+        liveRewalk = rewalk
+        liveSessionDir = nil
         let store = MagMapStore.shared
         // 先用一个放在地图中心的引擎跑计步，便于在原地踏步检查
         liveWalkingDirectionRequested = UserDefaults.standard.bool(forKey: "walkingDirectionPDR")
         let warmup = makeFusion(at: Point2(store.widthCm / 2, store.heightCm / 2), heading: nil,
                                 walkingDirectionRequested: liveWalkingDirectionRequested)
-        let writer = Self.makeTrackWriter()
+        let writer = Self.makeTrackWriter(sessionSuffix: rewalk == nil ? "" : RewalkRecording.freshSuffix())
         trackFileName = writer?.name
         trackStem = writer.map { ($0.name as NSString).deletingPathExtension }
         stepScale = 1
@@ -588,13 +592,21 @@ final class MagneticEngine: ObservableObject {
         startARGate()
         if reviewMode { arGateTick() }          // 复核：马上开摄像头，不等姿态
         AppLog.i("地磁", "实时定位：打开传感器，视觉增强 \(cameraAllowed ? "开（竖持时才开摄像头）" : "关（不用摄像头）")，深度 \(depthMode.title)，罗盘修正 \(!usesCompassFreeHeading && useCompassHeading ? "开" : "关")，地磁纠偏 \(useMagCorrection ? "开" : "关")")
-        startBLE()
+        if rewalk == nil { startBLE() }
         loadMonitor()
     }
 
     /// 盲测录制：声明当前携带方式（写进 track.csv 的 carry_mode 列）
     func setCarryModeLabel(_ m: String) {
         queue.async { [pipe] in pipe.carryMode = m }
+    }
+
+    func rewalkCameraFailed(_ message: String, directory: URL) {
+        guard var info = liveRewalk, liveSessionDir == directory, phase == .live else { return }
+        info["capture_error"] = message
+        liveRewalk = info
+        lastError = message
+        stopLive()
     }
 
     func stopLive() {
@@ -633,6 +645,7 @@ final class MagneticEngine: ObservableObject {
         isTracking = false
         stopBLE()
         uploadLiveRecording()
+        liveRewalk = nil
         saveMonitor()
         searching = false
         searchStarted = nil
@@ -650,6 +663,11 @@ final class MagneticEngine: ObservableObject {
             return
         }
         liveFilesDir = nil
+        if liveRewalk != nil {
+            // stopLive's final meta read has already drained the writer queue.
+            LiveSessionUploader.copyTrack(into: d)
+            return
+        }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let name = trackFileName
         let upload = Telemetry.shared.enabled
@@ -968,6 +986,7 @@ final class MagneticEngine: ObservableObject {
 
     /// 没有蓝牙底图时也要能找：只开扫描
     private func startFinderScanOnly() {
+        guard liveRewalk == nil else { return }
         guard phase == .live, finderBox.id != nil || findTarget != nil else { return }
         if ble == nil { ble = BLEScanner() }
         ble?.onlyTags = true
@@ -1305,8 +1324,10 @@ final class MagneticEngine: ObservableObject {
         liveStartThermal = ProcessInfo.processInfo.thermalState.rawValue
         queue.sync { pipe.imuWriter = imuW; pipe.rawWriter = rawW; pipe.bleWriter = bleW; pipe.pairWriter = pairW }
         writeLiveMeta(final: false)
-        startLiveCheckpoints()
-        LiveSessionUploader.shared.recoverMissing(excluding: d)
+        if liveRewalk == nil {
+            startLiveCheckpoints()
+            LiveSessionUploader.shared.recoverMissing(excluding: d)
+        }
     }
 
     // MARK: 实时定位录制：中途存档上传（顾客导航很少点停止，见 LiveSessionUploader）
@@ -1334,7 +1355,7 @@ final class MagneticEngine: ObservableObject {
 
     /// 把还在写的会话落盘、刷新 meta 和 track.csv，打包传一份。只读写文件，不碰定位。
     func checkpointLiveRecording(reason: String) {
-        guard phase == .live, let d = liveFilesDir, Telemetry.shared.enabled else { return }
+        guard liveRewalk == nil, phase == .live, let d = liveFilesDir, Telemetry.shared.enabled else { return }
         queue.async { [pipe] in
             pipe.trackWriter?.flush()
             pipe.imuWriter?.flush()
@@ -1434,6 +1455,14 @@ final class MagneticEngine: ObservableObject {
         // 地图几何版本 / 原点平移（扫描段注册表）：回放时按它换算地图坐标
         for (k, v) in MapLibrary.shared.sessionMapMeta { meta[k] = v }
         for (k, v) in liveExtraMeta?() ?? [:] { meta[k] = v }
+        if let liveRewalk {
+            meta["rewalk"] = liveRewalk
+            meta["purpose"] = "blind_test"
+            // The log file is created by the independent AR recorder, not by visual enhancement.
+            let truthCamera = FileManager.default.fileExists(atPath: d.appendingPathComponent("arkit_pose.csv").path)
+            meta["camera"] = truthCamera
+            meta["arkit"] = truthCamera
+        }
         if let data = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: d.appendingPathComponent("meta.json"))
         }
@@ -2497,14 +2526,14 @@ final class MagneticEngine: ObservableObject {
 
     // MARK: - 轨迹文件
 
-    private static func makeTrackWriter() -> (writer: CSVWriter, name: String)? {
+    private static func makeTrackWriter(sessionSuffix: String = "") -> (writer: CSVWriter, name: String)? {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = docs.appendingPathComponent("mag-tracks", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyyMMdd_HHmmss"
         fmt.locale = Locale(identifier: "en_US_POSIX")
-        let name = "mag_\(fmt.string(from: Date())).csv"
+        let name = "mag_\(fmt.string(from: Date()))\(sessionSuffix).csv"
         guard let w = try? CSVWriter(url: dir.appendingPathComponent(name),
                                      header: "t_ms,x_cm,y_cm,unc_cm,conf,pdr_x,pdr_y,heading_deg,steps,b_total,b_vert,b_horiz,check,src,trust,posture,lat_left_cm,lat_right_cm,room_id,carry_mode,room_mass,carry_auto,frozen,mag_updates,mean_x_cm,mean_y_cm,best_x_cm,best_y_cm,anchor_mean_cm,anchor_best_cm,mean_best_cm,best_mass,best_mapped_share,cluster_gate,ch_x_cm,ch_y_cm,challenger_gate,wall_probe,sidestep") else {
             return nil

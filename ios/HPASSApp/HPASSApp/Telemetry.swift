@@ -249,6 +249,10 @@ final class Telemetry: ObservableObject {
 
     /// 上传一个会话目录（打包成 zip）
     func upload(sessionDir dir: URL) async -> Bool {
+        guard !RewalkRecording.isReserved(dir) else {
+            lastUpload = "复走会话只保存在本机，请从数据管理导出。"
+            return false
+        }
         guard enabled, var r = request("api/sessions/\(dir.lastPathComponent).zip", method: "PUT") else { return false }
         do {
             let zip = try SessionsView.zip(dir)

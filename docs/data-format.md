@@ -225,6 +225,27 @@ m/s²，Android 约定（含重力，平放 az ≈ +9.81）。
 伴随真值机用建图采集的测试会话（`survey: true`、`purpose: "test"`，格式 v3），`meta.json` 另有 `role: "gt_companion"`、
 `pair_id`、`lever_arm_cm`、`bumps_ms`、`mode_switch_marks_ms`；地贴处的长按修正记在 `anchors.csv`（`kind = reanchor`）。
 
+## 单设备复走会话（开发者模式 → 一键复走）
+
+每趟独立启停。底图、证据仍是原有的 `survey: true` 会话；盲评是 `live: true, survey: false, purpose: "blind_test"`，不是建图采集，也不是下面的双机协议。复走目录名在时间戳后加 `_rewalk_<本次随机 UUID>`（实时目录再加 `_files`）；同一秒重试也不覆盖失败的记录。
+
+`meta.json` 的可选 `rewalk` 对象如下，普通会话没有这个键：
+
+| 键 | 含义 |
+|---|---|
+| `plan_id`, `walk_id`, `walk_kind` | 计划、趟次 UUID；用途预先指定为 `base`（底图）、`evidence`（跨时段证据）或 `blind`（互斥盲评） |
+| `route`, `segment`, `direction` | 现场约定的路线、路段和方向（`forward` / `reverse`） |
+| `ar_role`, `time_zone` | 相机用于真值（`truth_only`）；开始时的本地时区。精确时间取顶层 `start_ms`、`end_ms` |
+| `bias_saved_ms`, `bias_source` | 出发前体检通过的有效偏置存档的保存时间和来源；不是补记时间 |
+| `annotation_saved` | 启动时为 false。结束后提交补记，原子写回成功才变为 true |
+| `session_id`, `local_day`, `day_part` | 补记时按真实会话目录、**开始**时间及时区填写；本地日期为 YYYY-MM-DD，时段为 `morning` / `afternoon`（当地中午为界） |
+| `tags`, `note` | 现场变化标签数组与自由备注（例：人多、家具移动；无变化可单标） |
+| `normal_ar_recorded`, `recording_issue`, `capture_error` | 前者据落盘正常跟踪行填写，不是“已打开相机”的推测。后两项仅在录制检查不通过、相机中断等情况下出现；能正常收尾的异常会话也可保存备注，但不计计划进度 |
+
+**采集**沿用已知点标记、设方向和途中修正；不以地磁估计代替已知点。**盲评**从任意位置自动冷启动，定位器不使用摄像头或蓝牙。另一个只写文件的 AR 会话记录 `arkit_pose.csv`；经过已知点时站定，在专用地图上长按，只写 `anchors.csv` 的 `start` / `reanchor`，不传给定位器。第一个标记可以在启动后作；前两个标记须相距至少 5 m，且地图距离与 AR 位移比须在 0.9～1.1，供离线对齐。盲评结束时顶层 `camera`、`arkit` 表示真值相机是否建立日志，并非定位开了视觉增强。回放使用 IMU 计步，禁用视觉和 BLE 观测；AR 与已知点只用作评分参考。
+
+三个用途的会话**仅存本机**，不进普通建图候选，不执行自动上传、中途存档上传或补传。需要研究数据时在「数据管理」按会话编号导出。未正常收尾、没有所需实录传感器行或已知点锚、或采集质量未通过，均不计完成。盲评结束时 `mag_pollution: true` 或中途有 `mag_calibration_events.kind` 为 `start` / `rejected` / `timeout`，也只保留补记，不计作整趟；随后自动恢复不能追认之前的观测。完成清单仅表示走完录制计划，不证明真值质量、共同覆盖或定位效果；离线仍须逐段检查。
+
 ## 盲测 / 真值伴随会话（办公室双机协议，`tools/lab/office_carry.py`）
 
 | `meta.json` 键 | 盲测机 A | 伴随机 B | 说明 |

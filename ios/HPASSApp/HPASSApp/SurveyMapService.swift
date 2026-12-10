@@ -78,7 +78,7 @@ final class SurveyMapService: ObservableObject {
             return meta["purpose"] as? String == "test"
         }
         // 采集时质量打分判为不合格的会话直接剔除，不列出来、不能拿去建图
-        let mine = dirs.filter { $0.hasDirectoryPath && SurveySessionLoader.isSurvey($0) && belongs($0)
+        let mine = dirs.filter { $0.hasDirectoryPath && !RewalkRecording.isReserved($0) && SurveySessionLoader.isSurvey($0) && belongs($0)
             && SurveySessionLoader.qualityRejected($0) == nil }
         testItems = mine.filter(isTest).sorted { $0.lastPathComponent > $1.lastPathComponent }
             .map { Item(url: $0, sizeBytes: SessionsView.dirSize($0), hasMesh: false) }

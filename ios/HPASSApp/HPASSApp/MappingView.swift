@@ -10,6 +10,8 @@ struct MappingView: View {
     @Binding var tab: AppTab
     /// 从设置全屏打开时的「完成」
     var onClose: (() -> Void)? = nil
+    /// 复走只借用进行中的地图、校正手势与结束按钮，不再提供第二个开始入口。
+    var recordingOnly = false
 
     @ObservedObject private var survey = AppEngines.shared.survey
     @ObservedObject private var store = MagMapStore.shared
@@ -66,7 +68,11 @@ struct MappingView: View {
     private var running: Bool { demo || survey.isRunning }
     private var paintFraction: Double { demo ? 0.46 : (survey.coverage.paintGrid?.fraction ?? 0) }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if recordingOnly { runningView } else { mappingPage }
+    }
+
+    private var mappingPage: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 DSStepIndicator(steps: Self.steps, current: stepIndex)
@@ -429,7 +435,7 @@ struct MappingView: View {
             if survey.speedMS > SurveyEngine.maxSpeedMS {
                 StatusPill(text: "走太快了，放慢一点", systemImage: "tortoise.fill", tone: .warning)
             }
-            if survey.checkpointMode {
+            if survey.recordingCheckpointMode {
                 StatusPill(text: "打卡模式：走到胶带处长按地图上那个点（已打 \(survey.checkpointCount) 个）",
                            systemImage: "mappin.and.ellipse", tone: .info)
             }
@@ -466,8 +472,12 @@ struct MappingView: View {
         VStack(alignment: .leading, spacing: DS.Spacing.m) {
             switch demo ? SurveyEngine.Stage.tracking : survey.stage {
             case .needPosition:
-                stageHeader("站着别动，正在确定起点", "也可以把摄像头对准附近的位置标识牌，或长按地图上你所在的位置。")
-                if survey.canUseShadow {
+                if recordingOnly {
+                    stageHeader("采集真值配准", "走到本段的已知点，待 AR 跟踪正常后长按地图上的对应位置。")
+                } else {
+                    stageHeader("站着别动，正在确定起点", "也可以把摄像头对准附近的位置标识牌，或长按地图上你所在的位置。")
+                }
+                if !recordingOnly && survey.canUseShadow {
                     Button {
                         Haptics.tap()
                         survey.startAutoLocate()

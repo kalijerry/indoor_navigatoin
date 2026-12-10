@@ -171,7 +171,7 @@ final class Recorder: ObservableObject {
 
     // MARK: - 录制
 
-    func startRecording() {
+    func startRecording(sessionSuffix: String = "") {
         guard !isRecording else { return }
         if !arbiterName.isEmpty {
             SensorArbiter.shared.claim(arbiterName) { [weak self] in self?.stopRecording() }
@@ -182,7 +182,7 @@ final class Recorder: ObservableObject {
             fmt.dateFormat = "yyyyMMdd_HHmmss"
             fmt.locale = Locale(identifier: "en_US_POSIX")
             let label = Self.sanitize(deviceLabel.isEmpty ? "ios" : deviceLabel)
-            let dir = Self.sessionsRoot.appendingPathComponent("ios_\(label)_\(fmt.string(from: Date()))", isDirectory: true)
+            let dir = Self.sessionsRoot.appendingPathComponent("ios_\(label)_\(fmt.string(from: Date()))\(sessionSuffix)", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
             let bleW = try CSVWriter(url: dir.appendingPathComponent("ble.csv"),
@@ -240,6 +240,12 @@ final class Recorder: ObservableObject {
                 Task { @MainActor in self?.tick() }
             }
         } catch {
+            // A file or sensor may fail after the first writers / motion callbacks were opened.
+            ble.stop(); motion.stop(); sensors.stop()
+            ble.onReading = nil; motion.onSample = nil; tap.rawLearn = nil
+            bleWriter?.close(); imuWriter?.close(); marksWriter?.close()
+            bleWriter = nil; imuWriter = nil; marksWriter = nil; sessionDir = nil
+            if !arbiterName.isEmpty { SensorArbiter.shared.release(arbiterName) }
             lastError = "开始录制失败：\(error.localizedDescription)"
             AppLog.e("采集", "开始录制失败：\(error.localizedDescription)")
         }
