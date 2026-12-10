@@ -4,6 +4,7 @@ import Foundation
 /// 已换算成 Android 传感器约定的 IMU 样本（见 docs/data-format.md）。
 struct IMUSample {
     let tMs: Int64
+    let attitudeFrame: String
     let acc: (Double, Double, Double)   // m/s²，含重力，平放屏幕朝上 az ≈ +9.81
     let gyr: (Double, Double, Double)   // rad/s
     let mag: (Double, Double, Double)   // µT，iOS 校准后；参考系不用磁力计时无效（见 magValid）
@@ -85,7 +86,8 @@ final class MotionRecorder {
             frame = frames.contains(.xMagneticNorthZVertical) ? .xMagneticNorthZVertical : .xArbitraryCorrectedZVertical
             manager.showsDeviceMovementDisplay = true
         }
-        frameName = Self.name(frame)
+        let sampleFrame = Self.name(frame)
+        frameName = sampleFrame
         // CMDeviceMotion.timestamp 是开机后的秒数，换算成 Unix 时间。
         let epochOffset = Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime
 
@@ -105,7 +107,7 @@ final class MotionRecorder {
                 heading = -1
             }
             let t = Int64(((epochOffset + m.timestamp) * 1000).rounded())
-            self.onSample?(IMUSample(tMs: t,
+            self.onSample?(IMUSample(tMs: t, attitudeFrame: sampleFrame,
                                      acc: (ax, ay, az),
                                      gyr: (r.x, r.y, r.z),
                                      mag: (f.field.x, f.field.y, f.field.z),

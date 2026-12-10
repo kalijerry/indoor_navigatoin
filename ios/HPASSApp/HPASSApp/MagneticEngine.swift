@@ -125,10 +125,20 @@ private final class MagPipeline {
     var useRawMag = false
     var imuWriter: CSVWriter?
     var rawWriter: CSVWriter?
+    var pairWriter: CSVWriter?
     let biasTracker = RawBiasTracker()
     var lastRawT: Int64?
     /// 定位参考系不含磁力计时（.xArbitraryZVertical），磁场 = 原始 − 这个偏置（本机存档 / 在线球面拟合）
-    let magBias = MagBiasEstimator()
+    var magBias = MagBiasEstimator()
+    var storedAtStart: MagBiasStore.Stored?
+    var motionID = UUID()
+    var calibrationEvents: [[String: Any]] = []
+    var frames: [(name: String, tMs: Int64)] = []
+
+    func correctedRaw(_ v: MagBiasEstimator.Field) -> MagBiasEstimator.Field? {
+        if magBias.ownsField { return magBias.corrected(v) }
+        return biasTracker.corrected(v) ?? magBias.corrected(v)
+    }
 
     // 深度横向距离
     var lateralMode: DepthMode = .off
@@ -317,6 +327,8 @@ final class MagneticEngine: ObservableObject {
 
     /// 实时用的磁场来源（与地图一致）
     @Published private(set) var magSourceText = ""
+    @Published private(set) var calibrationHint: String?
+    private var activeMotionID: UUID?
     /// 地图 → ARKit 的变换（视觉里程计已对齐、且不是冷启动的原始模式时才有），给 AR 叠加用
     @Published private(set) var arAlignment: MapARTransform?
     @Published private(set) var arFloorY: Double?
@@ -602,6 +614,7 @@ final class MagneticEngine: ObservableObject {
             pipe.bleWriter = nil
             pipe.imuWriter?.close(); pipe.imuWriter = nil
             pipe.rawWriter?.close(); pipe.rawWriter = nil
+            pipe.pairWriter?.close(); pipe.pairWriter = nil
             pipe.carryMode = ""
         }
         stopLiveCheckpoints()
@@ -1276,6 +1289,8 @@ final class MagneticEngine: ObservableObject {
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         let imuW = try? CSVWriter(url: d.appendingPathComponent("imu.csv"), header: IMUSample.csvHeaderV4)
         let rawW = try? CSVWriter(url: d.appendingPathComponent("mag_raw.csv"), header: "t_ms,mx,my,mz")
+        let pairW = try? CSVWriter(url: d.appendingPathComponent("mag_calibration_pairs.csv"),
+                                   header: "t_ms,raw_ms,ios_mx,ios_my,ios_mz,ios_acc")
         let bleW = try? CSVWriter(url: d.appendingPathComponent("ble.csv"), header: "t_ms,point_id,esl_id,rssi,src,mfg_hex")
         uiPositionWriter = try? CSVWriter(url: d.appendingPathComponent("ui.csv"),
                                          header: "t_ms,x_cm,y_cm,converged,loc_state,unc_cm,jump_reason,wall_recovery")
@@ -1287,7 +1302,7 @@ final class MagneticEngine: ObservableObject {
         UIDevice.current.isBatteryMonitoringEnabled = true
         liveStartBattery = UIDevice.current.batteryLevel
         liveStartThermal = ProcessInfo.processInfo.thermalState.rawValue
-        queue.sync { pipe.imuWriter = imuW; pipe.rawWriter = rawW; pipe.bleWriter = bleW }
+        queue.sync { pipe.imuWriter = imuW; pipe.rawWriter = rawW; pipe.bleWriter = bleW; pipe.pairWriter = pairW }
         writeLiveMeta(final: false)
         startLiveCheckpoints()
         LiveSessionUploader.shared.recoverMissing(excluding: d)
@@ -1323,6 +1338,7 @@ final class MagneticEngine: ObservableObject {
             pipe.trackWriter?.flush()
             pipe.imuWriter?.flush()
             pipe.rawWriter?.flush()
+            pipe.pairWriter?.flush()
             pipe.bleWriter?.flush()
             pipe.reviewWriter?.flush()
         }
@@ -1348,9 +1364,10 @@ final class MagneticEngine: ObservableObject {
         let model = withUnsafePointer(to: &sys.machine) {
             $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
         }
-        let (biasSrc, bias, fitRms, polluted, fusionConfig, magConfig, depthMode) = queue.sync {
+        let (biasSrc, bias, fitRms, polluted, fusionConfig, magConfig, depthMode, events, frames) = queue.sync {
             (pipe.magBias.source.rawValue, pipe.magBias.bias, pipe.magBias.fitRmsUT,
-             pipe.magBias.polluted, pipe.fusion?.config, pipe.localizer?.config, pipe.lateralMode)
+             pipe.magBias.polluted, pipe.fusion?.config, pipe.localizer?.config, pipe.lateralMode,
+             pipe.calibrationEvents, pipe.frames)
         }
         // map_id：云端融合按它把实时定位的记录归到同一张地图；survey = false：不当建图会话用
         var meta: [String: Any] = [
@@ -1361,9 +1378,9 @@ final class MagneticEngine: ObservableObject {
             "map_source": MagMapStore.shared.magSource,
             "model": model, "os_version": UIDevice.current.systemVersion,
             "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
-            "imu_format": 4, "attitude_frame": motion.frameName,
+            "imu_format": 4, "attitude_frame": frames.count > 1 ? "mixed" : (frames.first?.name ?? motion.frameName),
             // 参考系不含磁力计时 imu.csv 的 mx..mz = 原始 − 偏置（mag_acc 2 = 本机存档，1 = 在线拟合，-1 = 还没有）
-            "mag_calibration": motion.frameName == "xArbitraryZVertical" ? "app_hard_iron:\(biasSrc)" : "ios",
+            "mag_calibration": !events.isEmpty || motion.frameName == "xArbitraryZVertical" ? "app_hard_iron:\(biasSrc)" : "ios",
             "imu_convention": "android: acc m/s^2 incl. gravity (+z up when flat), gyro rad/s, mag uT; gvx..gvz gyro-aided gravity m/s^2 same sign as acc; qw..qz CoreMotion attitude in attitude_frame",
             "background_mode": BackgroundKeeper.enabledSetting,
             // 蓝牙扫描只在前台（没有服务 UUID 过滤，iOS 后台不回报）；锁屏后的冷启动拿不到蓝牙先验
@@ -1389,7 +1406,13 @@ final class MagneticEngine: ObservableObject {
             meta["inertial_coast"] = c.inertialCoast
             meta["stationary_freeze"] = c.stationaryFreeze
         }
-        if let b = bias { meta["mag_bias_ut"] = [b.0, b.1, b.2] }
+        if !events.isEmpty {
+            meta["mag_calibration_events"] = events
+            meta["attitude_frame_segments"] = frames.map { ["t_ms": $0.tMs, "frame": $0.name] as [String: Any] }
+        }
+        // Legacy replay interprets mag_bias_ut as a *whole-session* constant.
+        // A bias learned after rejection has its own effective timestamp in the accepted event instead.
+        if events.isEmpty, let b = bias { meta["mag_bias_ut"] = [b.0, b.1, b.2] }
         if let r = fitRms { meta["mag_bias_fit_rms_ut"] = r }
         if !final {
             // 中途存档的那份：还没结束（App 被杀掉时后台留下的就是最后一份存档）
@@ -1756,6 +1779,7 @@ final class MagneticEngine: ObservableObject {
 
     /// 给界面显示的定位状态说明；正常跟踪时为 nil。
     var locStateText: String? {
+        if let calibrationHint { return calibrationHint }
         switch locState {
         case .searching:
             if bleOutside {
@@ -1788,13 +1812,27 @@ final class MagneticEngine: ObservableObject {
         positionEpoch += 1
         let epoch = positionEpoch
         let rawMode = mode != .calibrating && MagMapStore.shared.magSource == "raw"
+        let now = Fmt.nowMs(), id = UUID()
+        let saved = mode == .calibrating ? nil : MagBiasStore.load()
+        let fresh = saved?.isFresh(at: now) == true
+        let band = MagMapStore.shared.field.flatMap { Self.totalBand($0) }
+        calibrationHint = nil
+        activeMotionID = id
         magSourceText = mode == .calibrating ? "iOS 校准后" : (rawMode ? "原始磁力计（估偏置中）" : "原始磁力计 − 本机偏置")
         queue.sync {
             pipe.mode = mode
             pipe.positionEpoch = epoch
             pipe.useRawMag = rawMode
             pipe.biasTracker.reset()
-            pipe.magBias.reset()
+            pipe.motionID = id
+            pipe.storedAtStart = saved
+            pipe.frames = []
+            pipe.calibrationEvents = []
+            pipe.magBias = MagBiasEstimator(storedBias: saved.map { ($0.bias[0], $0.bias[1], $0.bias[2]) },
+                                            storedAuto: saved?.source == "auto_learned", expectedTotalUT: band)
+            if saved != nil && !fresh {
+                handleCalibration(pipe.magBias.startStale(tMs: now), pipe: pipe)
+            }
             pipe.lastRaw = nil
             pipe.lastRawT = nil
             pipe.extractor.reset()
@@ -1807,7 +1845,10 @@ final class MagneticEngine: ObservableObject {
         }
         motion.onSample = { [weak self] s in
             guard let self else { return }
-            self.queue.async { self.handleIMU(s, pipe: pipe) }
+            self.queue.async {
+                guard pipe.motionID == id, pipe.mode != .idle, s.tMs >= now else { return }
+                self.handleIMU(s, pipe: pipe)
+            }
         }
         SensorArbiter.shared.claim("地磁定位") { [weak self] in
             guard let self else { return }
@@ -1822,9 +1863,7 @@ final class MagneticEngine: ObservableObject {
         // 没有存档时用 .xArbitraryCorrectedZVertical，iOS 照常给校准后磁场（定位不用 CoreMotion 的偏航，姿态里有没有磁力计不影响）。
         // 校准（建图）保持含磁力计的参考系
         let frame: MotionRecorder.Frame = mode == .calibrating ? .mapping
-            : (MagBiasStore.loadValid() != nil ? .positioning : .positioningCalibrated)
-        let band = MagMapStore.shared.field.flatMap { Self.totalBand($0) }
-        queue.sync { pipe.magBias.expectedTotalUT = band }
+            : (fresh ? .positioning : .positioningCalibrated)
         motion.start(hz: 50, frame: frame)
         // 近距离传感器（盲测模式打开；贴耳 / 口袋）交给携带方式分类区分通话和竖持
         proximityObserver = NotificationCenter.default.addObserver(forName: UIDevice.proximityStateDidChangeNotification,
@@ -1837,17 +1876,18 @@ final class MagneticEngine: ObservableObject {
             motion.manager.magnetometerUpdateInterval = 0.02
             let queue = self.queue
             let epochOffset = Date().timeIntervalSince1970 - ProcessInfo.processInfo.systemUptime
-            motion.manager.startMagnetometerUpdates(to: rawMagQueue) { d, _ in
-                guard let d else { return }
+            motion.manager.startMagnetometerUpdates(to: rawMagQueue) { [weak self] d, _ in
+                guard let self, let d else { return }
                 let v = (d.magneticField.x, d.magneticField.y, d.magneticField.z)
                 let t = Int64(((epochOffset + d.timestamp) * 1000).rounded())
                 queue.async {
+                    guard pipe.motionID == id, pipe.mode != .idle else { return }
                     pipe.lastRaw = v
                     pipe.lastRawT = t
                     pipe.rawWriter?.append("\(t),\(Fmt.f(v.0, 3)),\(Fmt.f(v.1, 3)),\(Fmt.f(v.2, 3))")
-                    pipe.magBias.addRaw(tMs: t, v)
+                    if let e = pipe.magBias.addRaw(tMs: t, v) { self.handleCalibration(e, pipe: pipe) }
                     // raw 模式：特征按原始磁力计的时刻算（重力方向来自加速度），不受 iOS 重新校准影响
-                    if pipe.useRawMag, let m = pipe.biasTracker.corrected(v) ?? pipe.magBias.corrected(v) {
+                    if pipe.useRawMag, let m = pipe.correctedRaw(v) {
                         if let f = pipe.extractor.processNew(magnetic: m, tMs: t) {
                             pipe.latest = f
                             pipe.magGate.offer(f, tMs: t)
@@ -1885,6 +1925,8 @@ final class MagneticEngine: ObservableObject {
     private var proximityObserver: NSObjectProtocol?
 
     private func stopMotion() {
+        activeMotionID = nil
+        calibrationHint = nil
         if let o = proximityObserver { NotificationCenter.default.removeObserver(o); proximityObserver = nil }
         SensorArbiter.shared.release("地磁定位")
         motion.stop()
@@ -1898,7 +1940,7 @@ final class MagneticEngine: ObservableObject {
         queue.async { [pipe] in
             // 没有本机偏置存档时（参考系含磁力计、iOS 给校准值）攒够了就存一份：iOS 校准值一次定位里会漂几十 µT，
             // 固定偏置的读数前后一致得多（tools/collection_eval.py 的回访一致性）
-            if pipe.mode != .calibrating, MagBiasStore.loadValid() == nil, !pipe.magBias.polluted,
+            if pipe.mode != .calibrating, MagBiasStore.loadValid() == nil, !pipe.magBias.ownsField,
                pipe.biasTracker.secondsSeen >= MagBiasStore.liveMinSeconds, let b = pipe.biasTracker.bias {
                 MagBiasStore.save(b, source: "live")
             }
@@ -1909,15 +1951,79 @@ final class MagneticEngine: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
+    /// All measurement / persistence decisions are serialized with the data that produced them.
+    /// Only the recorder frame and visible hint belong to the main actor.
+    private nonisolated func handleCalibration(_ e: MagBiasEstimator.Event, pipe: MagPipeline) {
+        let id = pipe.motionID
+        if e.kind == .start {
+            // Discard features (and the low-pass tail) computed with the rejected center.
+            pipe.biasTracker.reset()
+            pipe.latest = nil
+            pipe.extractor.reset()
+            pipe.magGate.reset()
+            pipe.rawDelivery = RawMagneticDelivery()
+            pipe.trustNow = 0
+            let deadline = MagBiasEstimator.timeoutMs
+            queue.asyncAfter(deadline: .now() + .milliseconds(Int(deadline))) { [weak self, weak pipe] in
+                guard let self, let pipe, pipe.motionID == id, pipe.mode != .idle,
+                      let timeout = pipe.magBias.tick(tMs: e.tMs + deadline) else { return }
+                self.handleCalibration(timeout, pipe: pipe)
+            }
+        }
+        let persisted = e.persist { bias, action in
+            MagBiasStore.saveAutomatic(bias, action: action, replacing: pipe.storedAtStart)
+        }
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        if let data = try? encoder.encode(e),
+           var entry = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if e.kind == .start, let old = pipe.storedAtStart {
+                entry["stored_ms"] = old.savedMs
+                entry["stored_source"] = old.source
+            }
+            if e.kind == .accepted { entry["persisted"] = persisted }
+            pipe.calibrationEvents.append(entry)
+            if let json = try? JSONSerialization.data(withJSONObject: entry, options: .sortedKeys) {
+                AppLog.i("地磁", "自动校准 " + String(decoding: json, as: UTF8.self))
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.activeMotionID == id else { return }
+            switch e.kind {
+            case .start:
+                self.calibrationHint = "正在自动校准磁场… 请正常行走"
+                // Only restart device motion, NOT raw logging, PDR, the localizer or session.
+                if self.motion.frameName == "xArbitraryZVertical",
+                   CMMotionManager.availableAttitudeReferenceFrames().contains(.xArbitraryCorrectedZVertical) {
+                    self.motion.stop()
+                    self.motion.start(hz: 50, frame: .positioningCalibrated)
+                }
+            case .timeout:
+                self.calibrationHint = "自动校准未完成，请到设置 → 定位 → 校准磁力计，按提示画 8 字"
+            case .accepted: self.calibrationHint = nil
+            case .estimate, .rejected: break       // retry until the original deadline
+            }
+            if self.phase == .live { self.writeLiveMeta(final: false) }
+        }
+    }
+
     private nonisolated func handleIMU(_ s: IMUSample, pipe: MagPipeline) {
+        if pipe.frames.last?.name != s.attitudeFrame { pipe.frames.append((s.attitudeFrame, s.tMs)) }
+        if pipe.magBias.source == .estimating, let r = pipe.lastRaw, let rt = pipe.lastRawT {
+            pipe.pairWriter?.append("\(s.tMs),\(rt),\(s.mag.0),\(s.mag.1),\(s.mag.2),\(s.magAccuracy)")
+            if let e = pipe.magBias.addPair(tMs: s.tMs, rawMs: rt, raw: r, calibrated: s.mag, accuracy: s.magAccuracy) {
+                handleCalibration(e, pipe: pipe)
+            }
+        }
+        let useIOS = s.magValid && !pipe.magBias.ownsField
         // 「校准后」磁场：iOS 给的（参考系含磁力计时），否则原始磁力计 − 本机偏置
         var magCal: (Double, Double, Double)?
         var magAcc = s.magAccuracy
-        if s.magValid {
+        if useIOS {
             magCal = s.mag
         } else if let r = pipe.lastRaw, let rt = pipe.lastRawT, abs(rt - s.tMs) <= 40, let c = pipe.magBias.corrected(r) {
             magCal = c
-            magAcc = pipe.magBias.source == .learned ? 2 : 1
+            magAcc = pipe.magBias.fieldAccuracy
         } else {
             magAcc = -1
         }
@@ -1935,7 +2041,7 @@ final class MagneticEngine: ObservableObject {
         var usesRawEvidence = false
         var eligibleRawMs: Int64?
         // 「原始 − 校准」一直攒（地图不是 raw 也攒）：结束时没有本机存档就存下来，下次定位用固定偏置（MagBiasStore.liveMinSeconds）
-        if s.magValid, let r = pipe.lastRaw, let rt = pipe.lastRawT, abs(rt - s.tMs) <= 30 {
+        if useIOS, let r = pipe.lastRaw, let rt = pipe.lastRawT, abs(rt - s.tMs) <= 30 {
             pipe.biasTracker.add(tMs: s.tMs, raw: r, calibrated: s.mag)
         }
         if pipe.useRawMag {
@@ -1945,7 +2051,7 @@ final class MagneticEngine: ObservableObject {
                 feat = pipe.magGate.current(at: s.tMs)
                 usesRawEvidence = true
                 eligibleRawMs = feat == nil ? nil : pipe.magGate.latest?.tMs
-            } else if s.magValid {
+            } else if useIOS {
                 // 偏置还没估出来（开始的前几秒）：先用校准后磁场
                 feat = pipe.extractor.process(magnetic: s.mag, tMs: s.tMs)
                 pipe.latest = feat
@@ -1953,9 +2059,9 @@ final class MagneticEngine: ObservableObject {
                 feat = nil
             }
         } else if magCal != nil {
-            feat = s.magValid ? pipe.extractor.process(sample) : pipe.extractor.processNew(sample)
+            feat = useIOS ? pipe.extractor.process(sample) : pipe.extractor.processNew(sample)
             pipe.latest = feat
-            if !s.magValid {
+            if !useIOS {
                 usesRawEvidence = true
                 eligibleRawMs = feat == nil ? nil : pipe.lastRawT
             }
@@ -1970,7 +2076,7 @@ final class MagneticEngine: ObservableObject {
         pipe.magAccuracy = magAcc
         // raw 模式下系统重新校准不影响读数，可信度只看精度和总强度
         pipe.trustNow = pipe.trustMon.update(tMs: s.tMs, calibrated: m,
-                                             raw: (pipe.useRawMag || !s.magValid) ? nil : pipe.lastRaw,
+                                             raw: (pipe.useRawMag || !useIOS) ? nil : pipe.lastRaw,
                                              accuracy: magAcc)
         pipe.posture = pipe.hold.process(sample)
         switch pipe.mode {
@@ -2234,7 +2340,7 @@ final class MagneticEngine: ObservableObject {
                 self.vioProgress = progress
                 self.lateralText = lat
                 if self.arAlignment != alignment { self.arAlignment = alignment }
-                if rawMode {
+                if rawMode && biasSrc != .estimating && biasSrc != .rejected {
                     let txt = rawReady.map { "原始磁力计（偏置 \(Int($0.0)), \(Int($0.1)), \(Int($0.2)) µT）" } ?? "原始磁力计（估偏置中）"
                     if self.magSourceText != txt { self.magSourceText = txt }
                 } else {
@@ -2242,9 +2348,11 @@ final class MagneticEngine: ObservableObject {
                     switch biasSrc {
                     case .ios: txt = "iOS 校准后"
                     case .learned: txt = "原始磁力计 − 本机偏置（采集时学到的）"
+                    case .estimating: txt = "正在自动校准磁场…"
+                    case .autoLearned: txt = "原始磁力计 − 自动校准偏置"
                     case .sphereFit: txt = "原始磁力计 − 本机偏置（现场拟合）"
                     case .none: txt = "磁力计偏置未知：先只用计步（做一次采集或多转几下手机）"
-                    case .rejected: txt = "磁力计读数和地图对不上（可能有磁吸附件 / 磁性保护壳）：这次只用计步 + 地图"
+                    case .rejected: txt = "自动校准未完成，需手动画 8 字"
                     }
                     if self.magSourceText != txt { self.magSourceText = txt }
                 }

@@ -157,12 +157,17 @@ t_ms,ax,ay,az,gx,gy,gz,mx,my,mz,mag_acc,qw,qx,qy,qz,heading_deg,gvx,gvy,gvz
 |---|---|
 | `imu_format` | 4 |
 | `attitude_frame` | 实时定位 / 盲测：本机有没过期（30 天，占位）的硬铁偏置存档时 `xArbitraryZVertical`（姿态不用磁力计），否则 `xArbitraryCorrectedZVertical`（iOS 照常给校准后磁场；定位不用 CoreMotion 的姿态 / 偏航，所以不受磁力计参与姿态的影响）；建图 / 采集：`xMagneticNorthZVertical`（要 iOS 校准后磁场和系统航向） |
-| `mag_calibration` | `ios`：mx..mz 是 iOS 校准后磁场；`app_hard_iron:<来源>`：参考系不含磁力计时 iOS 不给校准值，mx..mz = `mag_raw` − 本机硬铁偏置，来源 `learned`（建图 / 采集会话学到的存档）、`sphere_fit`（现场球面拟合）、`none`（还没有，mx..mz 为 0、mag_acc = -1） |
+| `mag_calibration` | 当前状态（最终 meta 为结束状态）。`ios`：mx..mz 是 iOS 校准后磁场；`app_hard_iron:<来源>`：App 自行扣偏置。来源有 `learned`（本机存档，含手动校准）、`sphere_fit`（现场球拟合）、`auto_learned`（独立验证通过的自动偏置）、`none`、`estimating`、`rejected`。后两者隔离磁观测，mx..mz 为 0、mag_acc = -1。 |
 | `mag_bias_ut` | 用到的偏置 [x, y, z] µT（有时才写） |
 | `mag_calibration_device` | iOS 建图会话可选。每部手机、每张地图独立生成的随机标识（64 位十六进制字符），用于同机跨会话磁场偏置估计。标识只保存在本机 Keychain，随会话写入该地图的元数据。历史会话可以没有此字段。设备标签可编辑，不能作为物理设备身份。 |
-| `mag_pollution` | true = 偏置核对没通过（开始后 15 s 里 \|原始 − 偏置\| 的中位数不在地图 \|B\| 的 P5～P95 ± 15 µT 里，例如磁吸附件），偏置作废、这次只用计步 + 地图 |
+| `mag_pollution` | true = 当前因偏置不可用而隔离磁观测；恢复后为 false，不表示整场都可信。 |
+| `mag_calibration_events` | 自动校准时才有，按发生顺序记录 `kind`、`t_ms`、`reason`、`samples`。start 记旧偏置、存档时间 / 来源、允许范围；estimate 记拟合样本数与候选；accepted / rejected 记独立验证样本数、`median_ut`、`rms_ut`、`bias_ut`。accepted 另记旧值在同批样本上的分数（若有）、`store_action`（replace / refresh / keep）、实际是否写入 `persisted`；timeout 记有效配对总数。 |
+| `attitude_frame_segments` | 自动校准会话各参考系首条 IMU 的 `t_ms` 和 `frame`；中途切换时顶层 `attitude_frame = mixed`，不要跨段直接比较四元数偏航。 |
 
-`mag_acc`：`ios` 时同 v1；`app_hard_iron` 时 2 = 存档偏置、1 = 现场拟合、-1 = 没有偏置。
+自动校准期间，`mag_calibration_pairs.csv` 保存估计器的原始输入（`t_ms,raw_ms,ios_mx,ios_my,ios_mz,ios_acc`；按 raw_ms 连接 mag_raw.csv，低精度、超时差、重复样本仍须过滤）。不要用 imu.csv 里的全零或 App 已扣偏置的结果反推 iOS 校准读数。
+按事件时间区分旧偏置、隔离段与新偏置；发生恢复的会话不再给整场写单个 `mag_bias_ut`，accepted 事件的 `bias_ut` 才是从该时刻起生效的偏置。`mag_bias_fit_rms_ut` 在自动恢复时是验证集三轴配对差的 RMS（µT），不是球面半径残差。
+
+`mag_acc`：`ios` 时同 v1；`app_hard_iron` 时 2 = 存档偏置、1 = 现场拟合或本次新学偏置、-1 = 没有可用偏置。
 mx..mz = 0,0,0 的行（没有偏置时）不是校准值：离线估偏置（`SurveyMapBuilder` / `RawBiasTracker`）和出特征都跳过它们。
 
 ## 实时定位 / 盲测会话（`mag-tracks/<时间>_files/`，`meta.json` 里 `live: true`）
