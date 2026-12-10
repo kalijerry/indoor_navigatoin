@@ -37,6 +37,10 @@ final class MagCalibrationCenter: ObservableObject {
     @Published private(set) var checking = false
     /// 体检 / 校准通过后要做的事（开始采集）
     private var pending: (@MainActor () -> Void)?
+    // 普通采集沿用原有可跳过的体检。复走不允许以「没读到」或「跳过」代替通过。
+    private var rejection: ((String) -> Void)?
+    private var checkGeneration = UUID()
+    var requiresVerifiedBias: Bool { rejection != nil }
     private var startedAt: Date?
     private static let owner = "磁力计校准"
 
@@ -44,17 +48,27 @@ final class MagCalibrationCenter: ObservableObject {
 
     /// 开始建图采集前调用：先读 2 秒原始磁力计核对本机偏置，通过才执行 `action`；
     /// 没有存档或对不上就弹全屏校准，校准完成（或超时后跳过）再执行。
-    func gate(_ action: @escaping @MainActor () -> Void) {
-        guard !DemoMode.isOn, manager.isMagnetometerAvailable else { action(); return }
-        guard !checking, !presented else { return }
+    func gate(onFailure: ((String) -> Void)? = nil, _ action: @escaping @MainActor () -> Void) {
+        guard !DemoMode.isOn, manager.isMagnetometerAvailable else {
+            if let onFailure { onFailure("磁力计不可用，不能开始复走。") } else { action() }
+            return
+        }
+        guard !checking, !presented else { onFailure?("磁力计正在检查，请稍后重试。"); return }
         pending = action
-        guard let stored = MagBiasStore.load() else {
-            require("这台手机还没有做过磁力计校准，采集前要先做一次")
+        rejection = onFailure
+        let candidate = onFailure == nil ? MagBiasStore.load() : MagBiasStore.loadValid()
+        guard let stored = candidate else {
+            require("这台手机没有可用的偏置存档，采集前要先校准")
             return
         }
         checking = true
+        let generation = UUID()
+        checkGeneration = generation
         SensorArbiter.shared.claim(Self.owner + "·检查") { [weak self] in
-            Task { @MainActor in self?.cancelCheck() }
+            Task { @MainActor in
+                guard let self, self.checkGeneration == generation else { return }
+                self.cancelCheck()
+            }
         }
         let box = CheckBox()
         manager.magnetometerUpdateInterval = 0.02
@@ -64,12 +78,17 @@ final class MagCalibrationCenter: ObservableObject {
         }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard self.checking else { return }
+            guard self.checking, self.checkGeneration == generation else { return }
             self.manager.stopMagnetometerUpdates()
             self.checking = false
             SensorArbiter.shared.release(Self.owner + "·检查")
+            if self.requiresVerifiedBias && MagBiasStore.loadValid() != stored {
+                self.rejectPending("偏置存档在体检期间变化，请重试。")
+                return
+            }
             guard let med = HardIronCheck.medianField(raw: box.all, bias: stored.bias) else {
-                self.runPending()       // 读不到数就不拦
+                if self.requiresVerifiedBias { self.rejectPending("磁力计样本不足。请检查运动权限，保持前台后重试。") }
+                else { self.runPending() }
                 return
             }
             if HardIronCheck.plausibleUT.contains(med) {
@@ -85,14 +104,30 @@ final class MagCalibrationCenter: ObservableObject {
     private func runPending() {
         let a = pending
         pending = nil
+        rejection = nil
         a?()
+    }
+
+    private func rejectPending(_ message: String) {
+        let reject = rejection
+        rejection = nil
+        pending = nil
+        reject?(message)
     }
 
     private func cancelCheck() {
         guard checking else { return }
         manager.stopMagnetometerUpdates()
         checking = false
-        pending = nil
+        SensorArbiter.shared.release(Self.owner + "·检查")
+        rejectPending("体检被其他传感器任务中断，未开始复走。")
+    }
+
+    func cancelVerifiedGate() {
+        guard requiresVerifiedBias else { return }
+        checkGeneration = UUID()
+        if checking { cancelCheck() }
+        else if presented { dismiss(skipped: true) }
     }
 
     /// 设置页手动校准，或者体检没通过
@@ -177,12 +212,16 @@ final class MagCalibrationCenter: ObservableObject {
         if skipped { AppLog.w("地磁", "磁力计校准没达标就跳过了，地磁定位这次会不准") }
         stopSensors()
         presented = false
-        runPending()
+        if requiresVerifiedBias && (skipped || finished == nil || MagBiasStore.loadValid()?.bias != finished?.bias) {
+            rejectPending("校准没有完成或未保存有效偏置，未开始复走。")
+        }
+        else { runPending() }
     }
 
     /// 设置页手动校准：不接任何后续动作
     func calibrateManually() {
         pending = nil
+        rejection = nil
         require("手动校准：换了手机壳、拿掉磁吸配件后，或者觉得方向不对时做一次")
     }
 }
@@ -250,7 +289,9 @@ struct MagCalibrationView: View {
                 if !center.hint.isEmpty { Text(center.hint).font(DS.Typography.caption).foregroundStyle(DS.Palette.warning) }
             }
             Spacer()
-            if center.finished == nil, center.elapsed >= MagCalibrationCenter.skipAfterS {
+            if center.requiresVerifiedBias && center.finished == nil {
+                Button("取消本次复走") { center.dismiss(skipped: true) }
+            } else if center.finished == nil, center.elapsed >= MagCalibrationCenter.skipAfterS {
                 LoggedButton(name: "磁力计校准·跳过", role: .destructive) { center.dismiss(skipped: true) } label: {
                     Text("这次先跳过（地磁定位会不准）").font(DS.Typography.caption)
                 }

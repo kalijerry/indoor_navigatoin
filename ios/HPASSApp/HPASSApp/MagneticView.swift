@@ -15,6 +15,7 @@ import UniformTypeIdentifiers
 /// 地磁定位：地图点位 → 实时定位（定点即走）；高级里保留按点位建磁场图和粒子滤波定位。
 @MainActor
 struct MagneticView: View {
+    var onRewalk: (() -> Void)? = nil
     enum Step: String, CaseIterable, Identifiable {
         case map = "地图", survey = "采集", live = "定位", advanced = "实验功能"
         var id: String { rawValue }
@@ -555,6 +556,11 @@ struct MagneticView: View {
     }
 
     @ViewBuilder private var mapPanel: some View {
+        if mode.developer, let onRewalk {
+            Button(action: onRewalk) {
+                DSRowLabel(title: "一键复走", systemImage: "repeat", tint: DS.Palette.mapping)
+            }
+        }
         Section {
             if let m = storeData.map {
                 row("地图尺寸", "\(Fmt.f(m.width / 100, 1)) × \(Fmt.f(m.height / 100, 1)) m")

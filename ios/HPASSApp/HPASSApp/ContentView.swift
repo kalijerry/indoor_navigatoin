@@ -34,7 +34,7 @@ final class AppMode: ObservableObject {
 /// App 里的几个页面。主界面只有导航一屏，其余从设置打开，见 docs/uiux-v2.md。
 enum AppTab: String, Hashable, Identifiable {
     var id: String { rawValue }
-    case navigate, mapping, library, settings
+    case navigate, mapping, library, settings, rewalk
 
     var title: String {
         switch self {
@@ -42,6 +42,7 @@ enum AppTab: String, Hashable, Identifiable {
         case .mapping: return "建图"
         case .library: return "地图库"
         case .settings: return "设置"
+        case .rewalk: return "一键复走"
         }
     }
 }
@@ -75,7 +76,8 @@ struct ContentView: View {
             } else {
                 showSettings = true
             }
-        case .mapping, .library:
+        case .mapping, .library, .rewalk:
+            if t == .rewalk && !mode.developer { return }
             guard mode.staff || DemoMode.isOn else { showSettings = true; return }
             if showSettings {
                 // 先收起设置再弹全屏页，两个同时动 SwiftUI 会丢掉后一个
@@ -97,6 +99,7 @@ struct ContentView: View {
         .fullScreenCover(item: $tool) { t in
             switch t {
             case .mapping: MappingView(tab: $tab, onClose: { tool = nil })
+            case .rewalk: RewalkView()
             default: LibraryView(tab: $tab, onClose: { tool = nil })
             }
         }

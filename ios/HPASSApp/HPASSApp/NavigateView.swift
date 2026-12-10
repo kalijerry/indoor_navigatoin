@@ -318,6 +318,12 @@ struct NavigateView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("场地，\(venueStatusText)")
             Spacer(minLength: DS.Spacing.s)
+            if mode.developer {
+                Button("一键复走") { tab = .rewalk }
+                    .font(DS.Typography.caption)
+                    .buttonStyle(.bordered)
+                    .background(.regularMaterial, in: Capsule())
+            }
             if let onOpenSettings {
                 Button {
                     Haptics.tap()

@@ -257,8 +257,13 @@ struct SettingsView: View {
             }
             .foregroundStyle(DS.Palette.textPrimary)
             if mode.developer {
+                Button { tab = .rewalk } label: {
+                    DSRowLabel(title: "一键复走", systemImage: "repeat", tint: DS.Palette.mapping,
+                               subtitle: "按路线分开录底图、跨时段证据和盲评")
+                }
+                .foregroundStyle(DS.Palette.textPrimary)
                 NavigationLink {
-                    MagneticView()
+                    MagneticView(onRewalk: { tab = .rewalk })
                 } label: {
                     DSRowLabel(title: "高级控制台", systemImage: "slider.horizontal.below.square.and.square.filled",
                                tint: DS.Palette.mapping, subtitle: "点位、朝向、本机生成地图、3D / AR 校对、实验功能")

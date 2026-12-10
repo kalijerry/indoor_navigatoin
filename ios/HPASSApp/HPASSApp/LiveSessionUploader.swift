@@ -95,6 +95,7 @@ final class LiveSessionUploader {
         let cutoff = Date().addingTimeInterval(-maxAgeDays * 86_400)
         return dirs.filter { d in
             guard d.lastPathComponent.hasPrefix("mag_"), d.lastPathComponent.hasSuffix("_files"),
+                  !RewalkRecording.isReserved(d),
                   let data = try? Data(contentsOf: d.appendingPathComponent("meta.json")),
                   let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   meta["live"] as? Bool == true else { return false }

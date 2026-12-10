@@ -378,7 +378,7 @@ final class SurveyEngine: ObservableObject {
     /// 这次采集该隔多少米修正一次
     var anchorIntervalM: Double { MapLibrary.shared.active?.isRoom == true ? Self.roomAnchorEveryM : Self.anchorEveryM }
     /// 走过修正间隔还没修正（界面上提醒长按）
-    var needsAnchor: Bool { stage == .tracking && !checkpointMode && walkedSinceAnchorM > anchorIntervalM }   // 打卡实验时不提示修正（中途修正会让真值实验不准）
+    var needsAnchor: Bool { stage == .tracking && !recordingCheckpointMode && walkedSinceAnchorM > anchorIntervalM }   // 打卡实验时不提示修正（中途修正会让真值实验不准）
     /// 上次震动提醒时「距上次修正」的米数，每多走一个间隔再震一次
     private var lastAnchorNagM = 0.0
     /// 长按时吸附到路点 / 点位的半径（cm）
@@ -468,6 +468,7 @@ final class SurveyEngine: ObservableObject {
     /// **不修正位置、不参与离线对齐**（对齐只用 start / reanchor）。离线拿它当真值算每遍误差，
     /// 见 docs/route-verification-research.md 第 7 节、tools/research/route_verification/checkpoints.py
     @Published var checkpointMode = false
+    var recordingCheckpointMode: Bool { checkpointMode && recorder.extraMeta["rewalk"] == nil }
     @Published private(set) var checkpointCount = 0
     @Published private(set) var shadowStatus: String?
     @Published private(set) var evalSummary: String?
@@ -541,6 +542,11 @@ final class SurveyEngine: ObservableObject {
         ar.onError = { [weak self] msg in
             Task { @MainActor in
                 self?.lastError = msg
+                if let self, self.isRunning, var info = self.recorder.extraMeta["rewalk"] as? [String: Any] {
+                    info["capture_error"] = msg
+                    self.recorder.extraMeta["rewalk"] = info
+                    self.stop()
+                }
                 AppLog.e("建图", msg)
             }
         }
@@ -557,7 +563,7 @@ final class SurveyEngine: ObservableObject {
 
     // MARK: 开始 / 结束
 
-    func start(note: String) {
+    func start(note: String, rewalk: [String: Any]? = nil) {
         guard stage == .idle else { return }
         guard ARKitLogger.isSupported else {
             lastError = "这台设备不支持 ARKit 世界跟踪"
@@ -574,7 +580,7 @@ final class SurveyEngine: ObservableObject {
         worldMapGivenUp = false
         recorder.deviceLabel = "survey"
         // 标签广播顺便录下来，生成磁场图时自动做成蓝牙指纹；这张地图不用蓝牙（房间 / 办公室）就不录
-        let bleOn = MapLibrary.shared.activeBLEEnabled
+        let bleOn = rewalk == nil && MapLibrary.shared.activeBLEEnabled
         recorder.recordBLE = bleOn
         recorder.arbiterName = ""
         SensorArbiter.shared.claim("建图采集") { [weak self] in self?.stop() }
@@ -583,8 +589,8 @@ final class SurveyEngine: ObservableObject {
             "survey": true,
             "map_width_cm": store.widthCm, "map_height_cm": store.heightCm,
             "map_id": MapLibrary.shared.activeId ?? "",
-            "purpose": isTestSession ? "test" : "build",
-            "checkpoint_mode": checkpointMode,
+            "purpose": rewalk == nil && isTestSession ? "test" : "build",
+            "checkpoint_mode": rewalk == nil && checkpointMode,
             "zone": coverage.zoneId ?? 0,
             "zone_name": coverage.zone?.name ?? "",
             "arkit": true,
@@ -598,14 +604,17 @@ final class SurveyEngine: ObservableObject {
             extraMeta["mag_bias_ut"] = b.bias
             extraMeta["mag_bias_source"] = b.source
         }
+        if let rewalk { extraMeta["rewalk"] = rewalk }
         recorder.extraMeta = extraMeta
-        recorder.startRecording()
+        recorder.startRecording(sessionSuffix: rewalk == nil ? "" : RewalkRecording.freshSuffix())
         guard recorder.isRecording, let dir = recorder.currentSessionDir else {
             lastError = recorder.lastError ?? "录制没有启动"
+            coverage.sessionActive = false
+            SensorArbiter.shared.release("建图采集")
             return
         }
         do {
-            if readSigns {
+            if readSigns && rewalk == nil {
                 shelfSigns = StoreDataStore.shared.map.map { ShelfSigns(map: $0, walkable: store.walkableMap()) }
                 signsWriter = try CSVWriter(url: dir.appendingPathComponent("signs.csv"), header: "t_ms,text,shelf_code,confidence")
                 let reader = signReader
@@ -629,9 +638,9 @@ final class SurveyEngine: ObservableObject {
             anchorsWriter = try CSVWriter(url: dir.appendingPathComponent("anchors.csv"),
                                           header: "t_ms,kind,map_x_cm,map_y_cm,ar_x_cm,ar_z_cm,heading_rad,note")
             // 房间且有视觉特征地图：载入它，认出房间后 AR 坐标系就是房间扫描时的，旋转和位置都由 arAlign 精确给出
-            let wm = WorldMapKeeper.loadActive()
+            let wm = rewalk == nil ? WorldMapKeeper.loadActive() : nil
             try ar.start(dir: dir, wantsDepth: true, lateralFile: dir.appendingPathComponent("depth_lateral.csv"),
-                         wantsMesh: scanMesh, worldMap: wm)
+                         wantsMesh: rewalk == nil && scanMesh, worldMap: wm)
             relocalizedThisRun = false
             if wm != nil {
                 AppLog.i("建图", "已载入视觉特征地图：对着房间慢慢转一圈，认出房间会自动定好起点和朝向")
@@ -646,7 +655,12 @@ final class SurveyEngine: ObservableObject {
             arAlignment = nil
         } catch {
             lastError = "启动失败：\(error.localizedDescription)"
+            ar.stop(); ar.onFrame = nil
+            anchorsWriter?.close(); anchorsWriter = nil
+            signsWriter?.close(); signsWriter = nil
             recorder.stopRecording()
+            coverage.sessionActive = false
+            SensorArbiter.shared.release("建图采集")
             return
         }
         sessionName = dir.lastPathComponent
@@ -664,7 +678,7 @@ final class SurveyEngine: ObservableObject {
         evalSummary = nil
         shadowStatus = nil
         shadowWriter = nil
-        if evaluate { startShadow(dir: dir) }
+        if rewalk == nil && evaluate { startShadow(dir: dir) }
         lockFixes = 0
         speedMS = 0
         speedRef = nil
@@ -681,7 +695,7 @@ final class SurveyEngine: ObservableObject {
         if stage == .tracking, let p = position, let a = latestA {
             writeAnchor(kind: "end", map: p, ar: a, heading: nil, note: "")
         }
-        if scanMesh, let dir = recorder.currentSessionDir {
+        if recorder.extraMeta["rewalk"] == nil, scanMesh, let dir = recorder.currentSessionDir {
             do {
                 let n = try ar.exportMesh(to: dir.appendingPathComponent("mesh.ply"))
                 recorder.extraMeta["lidar_mesh"] = n.vertices > 0
@@ -691,8 +705,10 @@ final class SurveyEngine: ObservableObject {
             }
         }
         // 房间：认出房间的会话要先取特征地图再暂停 ARKit（见 WorldMapKeeper）
-        let wmPlan = WorldMapKeeper.Plan.make(ar: ar, sessionDir: lastSessionDir, name: "建图")
-        if !wmPlan.defersStop { ar.stop() }
+        // Research walks stay local; close the raw pose file now, without refreshing the active map.
+        let wmPlan = recorder.extraMeta["rewalk"] == nil
+            ? WorldMapKeeper.Plan.make(ar: ar, sessionDir: lastSessionDir, name: "建图") : nil
+        if wmPlan?.defersStop != true { ar.stop() }
         arAlignment = nil
         stopShadow()
         if evaluate, let s = evalSummary { AppLog.i("建图", "地磁定位精度：\(s)") }
@@ -711,10 +727,10 @@ final class SurveyEngine: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         var uploadJob: (() async -> Bool)?
         // 质量不合格的会话直接剔除：不上传（云端也不会用），本机建图也不列出来
-        if Telemetry.shared.enabled && Telemetry.shared.autoUpload, q?.kept ?? true, let dir = lastSessionDir {
+        if wmPlan != nil, Telemetry.shared.enabled && Telemetry.shared.autoUpload, q?.kept ?? true, let dir = lastSessionDir {
             uploadJob = { await Telemetry.shared.upload(sessionDir: dir) }
         }
-        Task { await wmPlan.finish(upload: uploadJob) }
+        if let wmPlan { Task { await wmPlan.finish(upload: uploadJob) } }
         AppLog.i("建图", "结束：走了 \(Fmt.f(totalWalkedM, 0)) m，修正 \(anchorCount) 次，自动贴通道 \(lockFixes) 次"
                  + (lock.map { "（累计转 \(Fmt.f($0.totalAbsAngle * 180 / Double.pi, 1))°）" } ?? ""))
     }
@@ -724,6 +740,10 @@ final class SurveyEngine: ObservableObject {
     /// 长按地图：我现在在这里（第一次 = 起点，之后 = 修正）。
     func anchor(at tapped: Point2) {
         guard stage != .idle else { return }
+        if recorder.extraMeta["rewalk"] != nil && (trackingState != 2 || Fmt.nowMs() - lastPoseMs > 500) {
+            lastError = "AR 跟踪尚未正常，请稳住手机再标记已知点。"
+            return
+        }
         guard let a = latestA else {
             lastError = "ARKit 还没有出位姿，等一两秒再试"
             return
@@ -741,7 +761,7 @@ final class SurveyEngine: ObservableObject {
             trail = [p]
             writeAnchor(kind: "start", map: p, ar: a, heading: nil, note: snapLabel ?? "")
             stage = .needHeading
-        case .aligning where checkpointMode, .tracking where checkpointMode:
+        case .aligning where recordingCheckpointMode, .tracking where recordingCheckpointMode:
             // 过点打卡：只记真值点，不动位置
             let est = position
             writeAnchor(kind: "checkpoint", map: p, ar: a, heading: nil,
@@ -1079,6 +1099,10 @@ final class SurveyEngine: ObservableObject {
     /// 自动起点：不长按、不设朝向，直接沿采集过的通道走，地磁定到了就自动当起点。
     func startAutoLocate() {
         guard stage == .needPosition, let dir = recorder.currentSessionDir else { return }
+        guard recorder.extraMeta["rewalk"] == nil else {
+            lastError = "复走采集需要独立真值，请在已知位置标记，不用地磁估计当锚点。"
+            return
+        }
         guard canUseShadow else { lastError = "还没有磁场图：自动起点只能在已经采过、生成过磁场图的区域用"; return }
         startShadow(dir: dir)
         stage = .autoLocating
