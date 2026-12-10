@@ -6,10 +6,14 @@
 
 | 触发 | 档位 | 场景 | 结果去哪 |
 |---|---|---|---|
-| PR（改了 `ios/HPASSKit/Sources`（导航路线规划 `Routing/`、`hpass-replay` 除外）、`tools/lab`、`tools/bench`；只改看板、后台、App 界面、文档的 PR 不跑） | pr | 核心公开场景（含真实 IMU 的 `public/imu/track-mag`、`public/imu/cold-mag-radio`）+ 自采场景，每场景 3 个随机种子 | PR 评论（只保留一条，每次更新）+ 运行 Summary；**有退步 PR 检查失败** |
+| PR（改了 `ios/HPASSKit/Sources`（导航路线规划 `Routing/`、`hpass-replay` 除外）、`tools/lab`、`tools/bench`；只改看板、后台、App 界面、文档的 PR 不跑） | pr | 自采场景，每场景 3 个随机种子 | PR 评论（只保留一条，每次更新）+ 运行 Summary；**有退步 PR 检查失败** |
 | push 到 main | pr | 同上 | 看板「评估」 |
-| 每晚 北京时间 02:00 | nightly | 全部场景，5 个种子 | 看板「评估」，最上面是趋势表 |
-| 手动（Actions → Lab → Run workflow） | 可选 | 可只跑某些场景 | 可勾「把这次结果提成新基线」 |
+| 每晚 北京时间 02:00 | nightly | 本档自采场景，5 个种子 | 看板「评估」，最上面是趋势表 |
+| 手动（Actions → Lab → Run workflow） | 可选 | 默认同上；勾选 `include_public` 可加回本档公开场景，`only` 可进一步筛选 | 可勾「把这次结果提成新基线」 |
+
+CI 默认不下载、缓存或准备公开数据，也不运行任何 `public/` 场景（含合成场景）；冷启动专项回放同样只选自采组。
+下文公开场景的 PR / 每晚档位仅在手动勾选 `include_public` 时生效。本地准备公开数据后，用 `lab.py run --include-public` 复现。
+报告只判定本次运行的场景；未跑的公开基线不算退步。看板仍保留历史结果，趋势表中未跑的格子显示「—」，不要把新旧报告的场景总数或达标数直接对比。
 
 回放按托管机核数并行（`lab.py run --jobs`、`cold_start_replay.py --jobs`，CI 里取 `hw.ncpu`）：hpass-eval 单线程，各次回放互不共享文件、结果按固定顺序汇总，所以并行只缩短时间，不改变数字。
 
@@ -33,7 +37,7 @@ PR 的 Lab 评论与 Summary 只放聚合表：>3 m 跳点次数、输出轨迹�
 
 ## 数据和协议
 
-**公开数据**（每次都跑，不需要任何口令）：Microsoft Indoor Location Competition 2.0 商场一层（MIT 许可，CI 里下载并缓存）。测试会话的位姿是合成漂移，见 [benchmark.md](benchmark.md)。
+**公开数据**（仅手动启用，不需要口令）：Microsoft Indoor Location Competition 2.0 商场一层（MIT 许可，启用时下载并缓存）。测试会话的位姿是合成漂移，见 [benchmark.md](benchmark.md)。
 
 | 场景 | 意义 |
 |---|---|
@@ -46,7 +50,7 @@ PR 的 Lab 评论与 Summary 只放聚合表：>3 m 跳点次数、输出轨迹�
 | `public/imu/track-mag`、`public/imu/cold-mag-radio`（PR + 每晚）；`public/imu/cold-mag-search`、`public/imu/cold-wifi`（每晚） | **真实 IMU**：数据集 `ilc-imu`（`ilc_convert.py --drift imu --flip-y`）的测试会话不写合成位姿，`hpass-eval --motion pdr-imu` 把手机的真实 IMU 送进 FusionEngine（配置和 App 实时定位页同一份 `FusionEngine.live`，罗盘关），推算位置的增量再推粒子（`ShadowLocalizer.odometryStep`）。已知起点的起步朝向取真值前 1.5 m（ILC 是手持，手机-行走夹角 δ≈0）；冷启动从地图中心、朝向 0 起步、粒子整圆。多出一张「办公室指标」表（≤1 m 按时间、TTFF 等） |
 | `public/imu/track-mag-carry`（PR + 每晚）；`public/imu/track-mag-noheading`、`public/imu/track-mag-noheading-carry`（每晚） | 同上的真实 IMU 回放，加 `--carry-motion`（携带无关运动模型 + 按携带方式重撒 + 步长 K 在线标定，App 默认）和 / 或 `--start-heading unknown`（起步朝向整圆：口袋 / 包里起步的条件）。ILC 是手持数据，携带方式分类应判成看屏 / 竖持，这几个场景守的是「新运动模型在手持上不比老的差」，口袋 / 包 / 摆臂 / 通话仍要等自采 office-carry 数据 |
 
-**合成小场地**（`sim-*`，每次都跑，不用任何外部数据，可以放心公开和商用）：[tools/bench/sim_small.py](../tools/bench/sim_small.py) 按自己定的模型生成
+**合成小场地**（`sim-*`，随公开场景启用，不用任何外部数据，可以放心公开和商用）：[tools/bench/sim_small.py](../tools/bench/sim_small.py) 按自己定的模型生成
 房间 + 门的地图（单元、MapDoor）、磁场（地磁背景 + 随机平面波 + 墙里的偶极子，统计量对着真实办公室调）、建图会话（经门走遍每间房，房里来回走）
 和测试会话（房间之间随机走、偶尔停下）。商场数据量不到「小面积」的问题（房间认反、过门、步长偏短在十几米的房间里放大），这组专门量它。
 
@@ -193,7 +197,8 @@ App **不报位置，也不报很自信的错位置**：实时定位页冷启动
 2. 之后：算法有了确定的改善（报告里一片 🟢），同样操作更新基线，把进步「锁住」。
 3. 加新场景：改 `suite.json`；新场景没有基线时标 🆕，不拦。
 
-刷新基线必须使用完整 nightly 档，不填 `only`。写入公开场景和成功的自采场景（只含站点代号及聚合指标）；
+刷新基线必须选 nightly 档，不填 `only`。默认只刷新成功的自采结果；没有新结果的公开条目原样保留（包括分种子基线），不会因停跑被删除。
+要同时刷新公开条目，另勾 `include_public`。
 如果没有成功的自采结果，不更新基线。合并本工作流后，在仓库目录执行：
 
 ```bash
