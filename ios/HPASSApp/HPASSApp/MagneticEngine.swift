@@ -2015,7 +2015,8 @@ final class MagneticEngine: ObservableObject {
                     loc.feedStationary(&pipe.freezeDet, tMs: out.tMs, still: !out.isMoving, stepCount: out.stepCount)
                 }
                 let e = loc.step(delta: delta, feature: feat, trust: pipe.trustNow, lateral: lat,
-                                 magneticReadingFresh: takeFreshEvidence(for: out), walkingDirection: out.walkingDirection)
+                                 magneticReadingFresh: takeFreshEvidence(for: out), walkingDirection: out.walkingDirection,
+                                 recordDiagnostics: pipe.trackWriter != nil)
                 pipe.calibrator.step(deltaCm: delta.length, engine: fusion, localizer: loc)
                 est = e
                 shown = e.position
@@ -2040,7 +2041,8 @@ final class MagneticEngine: ObservableObject {
             bleTick(pipe: pipe, tMs: s.tMs, loc: loc)
             loc.setOdometry(.pdr)
             let est = loc.step(delta: delta, feature: feat, trust: pipe.trustNow,
-                               magneticReadingFresh: takeFreshEvidence(for: out), walkingDirection: out.walkingDirection)
+                               magneticReadingFresh: takeFreshEvidence(for: out), walkingDirection: out.walkingDirection,
+                               recordDiagnostics: pipe.trackWriter != nil)
             pipe.calibrator.step(deltaCm: delta.length, engine: fusion, localizer: loc)
             pipe.estimate = est
             pipe.lastShown = est.position
@@ -2067,7 +2069,20 @@ final class MagneticEngine: ObservableObject {
             let roomMassText: String = est?.roomId == nil ? "" : Fmt.f(est?.roomMass ?? 0, 3)
             let carryAuto: String = pipe.lastOut?.carryMode.rawValue ?? ""
             let frozenText: String = (pipe.localizer?.stationaryFrozen ?? false) ? "1" : "0"
-            w.append([
+            let evidence = est?.publicationEvidence
+            let diagnostics: [String] = [
+                est.map { String($0.updates) } ?? "",
+                evidence.map { Fmt.f($0.cloudMean.x, 1) } ?? "", evidence.map { Fmt.f($0.cloudMean.y, 1) } ?? "",
+                evidence.map { Fmt.f($0.bestCenter.x, 1) } ?? "", evidence.map { Fmt.f($0.bestCenter.y, 1) } ?? "",
+                evidence.map { Fmt.f($0.anchorMeanCm, 1) } ?? "", evidence.map { Fmt.f($0.anchorBestCm, 1) } ?? "",
+                evidence.map { Fmt.f($0.meanBestCm, 1) } ?? "", evidence.map { Fmt.f($0.bestMass, 3) } ?? "",
+                evidence?.bestMappedShare.map { Fmt.f($0, 3) } ?? "", evidence?.clusterGate ?? "",
+                evidence?.challengerCenter.map { Fmt.f($0.x, 1) } ?? "", evidence?.challengerCenter.map { Fmt.f($0.y, 1) } ?? "",
+                evidence?.challengerGate ?? "",
+                est.map { $0.wallProbeActive ? "1" : "0" } ?? "",
+                est.map { $0.positionChange == .wallStallSidestep ? "1" : "0" } ?? "",
+            ]
+            let track: [String] = [
                 "\(tMs)", Fmt.f(shown.x, 1), Fmt.f(shown.y, 1),
                 Fmt.f(unc, 1), Fmt.f(est?.confidence ?? -1, 3),
                 Fmt.f(pipe.lastOut?.position.x ?? 0, 1), Fmt.f(pipe.lastOut?.position.y ?? 0, 1), Fmt.f(headingDeg, 1),
@@ -2076,7 +2091,8 @@ final class MagneticEngine: ObservableObject {
                 Fmt.csv(check), src, Fmt.f(pipe.trustNow, 2), pipe.posture.rawValue,
                 pipe.lastLatLeft.map { Fmt.f($0, 0) } ?? "", pipe.lastLatRight.map { Fmt.f($0, 0) } ?? "",
                 roomText, Fmt.csv(pipe.carryMode), roomMassText, carryAuto, frozenText,
-            ].joined(separator: ","))
+            ]
+            w.append((track + diagnostics).joined(separator: ","))
         }
         let acc = pipe.magAccuracy
         let epoch = pipe.positionEpoch
@@ -2380,7 +2396,7 @@ final class MagneticEngine: ObservableObject {
         fmt.locale = Locale(identifier: "en_US_POSIX")
         let name = "mag_\(fmt.string(from: Date())).csv"
         guard let w = try? CSVWriter(url: dir.appendingPathComponent(name),
-                                     header: "t_ms,x_cm,y_cm,unc_cm,conf,pdr_x,pdr_y,heading_deg,steps,b_total,b_vert,b_horiz,check,src,trust,posture,lat_left_cm,lat_right_cm,room_id,carry_mode,room_mass,carry_auto,frozen") else {
+                                     header: "t_ms,x_cm,y_cm,unc_cm,conf,pdr_x,pdr_y,heading_deg,steps,b_total,b_vert,b_horiz,check,src,trust,posture,lat_left_cm,lat_right_cm,room_id,carry_mode,room_mass,carry_auto,frozen,mag_updates,mean_x_cm,mean_y_cm,best_x_cm,best_y_cm,anchor_mean_cm,anchor_best_cm,mean_best_cm,best_mass,best_mapped_share,cluster_gate,ch_x_cm,ch_y_cm,challenger_gate,wall_probe,sidestep") else {
             return nil
         }
         return (w, name)
