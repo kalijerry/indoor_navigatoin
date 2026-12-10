@@ -4,7 +4,7 @@
 子命令：
   prepare-public --ilc <楼层目录> --work <目录>      把公开数据集转成 suite.json 里要的各个变体
   prepare-private --work <目录>                      从后台拉自采会话（需要 HPASS_URL / HPASS_TOKEN）
-  run --tier pr|nightly --work <目录> --eval <hpass-eval> --out results.json
+  run --tier pr|nightly --work <目录> --eval <hpass-eval> --out results.json [--include-public]
   report --results results.json [--baseline baseline.json] [--md report.md] [--fail-on-regression]
   baseline --results results.json --out baseline.json  用这次结果当新基线
 
@@ -532,7 +532,7 @@ def office_runs(eval_cmd, d: Path, site: dict, runs: int, flags: list[str], orac
 
 
 def run_suite(suite: dict, tier: str, work: Path, eval_cmd: list[str], only: str | None = None,
-              jobs: int = 1) -> dict:
+              jobs: int = 1, *, include_public: bool = False) -> dict:
     """jobs > 1 时各场景并行回放（CI 按核数传 --jobs）。结果顺序和场景顺序一致。"""
     runs = suite["runs"][tier]
     tasks = []
@@ -567,10 +567,11 @@ def run_suite(suite: dict, tier: str, work: Path, eval_cmd: list[str], only: str
         reps = run_eval(eval_cmd, d, "build", "test", runs, s["flags"], track=track)
         return reps, track_office(track, d)
 
-    for s in public_scenarios(suite, tier):
-        d = work / "public" / s["dataset"]
-        record(s["id"], s["title"], s.get("gate", False), lambda d=d, s=s: public_fn(d, s),
-               {"dataset": s["dataset"], **({"target": s["target"]} if s.get("target") else {})})
+    if include_public:
+        for s in public_scenarios(suite, tier):
+            d = work / "public" / s["dataset"]
+            record(s["id"], s["title"], s.get("gate", False), lambda d=d, s=s: public_fn(d, s),
+                   {"dataset": s["dataset"], **({"target": s["target"]} if s.get("target") else {})})
 
     priv = suite.get("private", {})
     mf = work / "private" / "manifest.json"
@@ -724,6 +725,8 @@ def build_report(res: dict, baseline: dict | None, suite: dict) -> tuple[str, bo
                     f"{_fmt('p90_cm', m['p90_cm'])} | {_fmt('wrong_fix', m['wrong_fix'])} | {_fmt('coverage', m['coverage'])} | "
                     f"{_fmt('first_fix_m', m['first_fix_m'])} | {level}{'（' + '，'.join(gap) + '）' if gap else ''}<br>{verdict} |")
     head = "🔴 **有退步**" if regressed else ("🟢 **没有退步**" if baseline else "🆕 **还没有基线**（这次结果可以作为第一版基线）")
+    if not rows:
+        head = "⚪ **没有可回放的场景，未比较基线**"
     md = [MARKER, f"## 定位实验室（{res['tier']}，每场景 {res['runs']} 个随机种子）", "",
           f"{head}　·　提交 `{(res.get('commit') or 'local')[:7]}`", "",
           "| 场景 | 中位 | P75 | P90 | 错定 >5 m | 覆盖 | 首次定位 | 档位 / 离「对标友商」还差 · 对比基线 |",
@@ -818,6 +821,7 @@ def main(argv=None):
     p.add_argument("--eval", required=True, help="hpass-eval 可执行文件")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--only", help="只跑 id 含这个字符串的场景")
+    p.add_argument("--include-public", action="store_true", help="除自采场景外，也运行本档位的公开场景")
     p.add_argument("--jobs", type=int, default=1, help="并行回放的场景数（CI 按核数）")
     p = sub.add_parser("report")
     p.add_argument("--results", type=Path, required=True)
@@ -838,7 +842,7 @@ def main(argv=None):
     elif a.cmd == "prepare-private":
         prepare_private(a.work)
     elif a.cmd == "run":
-        res = run_suite(suite, a.tier, a.work, [str(Path(a.eval).resolve())], a.only, a.jobs)
+        res = run_suite(suite, a.tier, a.work, [str(Path(a.eval).resolve())], a.only, a.jobs, include_public=a.include_public)
         a.out.write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
     elif a.cmd == "report":
         res = json.loads(a.results.read_text(encoding="utf-8"))
@@ -865,12 +869,13 @@ def main(argv=None):
             previous = json.loads(a.out.read_text(encoding="utf-8"))
             fresh = {row["id"]: row for row in keep["results"]}
             for old in previous.get("results", []):
-                if "by_seed_count" not in old:
-                    continue
                 row = fresh.get(old["id"])
                 if row is None:
-                    # A partial refresh must not delete a configured gate reference.
-                    keep["results"].append(old)
+                    # 未重测的公开场景和已有分种子基线都保留原条目。
+                    if old["id"].startswith("public/") or "by_seed_count" in old:
+                        keep["results"].append(old)
+                    continue
+                if "by_seed_count" not in old:
                     continue
                 profiles = dict(old["by_seed_count"])
                 profiles[str(res["runs"])] = {**{k: v for k, v in row.items() if k != "id"},

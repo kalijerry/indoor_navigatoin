@@ -14,7 +14,7 @@
 
 ```sh
 swift build --package-path ios/HPASSKit -c release --product hpass-eval
-SWIFT_DETERMINISTIC_HASHING=1 python3 tools/lab/lab.py run --tier pr \
+SWIFT_DETERMINISTIC_HASHING=1 python3 tools/lab/lab.py run --tier pr --include-public \
   --work "$WORK" --eval ios/HPASSKit/.build/release/hpass-eval --only c1- --out c1-results.json
 ```
 

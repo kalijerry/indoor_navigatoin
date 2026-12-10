@@ -4,7 +4,7 @@ name: Lab
 # 场景和门槛见 tools/lab/suite.json，说明见 docs/lab-ci.md。
 #
 # - PR / main：pr 档（核心场景，每场景 3 个随机种子），结果贴在 PR 评论里；有退步就失败
-# - 每晚（北京时间 02:00）：nightly 档（全部场景，5 个种子），结果传后台看板画趋势
+# - 每晚（北京时间 02:00）：nightly 档（自采场景，5 个种子），结果传后台看板画趋势
 # - 手动：可选档位、只跑某些场景、把这次结果提成新基线（开一个改 tools/lab/baseline.json 的分支 / PR）
 
 on:
@@ -44,6 +44,10 @@ on:
       only:
         description: "只跑 id 含这个字符串的场景（留空 = 全部；office-wall = 办公室双版本回放）"
         required: false
+      include_public:
+        description: "同时准备并回放本档位的公开场景（含合成场景）"
+        type: boolean
+        default: false
       cold_candidate:
         description: "冷启动对照候选（仅用于 cold-start）"
         type: choice
@@ -75,6 +79,7 @@ jobs:
       TIER: ${{ github.event_name == 'schedule' && 'nightly' || (github.event_name == 'workflow_dispatch' && github.event.inputs.tier || 'pr') }}
       WORK: ${{ github.workspace }}/../lab-work
       ILC: ${{ github.workspace }}/../lab-data/ilc
+      INCLUDE_PUBLIC: ${{ github.event_name == 'workflow_dispatch' && inputs.include_public && 'true' || 'false' }}
       # Swift 的字典 / 集合每个进程随机散列，遍历顺序不同会让冷启动 + 蓝牙场景同一份代码、同样的种子跑出不同结果
       # （同一提交两次：P90 27.4 m / 34.0 m），把波动误判成退步。固定散列让回放可复现。
       SWIFT_DETERMINISTIC_HASHING: "1"
@@ -95,7 +100,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           if [ "$TIER" != nightly ] || [ -n "$ONLY" ]; then
-            echo '::error::Baseline refresh replaces the entire file and requires tier=nightly with only left blank.'
+            echo '::error::Baseline refresh requires tier=nightly with only left blank.'
             exit 1
           fi
 
@@ -223,14 +228,14 @@ jobs:
 
       # 公开数据：Microsoft Indoor Location Competition 2.0（MIT），只取 site1/F1，缓存起来
       - uses: actions/cache@v4
-        if: inputs.only != 'office-wall'
+        if: env.INCLUDE_PUBLIC == 'true' && inputs.only != 'office-wall'
         id: ilc-cache
         with:
           path: ${{ env.ILC }}
           key: ilc-site1-F1-v1
 
       - name: Fetch public dataset
-        if: inputs.only != 'office-wall' && steps.ilc-cache.outputs.cache-hit != 'true'
+        if: env.INCLUDE_PUBLIC == 'true' && inputs.only != 'office-wall' && steps.ilc-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --filter=blob:none --no-checkout \
             https://github.com/location-competition/indoor-location-competition-20.git "$ILC"
@@ -238,7 +243,11 @@ jobs:
           rm -rf .git
           ls data/site1/F1 | head
 
-      - name: Prepare datasets
+      - name: Prepare public datasets
+        if: env.INCLUDE_PUBLIC == 'true' && inputs.only != 'office-wall'
+        run: python3 tools/lab/lab.py prepare-public --ilc "$ILC/data/site1/F1" --work "$WORK"
+
+      - name: Prepare private datasets
         if: inputs.only != 'office-wall'
         env:
           HPASS_URL: ${{ secrets.HPASS_URL }}
@@ -246,10 +255,9 @@ jobs:
           # 站点代号的盐（HMAC-SHA256）；没配时退回老的 sha1 代号
           HPASS_LAB_SALT: ${{ secrets.HPASS_LAB_SALT }}
         run: |
-          python3 tools/lab/lab.py prepare-public --ilc "$ILC/data/site1/F1" --work "$WORK"
           # 自采数据：有后台口令才拉（fork 来的 PR 没有，自动跳过）；日志里只出现站点哈希代号
           python3 tools/lab/lab.py prepare-private --work "$WORK" \
-            || echo "::warning::拉自采数据失败，这次只跑公开数据"
+            || echo "::warning::拉自采数据失败，请检查权限和回放报告"
 
       - name: Replay the 10 m office survey-shape experiment
         if: steps.sequence.outputs.audit == 'true'
@@ -280,7 +288,8 @@ jobs:
           set +e
           python3 tools/lab/cold_start_replay.py --work "$WORK" \
             --eval ios/HPASSKit/.build/release/hpass-eval --tier "$TIER" --out cold-start-replay.json \
-            --require-public --all-office-survey-folds --baseline-sequence "$COLD_BASELINE" --candidate-sequence "$COLD_CANDIDATE" \
+            ${{ env.INCLUDE_PUBLIC == 'true' && '--require-public' || '--only private/' }} \
+            --all-office-survey-folds --baseline-sequence "$COLD_BASELINE" --candidate-sequence "$COLD_CANDIDATE" \
             --sequence-retrieval-diagnostics --jobs "$LAB_JOBS" \
             --office-corridor tools/lab/office-corridor-mask.geojson
           status=$?
@@ -301,6 +310,7 @@ jobs:
           ONLY: ${{ github.event.inputs.only }}
         run: |
           python3 tools/lab/lab.py run --tier "$TIER" --work "$WORK" \
+            ${{ env.INCLUDE_PUBLIC == 'true' && '--include-public' || '' }} \
             --eval ios/HPASSKit/.build/release/hpass-eval --out lab-results.json --jobs "$LAB_JOBS" ${ONLY:+--only "$ONLY"}
 
       - name: Replay survey overlap and same-place calibration

@@ -268,7 +268,7 @@ class SimAndLooTests(unittest.TestCase):
                      for label in ("site-f54b0f", "site-other")]
             (private / "manifest.json").write_text(json.dumps(sites), encoding="utf-8")
             with patch.object(lab, "run_eval", return_value=[]) as evaluate:
-                results = lab.run_suite(SUITE, "pr", work, ["hpass-eval"], only="c1-")["results"]
+                results = lab.run_suite(SUITE, "pr", work, ["hpass-eval"], only="c1-", include_public=True)["results"]
         self.assertEqual(len(results), 4)  # two arms × public split / private leave-one-out
         self.assertTrue(all("error" not in row and not row["gate"] for row in results))
         pairs = [[], []]
@@ -386,6 +386,42 @@ FAKE_EVAL = textwrap.dedent("""
 
 
 class EndToEndTests(unittest.TestCase):
+    def test_public_requires_opt_in_even_with_only(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(lab, "run_eval", return_value=[]):
+            work = Path(td)
+            (work / "private").mkdir()
+            (work / "private" / "manifest.json").write_text(json.dumps([
+                {"label": "site-fixture", "build": ["a"], "test": ["b"]}]), encoding="utf-8")
+            out = work / "result.json"
+            for tier in ("pr", "nightly"):
+                args = ["run", "--work", td, "--eval", "unused", "--out", str(out), "--tier", tier]
+
+                def ids(*flags):
+                    self.assertEqual(lab.main([*args, *flags]), 0)
+                    return [r["id"] for r in json.loads(out.read_text(encoding="utf-8"))["results"]]
+
+                private = ids()
+                self.assertTrue(private and all(s.startswith("private/") for s in private))
+                self.assertEqual(ids("--only", "public/"), [])
+                public = [s["id"] for s in lab.public_scenarios(SUITE, tier)]
+                self.assertEqual(ids("--include-public"), public + private)
+
+    def test_report_ignores_unrun_public_baselines_but_checks_private_gate(self):
+        sid = "private/site-fixture/track"
+        m = lab.metrics([rep([100])])
+        res = {"tier": "pr", "runs": 3, "results": [{"id": sid, "title": "track", "gate": True, "metrics": m}]}
+        base = {"results": [{"id": "public/example", "by_seed_count": {"5": {"metrics": m}}},
+                            {"id": sid, "metrics": m}]}
+        md, regressed = lab.build_report(res, base, SUITE)
+        self.assertFalse(regressed)
+        self.assertNotIn("public/example", md)
+        self.assertIn("持平", md)
+        res["results"][0]["metrics"] = {**m, "median_cm": 900}
+        self.assertTrue(lab.build_report(res, base, SUITE)[1])
+        md, regressed = lab.build_report({**res, "results": []}, base, SUITE)
+        self.assertFalse(regressed)
+        self.assertIn("未比较基线", md)
+
     def test_run_report_baseline(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
@@ -396,7 +432,7 @@ class EndToEndTests(unittest.TestCase):
                 (d / "build").mkdir(parents=True)
                 (d / "test").mkdir()
                 (d / "map.json").write_text("{}")
-            res = lab.run_suite(SUITE, "pr", td / "work", [sys.executable, str(fake)])
+            res = lab.run_suite(SUITE, "pr", td / "work", [sys.executable, str(fake)], include_public=True)
             ids = [r["id"] for r in res["results"]]
             self.assertEqual(ids, [s["id"] for s in SUITE["scenarios"] if "pr" in s["tiers"]])
             self.assertTrue(all("metrics" in r for r in res["results"]))
@@ -436,8 +472,8 @@ class EndToEndTests(unittest.TestCase):
                 (d / "build").mkdir(parents=True)
                 (d / "test").mkdir()
                 (d / "map.json").write_text("{}")
-            serial = lab.run_suite(SUITE, "nightly", td / "work", [sys.executable, str(fake)])
-            par = lab.run_suite(SUITE, "nightly", td / "work", [sys.executable, str(fake)], jobs=4)
+            serial = lab.run_suite(SUITE, "nightly", td / "work", [sys.executable, str(fake)], include_public=True)
+            par = lab.run_suite(SUITE, "nightly", td / "work", [sys.executable, str(fake)], jobs=4, include_public=True)
             self.assertEqual([r["id"] for r in par["results"]], [r["id"] for r in serial["results"]])
             self.assertEqual([r["metrics"] for r in par["results"]], [r["metrics"] for r in serial["results"]])
 
@@ -448,7 +484,8 @@ class EndToEndTests(unittest.TestCase):
             bad.write_text("import sys; print('boom'); sys.exit(3)", encoding="utf-8")
             d = td / "work" / "public" / "ilc-pdr"
             d.mkdir(parents=True)
-            res = lab.run_suite(SUITE, "pr", td / "work", [sys.executable, str(bad)], only="public/pdr/track-mag")
+            res = lab.run_suite(SUITE, "pr", td / "work", [sys.executable, str(bad)], only="public/pdr/track-mag",
+                                include_public=True)
             self.assertEqual(len(res["results"]), 1)
             self.assertIn("boom", res["results"][0]["error"])
             base = {"results": [{"id": "public/pdr/track-mag", "metrics": {"median_cm": 100}}]}
@@ -508,6 +545,19 @@ class SeedProfileBaselineTests(unittest.TestCase):
 
 
 class PrivateBaselineTests(unittest.TestCase):
+    def test_private_only_refresh_preserves_public_rows(self):
+        public_rows = [{"id": "public/a", "metrics": {"replays": 3}, "office": {"all": {}}},
+                       {"id": "public/b", "by_seed_count": {"3": {"metrics": {"replays": 3}, "source_run": 123}}}]
+        private = {"id": "private/site-fixture/track", "metrics": {"replays": 5}}
+        with tempfile.TemporaryDirectory() as td:
+            results, baseline = Path(td) / "results.json", Path(td) / "baseline.json"
+            baseline.write_text(json.dumps({"results": [*public_rows, {**private, "metrics": {"replays": 1}}]}))
+            results.write_text(json.dumps({"tier": "nightly", "runs": 5, "results": [private]}))
+            self.assertEqual(lab.main(["baseline", "--results", str(results), "--out", str(baseline),
+                                       "--require-private"]), 0)
+            rows = json.loads(baseline.read_text(encoding="utf-8"))["results"]
+            self.assertCountEqual(rows, [*public_rows, private])
+
     def test_baseline_writes_successful_private_aggregates_only(self):
         public = {"id": "public/example", "metrics": {"replays": 1}}
         private = [{"id": f"private/site-fixture{i}/track", "metrics": {"replays": 2},
