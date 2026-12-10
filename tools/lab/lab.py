@@ -373,12 +373,17 @@ def prepare_site(mid: str, g: dict, work: Path, map_json: bytes) -> dict | None:
     return entry
 
 
-def backend_exclude(url, token) -> set[str]:
+def backend_exclude(url, token, *, strict=False) -> set[str]:
     """后台的排除名单（/api/config/exclude，云端建图也按它排除，比如带磁吸配件采的那几次）；拿不到就空"""
     try:
-        return {str(n) for n in json.loads(_req(url, token, "/api/config/exclude"))}
-    except Exception as e:  # noqa: BLE001
-        print(f"[lab] 拿不到排除名单（{e}），不排除")
+        entries = json.loads(_req(url, token, "/api/config/exclude"))
+        if not isinstance(entries, list) or not all(isinstance(n, str) for n in entries):
+            raise ValueError("invalid exclusion list")
+        return set(entries)
+    except Exception:
+        if strict:
+            raise
+        print("[lab] 拿不到排除名单，不排除")
         return set()
 
 
@@ -437,31 +442,58 @@ def loo_runs(eval_cmd, d: Path, site: dict, runs: int, flags: list[str], chain: 
     return reps, track_office(track, d)
 
 
-def prepare_private(work: Path) -> list[dict]:
+def session_archives(url, token, exclude, required=None):
+    """Filter the index *before* any ZIP GET. A package needs the entire allowlist exactly once."""
+    listing = json.loads(_req(url, token, "/api/sessions"))
+    names = [o["key"].removeprefix("sessions/") for o in listing if o["key"].startswith("sessions/")]
+    names = [n for n in names if not session_excluded(n, exclude) and (required is None or n in required)]
+    if required is not None and sorted(names) != sorted(required):
+        raise ValueError("approved survey ZIPs unavailable, excluded or duplicated")
+    for name in names:
+        yield name, _req(url, token, "/api/sessions/" + urllib.parse.quote(name))
+
+
+def standalone_map(url, token, mid):
+    return _req(url, token, "/api/maps/" + urllib.parse.quote(mid, safe=""))
+
+
+def prepare_private(work: Path, *, office_package=False) -> list[dict]:
     """后台的会话按地图分组，写 <work>/private/<代号>/{map.json, build/, test/, office/}。
     office/ = office-carry 协议的盲测会话（配好真值伴随会话、敲击对时、写好 truth.csv），见 office_carry.py。"""
     url = os.environ.get("HPASS_URL", "").rstrip("/")
     token = os.environ.get("HPASS_TOKEN", "")
     if not url or not token:
+        if office_package:
+            raise ValueError("missing private dataset credentials")
         print("[lab] 没有 HPASS_URL / HPASS_TOKEN，跳过自采数据")
         return []
     if not url.startswith("http"):
         url = "https://" + url
+    # CI may use a token that also sees sealed sessions. Never use those in a Lab baseline.
+    office = json.loads(OFFICE_DATASET.read_text(encoding="utf-8"))
+    if office_package:
+        from office_dataset import approved_surveys
+        mid, names = approved_surveys(office)
+        work = work.resolve()
+        if work.is_relative_to(ROOT):
+            raise ValueError("private work directory must be outside the checkout")
+        work.mkdir(mode=0o700 if os.name == "posix" else 0o777)  # require fresh, inherit parent ACL on Windows
+        exclude = backend_exclude(url, token, strict=True)
+        # Keep exact ZIP bytes for the receipt. Only office_receipt extracts them, after checking identity.
+        for name, archive in session_archives(url, token, exclude, {n + ".zip" for n in names}):
+            (work / name).write_bytes(archive)
+        (work / f"map_{mid}.json").write_bytes(standalone_map(url, token, mid))
+        return []
     raw = work / "private-raw"
     raw.mkdir(parents=True, exist_ok=True)
     exclude = backend_exclude(url, token)
-    # CI may use a token that also sees sealed sessions. Never use those in a Lab baseline.
-    office = json.loads(OFFICE_DATASET.read_text(encoding="utf-8"))
     office_dev = {r["name"] for r in office["sets"]["dev"]}
     exclude.update(r["name"] for r in office["sets"]["holdout"] + office["excluded"])
     dirs = []
-    for o in json.loads(_req(url, token, "/api/sessions")):
-        name = o["key"].split("/", 1)[1]
-        if session_excluded(name, exclude):
-            continue
-        z = zipfile.ZipFile(io.BytesIO(_req(url, token, "/api/sessions/" + urllib.parse.quote(name))))
-        z.extractall(raw)
-        dirs += [raw / os.path.dirname(m) for m in z.namelist() if m.endswith("meta.json") and m.count("/") == 1]
+    for _, archive in session_archives(url, token, exclude):
+        with zipfile.ZipFile(io.BytesIO(archive)) as z:
+            z.extractall(raw)
+            dirs += [raw / os.path.dirname(m) for m in z.namelist() if m.endswith("meta.json") and m.count("/") == 1]
     dirs = usable_dirs(dirs)
     manifest = []
     for mid, g in sorted(group_sessions(dirs).items()):
@@ -471,7 +503,7 @@ def prepare_private(work: Path) -> list[dict]:
         if not g["build"]:
             continue
         try:
-            map_json = _req(url, token, "/api/maps/" + urllib.parse.quote(mid))
+            map_json = standalone_map(url, token, mid)
         except urllib.error.HTTPError:
             continue
         entry = prepare_site(mid, g, work, map_json)
@@ -815,6 +847,7 @@ def main(argv=None):
     p.add_argument("--work", type=Path, required=True)
     p = sub.add_parser("prepare-private")
     p.add_argument("--work", type=Path, required=True)
+    p.add_argument("--office-package", action="store_true", help="只准备冻结的开发集 survey ZIP 和独立平面图")
     p = sub.add_parser("run")
     p.add_argument("--tier", choices=["pr", "nightly"], default="pr")
     p.add_argument("--work", type=Path, required=True)
@@ -840,7 +873,16 @@ def main(argv=None):
     if a.cmd == "prepare-public":
         prepare_public(suite, a.ilc, a.work)
     elif a.cmd == "prepare-private":
-        prepare_private(a.work)
+        if a.office_package:
+            try:
+                prepare_private(a.work, office_package=True)
+            except Exception:
+                # Network exceptions may include the private URL. Never print their text.
+                print("[lab] Cannot confirm approved office package inputs. Check access, exclusions and catalog.",
+                      file=sys.stderr)
+                return 1
+        else:
+            prepare_private(a.work)
     elif a.cmd == "run":
         res = run_suite(suite, a.tier, a.work, [str(Path(a.eval).resolve())], a.only, a.jobs, include_public=a.include_public)
         a.out.write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
