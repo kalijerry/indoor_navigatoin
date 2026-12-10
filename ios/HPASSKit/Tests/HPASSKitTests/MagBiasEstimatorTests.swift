@@ -67,6 +67,71 @@ final class MagBiasEstimatorTests: XCTestCase {
         }
     }
 
+    // Yaw rotates the device through a fixed world field. Both centers pass the old median.
+    // The varying quaternion sign is just a representation change, not an extra half turn.
+    private func yawCheck(offset: Double, turnStart: Int, lagMs: Int64 = 0)
+      -> (MagBiasEstimator, [MagBiasEstimator.Event]) {
+        let saved: Field = (truth.0 + offset, truth.1, truth.2)
+        let m = MagBiasEstimator(storedBias: saved, expectedTotalUT: band)
+        var events: [MagBiasEstimator.Event] = []
+        for i in 0..<320 {
+            let t = Int64(i * 20), a = Double(max(0, i - turnStart)) * 0.04
+            let raw: Field = (truth.0 + 30 * cos(a), truth.1 - 30 * sin(a), truth.2 + 40)
+            let sign = i.isMultiple(of: 2) ? 1.0 : -1.0
+            if let e = m.addRaw(tMs: t, raw) { events.append(e) }
+            if let e = m.addSavedAttitude(tMs: t, rawMs: t - lagMs, raw: raw,
+                                          attitude: (sign * cos(a/2), 0, 0, sign * sin(a/2))) {
+                events.append(e)
+            }
+        }
+        return (m, events)
+    }
+
+    func testShortTurnsDistinguishCentersInsideSameMapBand() throws {
+        for turnStart in [0, 175] {  // evidence can arrive before or after raw sample 160
+            for offset in [0.0, 24, 40] {
+                let (m, events) = yawCheck(offset: offset, turnStart: turnStart)
+                let median = try XCTUnwrap(m.savedMedianUT)
+                XCTAssertTrue((13.0...93.0).contains(median))
+                XCTAssertEqual(try XCTUnwrap(m.savedTurnScoreUT), offset, accuracy: 1e-6)
+                XCTAssertEqual(m.savedTurnCount, 4)
+                XCTAssertEqual(m.ownsField, offset > 25)
+                if offset > 25 {
+                    XCTAssertEqual(events.map(\.kind), [.start])
+                    XCTAssertEqual(events.first?.reason, "saved_rotation_residual")
+                    XCTAssertGreaterThanOrEqual(try XCTUnwrap(events.first?.tMs), 3180)
+                    XCTAssertNil(m.bias)
+                    XCTAssertEqual(m.source, .estimating)
+                } else {
+                    XCTAssertTrue(events.isEmpty)
+                    XCTAssertEqual(m.bias?.0, truth.0 + offset)
+                }
+            }
+        }
+    }
+
+    func testInsufficientTurnOrStalePairDoesNotVetoSavedCenter() {
+        for (start, lag) in [(500, Int64(0)), (0, Int64(31))] {
+            let (m, events) = yawCheck(offset: 40, turnStart: start, lagMs: lag)
+            XCTAssertNotNil(m.savedMedianUT)
+            XCTAssertNil(m.savedTurnScoreUT)
+            XCTAssertTrue(events.isEmpty)
+            XCTAssertEqual(m.source, .learned)
+        }
+    }
+
+    func testTurnsAfterOpeningDeadlineDoNotStartRecovery() {
+        let (m, _) = yawCheck(offset: 40, turnStart: 500)
+        for i in 0..<100 {
+            let t = Int64(15_001 + i * 20), a = Double(i) * 0.04
+            let raw: Field = (truth.0 + 30 * cos(a), truth.1 - 30 * sin(a), truth.2 + 40)
+            XCTAssertNil(m.addSavedAttitude(tMs: t, rawMs: t, raw: raw,
+                                            attitude: (cos(a/2), 0, 0, sin(a/2))))
+        }
+        XCTAssertEqual(m.savedTurnCount, 0)
+        XCTAssertFalse(m.ownsField)
+    }
+
     func testSparseUnreliableOrRepeatedSamplesReachManualFallback() throws {
         let m = MagBiasEstimator(storedBias: stale, expectedTotalUT: band)
         _ = m.startStale(tMs: 0)
