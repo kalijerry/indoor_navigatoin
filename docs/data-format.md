@@ -161,6 +161,7 @@ t_ms,ax,ay,az,gx,gy,gz,mx,my,mz,mag_acc,qw,qx,qy,qz,heading_deg,gvx,gvy,gvz
 | `mag_bias_ut` | 用到的偏置 [x, y, z] µT（有时才写） |
 | `mag_calibration_device` | iOS 建图会话可选。每部手机、每张地图独立生成的随机标识（64 位十六进制字符），用于同机跨会话磁场偏置估计。标识只保存在本机 Keychain，随会话写入该地图的元数据。历史会话可以没有此字段。设备标签可编辑，不能作为物理设备身份。 |
 | `mag_pollution` | true = 当前因偏置不可用而隔离磁观测；恢复后为 false，不表示整场都可信。 |
+| `mag_saved_check` | 启动时核对存档：`median_ut` 为原强度中位数，`turn_count` 为有效短转动数（0～4），满 4 段才有 `turn_score_ut`（µT）。不足 4 段不是校准通过的证据。该记录本身不代表切换偏置；转动分数触发重估时另记 start，reason 为 `saved_rotation_residual`，samples 为 4。 |
 | `mag_calibration_events` | 自动校准时才有，按发生顺序记录 `kind`、`t_ms`、`reason`、`samples`。start 记旧偏置、存档时间 / 来源、允许范围；estimate 记拟合样本数与候选；accepted / rejected 记独立验证样本数、`median_ut`、`rms_ut`、`bias_ut`。accepted 另记旧值在同批样本上的分数（若有）、`store_action`（replace / refresh / keep）、实际是否写入 `persisted`；timeout 记有效配对总数。 |
 | `attitude_frame_segments` | 自动校准会话各参考系首条 IMU 的 `t_ms` 和 `frame`；中途切换时顶层 `attitude_frame = mixed`，不要跨段直接比较四元数偏航。 |
 

@@ -15,6 +15,7 @@ public final class MagBiasEstimator {
         public let samples: Int
         public fileprivate(set) var biasUT: [Double]?
         public fileprivate(set) var medianUT: Double?
+        public fileprivate(set) var turnScoreUT: Double?
         public fileprivate(set) var rmsUT: Double?
         public fileprivate(set) var allowedUT: [Double]?
         public fileprivate(set) var previousMedianUT: Double?
@@ -34,6 +35,9 @@ public final class MagBiasEstimator {
     static let minSamples = 40
     static let slackUT = 15.0
     static let maxRmsUT = 6.0
+    private static let requiredTurns = 4
+    private static let cosHalfMinTurn = cos(15 * Double.pi / 360)
+    private static let maxTurnScoreUT = 25.0
     private let mapBand: ClosedRange<Double>?
     private let stored: Field?
     private let storedAuto: Bool
@@ -52,6 +56,15 @@ public final class MagBiasEstimator {
     private var validated = false
     private var validationStartMs: Int64?
     private var totals: [Double] = []
+    public private(set) var savedMedianUT: Double?
+    public var savedTurnCount: Int { turnScores.count }
+    public var savedTurnScoreUT: Double? {
+        turnScores.count == Self.requiredTurns ? turnScores.sorted()[1] : nil
+    }
+    private var turnScores: [Double] = []
+    private var anchor: (t: Int64, w: Double, axis: FusionVec3, world: FusionVec3)?
+    private var lastTurnRawMs: Int64?
+    private var lastTurnMs: Int64?
 
     // No stored bias: keep the existing binned sphere fit.
     private var bins: [Int: [Field]] = [:]
@@ -110,11 +123,13 @@ public final class MagBiasEstimator {
             if Self.ready(totals.count, elapsed: tMs - (validationStartMs ?? tMs)) {
                 validated = true
                 let median = totals.sorted()[totals.count / 2]
+                savedMedianUT = median
                 if !band.contains(median) {
                     var e = begin(tMs: tMs, reason: "saved_field_out_of_range", samples: totals.count)
                     e.medianUT = median
                     return e
                 }
+                if let e = rejectOnTurns(tMs: tMs) { return e }
             }
         }
         guard source == .none || source == .sphereFit, tMs - lastAddMs >= 200 else { return nil }
@@ -127,6 +142,46 @@ public final class MagBiasEstimator {
         addedSinceFit += 1
         if addedSinceFit >= 25 { addedSinceFit = 0; fit() }
         return nil
+    }
+
+    /// In a short turn the local field is approximately fixed in world coordinates. A wrong
+    /// device-fixed center sweeps a chord there, even when both centers pass the map median.
+    /// Four disjoint turn intervals; score is the second smallest, so one bad segment cannot veto.
+    public func addSavedAttitude(tMs: Int64, rawMs: Int64, raw: Field,
+                                 attitude: (Double, Double, Double, Double)) -> Event? {
+        guard stored != nil, !ownsField, turnScores.count < Self.requiredTurns, let start = validationStartMs,
+              tMs >= start, tMs - start <= Self.validationWindowMs,
+              rawMs >= start, rawMs <= tMs, tMs - rawMs <= 30,
+              rawMs > (lastTurnRawMs ?? Int64.min), tMs > (lastTurnMs ?? Int64.min),
+              let c = corrected(raw) else { return nil }
+        let v = FusionVec3(c.0, c.1, c.2)
+        let xyz = FusionVec3(attitude.1, attitude.2, attitude.3)
+        let n = (attitude.0 * attitude.0 + xyz.dot(xyz)).squareRoot()
+        guard v.norm.isFinite, n.isFinite, abs(n - 1) <= 0.05 else { return nil }
+        let w = attitude.0 / n, axis = xyz * (1 / n)
+        let cross = axis.cross(v) * 2
+        let pose = (t: tMs, w: w, axis: axis, world: v + cross * w + axis.cross(cross))
+        let previousMs = lastTurnMs
+        lastTurnMs = tMs
+        lastTurnRawMs = rawMs
+        guard let a = anchor, let previousMs, tMs - previousMs <= 100, tMs - a.t <= 500 else {
+            anchor = pose
+            return nil
+        }
+        let dot = abs(w * a.w + axis.dot(a.axis))  // q and -q are the same attitude
+        guard dot <= Self.cosHalfMinTurn else { return nil }
+        let chord = 2 * (1 - dot * dot).squareRoot()
+        turnScores.append((pose.world - a.world).norm / chord)
+        anchor = pose
+        return rejectOnTurns(tMs: tMs)
+    }
+
+    private func rejectOnTurns(tMs: Int64) -> Event? {
+        guard let median = savedMedianUT, let score = savedTurnScoreUT, score > Self.maxTurnScoreUT else { return nil }
+        var e = begin(tMs: tMs, reason: "saved_rotation_residual", samples: turnScores.count)
+        e.medianUT = median
+        e.turnScoreUT = score
+        return e
     }
 
     /// Also called by a wall-clock watchdog; does not require *any* new sensor callbacks.

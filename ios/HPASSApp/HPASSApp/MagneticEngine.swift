@@ -1386,10 +1386,15 @@ final class MagneticEngine: ObservableObject {
         let model = withUnsafePointer(to: &sys.machine) {
             $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
         }
-        let (biasSrc, bias, fitRms, polluted, fusionConfig, magConfig, depthMode, events, frames) = queue.sync {
-            (pipe.magBias.source.rawValue, pipe.magBias.bias, pipe.magBias.fitRmsUT,
+        let (biasSrc, bias, fitRms, polluted, fusionConfig, magConfig, depthMode, events, frames, savedCheck) = queue.sync {
+            var check: [String: Any] = [:]
+            if pipe.storedAtStart != nil, let median = pipe.magBias.savedMedianUT {
+                check = ["median_ut": median, "turn_count": pipe.magBias.savedTurnCount]
+                if let score = pipe.magBias.savedTurnScoreUT { check["turn_score_ut"] = score }
+            }
+            return (pipe.magBias.source.rawValue, pipe.magBias.bias, pipe.magBias.fitRmsUT,
              pipe.magBias.polluted, pipe.fusion?.config, pipe.localizer?.config, pipe.lateralMode,
-             pipe.calibrationEvents, pipe.frames)
+             pipe.calibrationEvents, pipe.frames, check)
         }
         // map_id：云端融合按它把实时定位的记录归到同一张地图；survey = false：不当建图会话用
         var meta: [String: Any] = [
@@ -1428,6 +1433,7 @@ final class MagneticEngine: ObservableObject {
             meta["inertial_coast"] = c.inertialCoast
             meta["stationary_freeze"] = c.stationaryFreeze
         }
+        if !savedCheck.isEmpty { meta["mag_saved_check"] = savedCheck }
         if !events.isEmpty {
             meta["mag_calibration_events"] = events
             meta["attitude_frame_segments"] = frames.map { ["t_ms": $0.tMs, "frame": $0.name] as [String: Any] }
@@ -2039,6 +2045,10 @@ final class MagneticEngine: ObservableObject {
 
     private nonisolated func handleIMU(_ s: IMUSample, pipe: MagPipeline) {
         if pipe.frames.last?.name != s.attitudeFrame { pipe.frames.append((s.attitudeFrame, s.tMs)) }
+        if let r = pipe.lastRaw, let rt = pipe.lastRawT,
+           let e = pipe.magBias.addSavedAttitude(tMs: s.tMs, rawMs: rt, raw: r, attitude: s.quat) {
+            handleCalibration(e, pipe: pipe)
+        }
         if pipe.magBias.source == .estimating, let r = pipe.lastRaw, let rt = pipe.lastRawT {
             pipe.pairWriter?.append("\(s.tMs),\(rt),\(s.mag.0),\(s.mag.1),\(s.mag.2),\(s.magAccuracy)")
             if let e = pipe.magBias.addPair(tMs: s.tMs, rawMs: rt, raw: r, calibrated: s.mag, accuracy: s.magAccuracy) {
