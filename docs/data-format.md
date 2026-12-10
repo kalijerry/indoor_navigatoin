@@ -253,3 +253,39 @@ m/s²，Android 约定（含重力，平放 az ≈ +9.81）。
 ```
 
 数组按行优先，下标 = row × cols + col；单位 µT。`counts` 是每格真实样本数（补齐的格子为 0），只用于质检。
+
+## AR 复采证据快照 v1（离线，不随会话上传）
+
+`tools/ar_survey_summaries.py` 是[引导采集设计 §3、§7](ar-guided-survey-design.md) 的第二步。它不建磁图、不读云端地图包，也不从涂色推测走过的次数。输入固定为已批准的 `office-v1.json → sets.dev` 中未排除、非 11/9 的 survey。按白名单精确读文件，不扫描其他 zip。每条只读 `meta.json / quality.json / arkit_pose.csv / anchors.csv`。平面图是单独的 `map_<map_id>.json`；目前仅支持办公室房间图。
+
+```sh
+python tools/ar_survey_summaries.py --sessions "$DEV_SURVEY_DIR" --map "$FLOOR_PLAN" \
+  --now-ms 1794528000000 --max-age-ms 86400000 --out "$OUTSIDE_REPO"
+```
+
+会话目录放 `<会话名>.zip` 或解压的 `<会话名>/`；不需要 Swift 或联网。输出 `survey-path-snapshot.json` 用临时文件原子替换。缺少白名单原包、平面图无效、整批无法核验任何 AR 分母时不发布；命令失败不能把上次文件当本次结果。完整快照、编辑、复核件与轨迹只留仓库外。普通 CI 只用合成数据。
+
+### 哪些证据才给票
+
+1. **会话与时钟。** 已结束的 `purpose=build` survey，非 live、test 或 blind；复走记录还须检查 `rewalk.walk_kind / annotation_saved / recording_issue`。采集时间取 `start_ms`，不是文件日期。先从原始 AR 位姿行数得出整趟 `tracking == 2 / total`（不是清单四舍五入的比例）；分母不能核验只留审计记录。AR 时间只加一次清单的 `arkit_time_shift_s`；锚点、质检窗和配准窗已经是录制时钟的 epoch ms。
+2. **目标格。** 1 m 方格，从地图局部 (0,0) 起，`k = row * ceil(widthCm/100) + col`。分母为格心在地板多边形内、且不在障碍多边形、墙或家具矩形内的全部目标格，不是“有磁图的格”。这是复采掩码，不是导航图：不扩门洞，也不做刷子膨胀。墙绕中心转；货架绕左上角转。实际点自身也必须可走，且到格心的线段不得跨墙、家具或房间边界。`gridID` 绑定完整平面图摘要、地图/楼层、frame、几何版本、原点偏移、格宽、布局和目标格集合。录制几何、frame、原点任一不符就拒绝；v1 不尝试挽救旧图。仅凭长宽相等不能平移复用。
+3. **先有复核，再取点。** 可选 `--reviews DIR`，从中按白名单读 `<会话名>.json`。这是受信的**开发集独立构建及偏置复核**，不是由生成器给自己签的通过单。先运行一次取得本次的 `sourceID/gridID`；负责复核的人需查原始报告、编辑状态和偏置记录。没有证据就不提供复核件，不能把“没写坏窗”解释成“全程有效”。
+
+   | 复核件字段 | 含义 |
+   |---|---|
+   | `walkID, sourceID, gridID`（字符串） | 精确匹配会话名、原始输入及清单行摘要、本次格系；源字节或编辑改变，旧复核件失效 |
+   | `buildID, kept, excluded, independentAnchors` | 可追查的开发集构建报告标识、构建接纳、人工排除、用于投影的锚点是否有独立位置依据。只有明确的 true / false / true 才可计票；端上拒收单独生效 |
+   | `retainedMs` | 最终构建有有效样本且配准审定的时间段正清单；线下拒收、未验证的尾段、失锁等切在清单之外。不能直接拿整次录制起止代替 |
+   | `biasEvidenceID, biasValidMs` | 可追溯的偏置核验记录标识及其有效时间段正清单。作废与重新核验之间留空；缺存档、仅有静态偏置向量或曾通过采前门均不算 |
+
+   两个正清单和 `quality.droppedSpansMs` 均为 `[[起点,终点], ...]`，单位绝对 ms，两端包含。端上已扩展的丢弃窗优先。清单里的最终配准片段按 `[t0Ms,t1Ms)` 取样，共用端点只属后段。用 `magmap.build_segments/to_map` 的地图锚 + AR XZ（cm）解算基础位置，再绕清单 pivot 旋转、加 dx/dy，**只做一次**。不接纳自动对齐、红/黄、已删或 likelyWrong；灰/flat 只有独立配准时可作走过的证据。
+4. **只保留实测点。** 实际 AR 帧同时在接纳和偏置有效段内、跟踪 normal、命中目标格才入片段；不插值补格。遇到被裁帧、正清单边界、跨墙、换格、换锚或超过 200 ms 的间断就断线。相邻位姿跳变超过 1 m 时，要求跳变后有新锚和新的复核区间才恢复；这是保守的断线规则，不是定位精度指标。
+
+### 格式与读法
+
+- 顶层：`schemaVersion=1`、`datasetID/manifestID`、`grid={mapID,geometryVersion,gridID}`、`layout`、排序后的 `targetCells`、固定 `nowMs/maxAgeMs`、`thresholds`、`summaries`、`audit`、诊断用 `coverage`。摘要标识（ID）使用 SHA-256，对象哈希使用 UTF-8、排序键、紧凑 JSON；输入成员按原字节取哈希。
+- `summaries[]` 对应 `SurveyPathScreening.Summary`：`walkID, grid, capturedAtMs, score, normalShare, kept, excluded, coveredCells, supersedes`。未知保留 null，格号去重。v1 不推断替代关系，`supersedes=[]`。复走计划和会话不是同一个 ID。按同一格系与计划目标格相交，不从路线名猜格。
+- `audit[]` 每个白名单会话一项，即使没出票。以 `sourceID/editID/reviewID` 定位输入、清单编辑和复核件；记录整趟 normal 分子分母、时间修正、拒绝原因，以及实际用到的构建和偏置凭据。可用时保留复走 plan/walk ID 与方向。每条 `fragments[]` 含稳定的 `segmentID=会话名@配准起点ms`、清单 `segmentIndex`（从 0 数）、`anchorMs`、`cell`、`firstPoseRow`（首条数据行为 0）和连续实测的 `points=[[录制ms,地图x_cm,地图y_cm],...]`。整段留存不等于获选；显示时仍须取代表线的获选格，**片段之间不连线**。
+- Swift 用 `JSONDecoder().decode(SurveyPathSnapshot.self, from: data)`，再 `try snapshot.evaluate(for: expectedGrid)`；传计划绑定的格系，不是把收到的格系当成当前格系。覆盖由原筛选器重新计算，不信任文件的诊断计数。v1 门槛固定：分数 ≥80、整趟 normal ≥0.80、年龄含端点；每格 0 票未覆盖，1–2 个会话薄，≥3 个会话覆盖好。
+
+**开发集复算（2026-12-10）**：按上例固定到 2026-11-13 00:00 UTC、回看 24 小时，仅用于涵盖采集日，不是上线时窗。使用办公室平面图几何版本 `1794504416847`，8 条批准 survey，整趟正常帧 **12,947 / 13,214**。7 条有清单配准，另 1 条建图拒收；8 条录制几何版本都是 `1794233379011`，也没有对应当前格系的独立构建和逐段偏置复核件。结果：**209 个目标格中，未覆盖 209、薄 0、覆盖好 0**。这是“当前快照没有可计票证据”，不是没人走过，也不是磁场无法定位。
