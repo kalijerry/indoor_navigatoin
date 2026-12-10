@@ -225,6 +225,7 @@ struct NavigateView: View {
     }
 
     private var a11ySummary: String {
+        if !demo, let hint = engine.calibrationHint { return hint }
         switch phase {
         case .tracking, .navigating:
             let m = shownUncertainty / 100
@@ -276,6 +277,10 @@ struct NavigateView: View {
                     ErrorBanner(message: err, onDismiss: { engine.clearError() })
                         .padding(.horizontal, DS.Spacing.l)
                         .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                if !demo, let hint = engine.calibrationHint {
+                    Text(hint).font(.callout.weight(.semibold))
+                        .padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
                 HStack {
                     Spacer()
