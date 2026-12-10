@@ -1390,7 +1390,7 @@ struct MagneticView: View {
             Section("实时") {
                 if let p = engine.position { row("位置", "x \(Int(p.x))  y \(Int(p.y)) cm") }
                 if let e = engine.estimate {
-                    row("不确定度", "± \(Int(e.uncertaintyCm)) cm")
+                    row("不确定度", "± \(Int(e.reportedUncertaintyCm)) cm")
                     row("置信度", "\(Int((e.confidence * 100).rounded()))%")
                 }
                 row("步数", "\(engine.stepCount)")

@@ -872,6 +872,7 @@ final class MagneticEngine: ObservableObject {
             cfg.stationaryFreeze = true
         }
         let loc = MagneticLocalizer(field: field, walkable: walk, config: cfg)
+        loc.includeDisplayUncertainty = true
         loc.raycaster = MagMapStore.shared.raycaster()
         liveGeometryHash = MagMapStore.shared.geometryHash
         loc.reset(start: start, spreadCm: TrackingProfile.startSpreadCm, headingUnknown: headingUnknown, priorFraction: priorFraction)
@@ -2055,7 +2056,8 @@ final class MagneticEngine: ObservableObject {
     private nonisolated func emit(pipe: MagPipeline, tMs: Int64, shown: Point2, unc: Double, est: MagneticEstimate?,
                                   heading: Double, headingDeg: Double, src: String, feature feat: MagneticFeature?) {
         let steps = pipe.stepBase + (pipe.lastOut?.stepCount ?? 0)
-        pipe.lastUncCm = unc
+        let reportedUnc = est?.reportedUncertaintyCm ?? unc
+        pipe.lastUncCm = reportedUnc
         // 变化检测：只用有把握的定位（地磁收敛，或纯视觉 / 推算时没有地磁估计）
         if let m = pipe.monitor, let f = pipe.monitorField, let ft = feat,
            let e = est, e.converged, !e.inertialCoasting {
@@ -2084,7 +2086,7 @@ final class MagneticEngine: ObservableObject {
             ]
             let track: [String] = [
                 "\(tMs)", Fmt.f(shown.x, 1), Fmt.f(shown.y, 1),
-                Fmt.f(unc, 1), Fmt.f(est?.confidence ?? -1, 3),
+                Fmt.f(reportedUnc, 1), Fmt.f(est?.confidence ?? -1, 3),
                 Fmt.f(pipe.lastOut?.position.x ?? 0, 1), Fmt.f(pipe.lastOut?.position.y ?? 0, 1), Fmt.f(headingDeg, 1),
                 "\(steps)",
                 Fmt.f(feat?.total ?? 0, 2), Fmt.f(feat?.vertical ?? 0, 2), Fmt.f(feat?.horizontal ?? 0, 2),
@@ -2282,7 +2284,7 @@ final class MagneticEngine: ObservableObject {
         guard phase == .localizing || (phase == .live && isTracking) else { return }
         refreshGeometryIfNeeded()
         estimate = est
-        uncertaintyCm = uncertainty
+        uncertaintyCm = est?.reportedUncertaintyCm ?? uncertainty
         // 航向：有粒子滤波时用后验修正过的航向（粒子各自的航向偏差，主簇加权圆周均值，NAV-003）；
         // 后验航向多峰 / 散布太大时不画精确箭头。没有粒子滤波（纯计步）时照旧用融合航向
         let postHeading = est.flatMap { $0.correctedHeading(pdrHeadingRad: heading) }
@@ -2301,7 +2303,7 @@ final class MagneticEngine: ObservableObject {
             shown = p
         }
         if let prev = position, prev.distance(to: p) > 200 {
-            AppLog.w("地磁", "位置跳变 \(Int(prev.distance(to: p))) cm：\(prev) → \(p)，置信度 \(est.map { Fmt.f($0.confidence, 2) } ?? "—")，不确定度 \(Int(uncertainty)) cm")
+            AppLog.w("地磁", "位置跳变 \(Int(prev.distance(to: p))) cm：\(prev) → \(p)，置信度 \(est.map { Fmt.f($0.confidence, 2) } ?? "—")，显示不确定度 \(Int(uncertaintyCm)) cm")
         }
         position = shown
         if let last = trail.last, last.distance(to: p) < 15 {
@@ -2323,7 +2325,7 @@ final class MagneticEngine: ObservableObject {
         }
         fix.position = shown
         if fixQuality != fix.quality {
-            AppLog.i("地磁", "定位质量 \(fixQuality.rawValue) → \(fix.quality.rawValue)，不确定度 \(Int(uncertainty)) cm")
+            AppLog.i("地磁", "定位质量 \(fixQuality.rawValue) → \(fix.quality.rawValue)，判定用不确定度 \(Int(fix.uncertaintyCm)) cm")
             fixQuality = fix.quality
         }
         if let n = nav, n.isActive, let h = n.onFix(fix) {

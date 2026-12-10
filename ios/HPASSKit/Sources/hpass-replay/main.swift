@@ -191,6 +191,7 @@ if let f = field {
         cfg.initialScaleSigma = 0.15            // 计步的步长误差可能有三成
     }
     let loc = MagneticLocalizer(field: f, walkable: walk, config: cfg)
+    loc.includeDisplayUncertainty = true
     localizer = loc
     loc.reset(start: cold ? nil : start, spreadCm: liveProfile ? TrackingProfile.startSpreadCm : 50,
               headingUnknown: cold || (liveProfile && heading == nil), priorFraction: legacyColdCompass ? 0.5 : 0)
@@ -227,7 +228,7 @@ func record(_ t: Int64, _ shownPDR: Point2, _ pf: MagneticEstimate?, pdrHeading:
     guard let tr = truthAt(t) else {
         if truth.isEmpty, let e = pf {
             out.append([String(t), "", "", Fmt.f1(shownPDR.x), Fmt.f1(shownPDR.y), Fmt.f1(e.position.x), Fmt.f1(e.position.y),
-                        "", "", Fmt.f1(e.uncertaintyCm), String(format: "%.2f", e.confidence)].joined(separator: ","))
+                        "", "", Fmt.f1(e.reportedUncertaintyCm), String(format: "%.2f", e.confidence)].joined(separator: ","))
         }
         return
     }
@@ -241,7 +242,7 @@ func record(_ t: Int64, _ shownPDR: Point2, _ pf: MagneticEstimate?, pdrHeading:
     }
     out.append([String(t), Fmt.f1(tr.x), Fmt.f1(tr.y), Fmt.f1(shownPDR.x), Fmt.f1(shownPDR.y),
                 pf.map { Fmt.f1($0.position.x) } ?? "", pf.map { Fmt.f1($0.position.y) } ?? "",
-                Fmt.f1(pe), fe.map(Fmt.f1) ?? "", pf.map { Fmt.f1($0.uncertaintyCm) } ?? "",
+                Fmt.f1(pe), fe.map(Fmt.f1) ?? "", pf.map { Fmt.f1($0.reportedUncertaintyCm) } ?? "",
                 pf.map { String(format: "%.2f", $0.confidence) } ?? ""].joined(separator: ","))
 }
 

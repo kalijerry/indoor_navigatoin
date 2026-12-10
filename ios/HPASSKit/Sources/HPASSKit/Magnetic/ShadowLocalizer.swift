@@ -224,6 +224,7 @@ public final class ShadowLocalizer {
             let (mean, spread, headingSpread) = localizer.weightedSpread()
             e.position = mean
             e.uncertaintyCm = spread
+            e.displayDisagreementCm = nil // The published point is now the Wi-Fi mean, not the magnetic anchor.
             let gate = prev?.converged == true ? WiFiColdStartProfile.holdSpreadCm : WiFiColdStartProfile.reportSpreadCm
             e.converged = spread < gate && headingSpread < WiFiColdStartProfile.reportHeadingSpreadDeg
         } else {
