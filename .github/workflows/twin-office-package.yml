@@ -1,0 +1,47 @@
+name: Twin office package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Require private artifact storage
+        if: github.event.repository.private != true
+        run: |
+          echo "::error::The office package may only be built in a private repository."
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Prepare approved office surveys
+        env:
+          HPASS_URL: ${{ secrets.HPASS_URL }}
+          HPASS_TOKEN: ${{ secrets.HPASS_TOKEN }}
+          HPASS_LAB_SALT: ${{ secrets.HPASS_LAB_SALT }}
+        run: python3 tools/lab/lab.py prepare-private --office-package --work "$RUNNER_TEMP/office-dev"
+
+      - name: Build and read back the office HPMP
+        env:
+          SWIFT_DETERMINISTIC_HASHING: "1"
+        run: python3 tools/research/sim_twin/office_receipt.py --prepared "$RUNNER_TEMP/office-dev"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: office-dev-hpmp-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/office-dev/artifact/bundle.hpmp
+            ${{ runner.temp }}/office-dev/artifact/receipt.json
+          if-no-files-found: error
+          retention-days: 14

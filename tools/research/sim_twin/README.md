@@ -1,6 +1,6 @@
 # 摄像头关闭的合成会话：离线冒烟 PoC
 
-要验证的是“地图能否产生一段可盲回放的行走记录”，不是“仿真中定位准不准”。Python 3.10+、标准库，无网络访问。不改定位器、Lab、地图或 CI。与已有的 [sim_small.py](../../bench/sim_small.py) 不同，这里有一个受限的本地 HPMP 读取器，并按几何和磁场缺测生成会话。
+要验证的是“地图能否产生一段可盲回放的行走记录”，不是“仿真中定位准不准”。仿真器使用 Python 3.10+ 标准库，无网络访问。与已有的 [sim_small.py](../../bench/sim_small.py) 不同，这里有一个受限的本地 HPMP 读取器，并按几何和磁场缺测生成会话。
 
 ## 先跑完全人造的样例
 
@@ -26,16 +26,16 @@ swift run --package-path ios/HPASSKit -c release hpass-eval --map "$out/map.json
 
 ## 真办公室输入：先验明来源，再读包
 
-只支持数据所有者在本地从 **office-v1 已批准、配准的开发集 survey** 独立重建的 HPMP v1。只从同级 `hpass-data` 中**显式指定**的子目录读取两个文件；不枚举、联网或解包到硬盘，不改数据区。不要打开云端包或从云端下载的同名副本。即使文件名看起来正确，或者包里写了会话数，也不构成来源证明。
+正式入口是私有仓库 **Actions → Twin office package → Run workflow**（无参数）。在 Mac CI 用 **office-v1 已批准、配准的开发集 survey** 重建 HPMP。把成功运行的 artifact 解压到仓库同级 `hpass-data` 的新子目录，收据 SHA-256 取自该次构建日志；不要使用后台的预建包。用户侧仿真器只从指定目录读取两个文件，不联网。详见[构建与收据](spatial-manifest.md#私域构建与收据)。
 
 1. 所有者确认构建记录（完整 survey 输入、同一地图坐标系、没有接入其他会话/云端包/视觉数据），交付 `bundle.hpmp` 和构建收据 `receipt.json`。收据字段：
 
    | 字段 | 值 |
    |---|---|
    | `dataset` / `map_id` | `office-v1` / 清单中的地图标识 |
-   | `source` | `local-dev-survey-build` |
+   | `source` | `local-dev-survey-build`（构建机就地重建，含 Mac CI，不是后台预建包） |
    | `sessions` | 完整、无重复的输入会话名数组 |
-   | `package_sha256` | 此次本地重建包的完整 SHA-256 |
+   | `package_sha256` | 此次重建包的完整 SHA-256 |
 
 2. **从可信构建记录或所有者独立取得收据 SHA-256**，不能当场给一个来历不明的包自己写收据。工具校验该 pin、项目清单批准状态、会话白名单、包摘要、包内地图标识、几何与磁场尺寸，再使用包中的几何与磁场。指纹只绑定字节，不证明自报来源真实；此处信任的是构建者。`hpass-build` 在本地也写 `origin=cloud`，不能据此判断数据来源。缺证据就停，不改读磁性配件日、封存集或线上包。
 3. 有上述材料时才运行（`$bundle`、`$pin` 从该记录取得；`$out` 为新的外部目录）：

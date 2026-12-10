@@ -22,13 +22,11 @@ py -3 -m unittest discover -s tools/tests -p test_spatial_manifest.py -v
 
 ### 私域构建与收据
 
-**不要运行云端调度器。** `cloud_build.py` 会联网并调用 `hpass-build`；`magmap.py` 写的是磁格 JSON，不是 HPMP。正式编码依赖 [MapPackage.swift](../../../ios/HPASSKit/Sources/HPASSKit/Models/MapPackage.swift) 的 Darwin Foundation 压缩分支。在 **Mac + Swift** 上，用相同代码版本、仓库同级的私有 `hpass-data`，把七个已批准的原名 ZIP 放在同一目录。另给清单对应的独立平面图（不是地图包）。不要解封别的会话。
+**手动 Mac CI 是正式入口。** 工作流进入默认分支后，在私有仓库的 **Actions → Twin office package → Run workflow** 选择要构建的可信版本。不会因 push 或 PR 触发。公开仓库会在下载前停止，避免办公室布局随 artifact 公开。使用 Lab 已配置的三个 Actions secrets，无须输入或复制口令。
 
-```sh
-python3 tools/research/sim_twin/office_receipt.py --zip-dir "$PRIVATE_DEV_ZIPS" --map "$PRIVATE_OFFICE_MAP"
-```
-
-包装器先从 approved office-v1 的 dev 成员精确选同图、已配准、非配件日的 survey；不递归找输入。校核 ZIP 内会话名、meta、质量，使用干净的 Swift 包源码构建离线 CLI。仅向它传入这些 survey，不给 test/live、旧包、视觉地图或网络地址。验证报告和新包后才在 `hpass-data/twin/office-dev-<UTC>/` 留下 `bundle.hpmp, map.json, report.json, receipt.json`；失败不签发收据。
+1. `lab.py prepare-private --office-package` 在请求 ZIP **之前**核对仓内已批准的 office-v1 清单、后台排除名单和会话索引；只取七个同图、已配准的 11/12 dev survey 原始 ZIP 和独立平面图。不取 11/9、holdout、live、其他场地或线上地图包。名单不全、重复、被排除或无权确认时终止，不回退到普通 Lab 模式。
+2. 在 `macos-15` 的仓外临时目录，`office_receipt.py --prepared` 核对 ZIP 内身份和质量，以当前提交的 release `hpass-build` 重建 HPMP。它校验报告，再经空间清单的摘要读取器和 legacy 磁层读取器回读，对齐包内几何、稀疏磁格与报告。该检查不声称验证了真实场地的楼层配准或定位精度。
+3. 成功后在该次运行的 **Artifacts** 下载 `office-dev-hpmp-<run_id>`，保留 14 天，只含 `bundle.hpmp` 和 `receipt.json`。原始会话、独立地图和详细报告不上传。收据本身的 SHA-256 在成功构建步骤末行。
 
 收据 `office-build-receipt/1` 是 UTF-8 JSON（**实例只留私域**）：
 
@@ -37,6 +35,7 @@ python3 tools/research/sim_twin/office_receipt.py --zip-dir "$PRIVATE_DEV_ZIPS" 
 | `dataset, map_id, source, sessions` | 和既有 PoC 一致。sessions 是全部实际提交给构建器的输入 ID；是否最终入图另看报告的 quality、magExcluded，不把所有输入都算成贡献。 |
 | `inputs_sha256` | 每个输入 ID → 原始 ZIP 完整字节的 SHA-256。不是解压后文件的拼接摘要。 |
 | `builder, parameters, built_at` | 工具名、Swift 源 git commit、实际可执行文件 SHA-256、在独立临时目录执行的完整相对参数列表、带时区的完成时间。 |
-| `map_sha256, package_sha256, report_sha256` | 输入平面图、本地新建 HPMP、质量报告的完整字节。 |
+| `runner` | 系统、macOS 版本、架构、Actions run ID 与重试序号。不记录主机名或环境转储。 |
+| `map_sha256, package_sha256, report_sha256` | 输入平面图、新建 HPMP、质量报告各自完整字节的 SHA-256。 |
 
 构建端从最终文件重新读取并输出 **receipt 本身的 SHA-256**。经独立可信渠道交付此 pin；不能从一个已有的不明包倒签收据。磁层的 survey-set source 填 `mapId, receiptUri, inputDigest=收据SHA`；用 `check ... --receipt-pin PIN` 查验。只有纯虚构夹具可显式用 `--synthetic`。所有真实几何、包、收据、会话和身份表均不入仓。
