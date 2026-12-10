@@ -492,6 +492,12 @@ struct MapLibrarySection: View {
     /// 来源徽标：云端正式版 / 本机
     static func originText(_ e: MapLibrary.Entry) -> String { e.isCloudFused ? "云端正式版" : "本机" }
 
+    static func detailText(_ e: MapLibrary.Entry) -> String {
+        var parts: [String] = [originText(e), e.isRoom ? "房间" : "场地", versionText(e)]
+        if !e.bleEnabled { parts.append("不用蓝牙") }
+        return parts.joined(separator: " · ")
+    }
+
     @ObservedObject private var lib = MapLibrary.shared
     @State private var renaming: MapLibrary.Entry?
     @State private var newName = ""
@@ -507,7 +513,7 @@ struct MapLibrarySection: View {
                     Image(systemName: e.isRoom ? "cube.transparent" : "building.2").foregroundStyle(.secondary)
                     VStack(alignment: .leading) {
                         Text(e.name)
-                        Text(Self.originText(e) + " · " + (e.isRoom ? "房间" : "场地") + " · " + Self.versionText(e) + (e.bleEnabled ? "" : " · 不用蓝牙"))
+                        Text(Self.detailText(e))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
