@@ -1465,7 +1465,11 @@ public final class MagneticLocalizer {
         let firstDue = coldStart && !firstUpdateDone && featureCount >= 3
         let due = travelledCm >= config.updateDistanceCm || firstDue
         let mainWindowFresh = magneticWindowHasFreshEvidence  // 磁更新后窗口会清空
-        if due && !magneticWindowHasFreshEvidence { clearClusterEvidence() }
+        if due && !magneticWindowHasFreshEvidence {
+            clearClusterEvidence()
+            // 整窗没有读数时，两边都跳过打分，不能靠下一次对决来识别这次断档。
+            if featureCount == 0 { duel = ChallengerDuel() }
+        }
         if due, config.lateralWeight > 0, raycaster != nil, latN > 0 {
             updateLateral()
         }

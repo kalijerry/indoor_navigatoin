@@ -47,6 +47,20 @@ class OfficeDevColdTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.reference()
 
+    def test_reviewed_exclusion_between_two_grid_points_breaks_the_walk(self):
+        self.files["quality.json"] = json.dumps(dict(kept=True, droppedSpansMs=[[1010, 1020]]))
+        first, second = self.reference()
+        self.assertEqual((first.times[-1], second.times[0]), (1000, 1100))
+
+    def test_a_fix_while_paused_after_reaching_ten_meters_is_late(self):
+        ref = office.cold.Reference([(0, 0, 0), (1000, 1000, 0), (2000, 1000, 0)])
+        session = office.cold.Session("test", "synthetic", Path("."), (ref,), 0, 2000)
+        trial = office.cold.Trial("window", session, ref, "cold", 0, 2000)
+        rows = [office.cold.score_trial(trial, [office.cold.Update(1100, (1000, 0))], lambda _: True)]
+        result = office.summary(rows)
+        self.assertFalse(rows[0]["first_within1m_by10"])
+        self.assertIsNone(result["wrong10_given_publish"]["share"])
+
     def test_first_report_and_ten_meter_endpoint_are_distinct(self):
         ref = office.cold.Reference([(0, 0, 0), (1000, 1000, 0), (2000, 2000, 0)])
         session = office.cold.Session("test", "synthetic", Path("."), (ref,), 0, 2000)
@@ -57,6 +71,7 @@ class OfficeDevColdTests(unittest.TestCase):
         rows = [office.cold.score_trial(trial, updates, lambda _: True) for updates in sequences]
         self.assertNotEqual(rows[0]["within1m_at10"], rows[1]["within1m_at10"])
         result = office.summary(rows)
+        self.assertEqual(result["wrong10_given_publish"]["share"], .5)
         self.assertFalse(rows[0]["first_within1m_by10"])
         self.assertTrue(rows[1]["first_within1m_by10"])
         for key in ("first_within1m_by10", "within1m_at10", "active10", "wrong20", "nofix10"):

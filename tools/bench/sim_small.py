@@ -24,7 +24,8 @@
     vio    尺度 σ1%、朝向 0.5°/√s（举着手机开摄像头）
     imu    不写位姿，只有合成 IMU（量 FusionEngine 计步；合成的颠簸信号和真人差得远，只当冒烟测试）
     --right-handed-imu 仅配合 --drift imu，设备 x 轴与陀螺 z 轴采用四元数对应的右手系。
-    未加此选项沿用旧版镜像轴向，供复跑历史基线。
+    同时启用门两侧的通行点，建图和测试路径都会改变。比较两个版本时应复用同一份生成结果。
+    未加此选项沿用旧版镜像轴向和门中心路径，供复跑历史基线。
 纯标准库。
 """
 import argparse, json, math, os, random
@@ -131,31 +132,41 @@ def lawnmower(room, lane):
     return pts
 
 
-def room_graph(rooms, doors):
+def room_graph(rooms, doors, *, through_doors=False):
     g = {r[0]: [] for r in rooms}
+    rmap = {r[0]: r for r in rooms}
     for a, b, d in doors:
         c = ((d[0] + d[2]) / 2, (d[1] + d[3]) / 2)
-        g[a].append((b, c))
-        g[b].append((a, c))
+        # 同一面墙上两扇门的中心连线落在墙内。过门前后各深入房间 60 cm，
+        # 在门洞内垂直穿墙，其他线段的两个端点都在同一矩形房间内。
+        def approach(rid):
+            _, x0, y0, x1, y1 = rmap[rid]
+            if d[2] - d[0] < d[3] - d[1]:
+                return (x1 - 60 if x1 <= c[0] else x0 + 60, c[1])
+            return (c[0], y1 - 60 if y1 <= c[1] else y0 + 60)
+
+        points = (approach(a), approach(b)) if through_doors else (c,)
+        g[a].append((b, points))
+        g[b].append((a, points[::-1]))
     return g
 
 
 def route(g, a, b):
-    """房间 a → b 经过的门中心（BFS）"""
+    """房间 a → b 依次经过的通行点（BFS）。"""
     prev, q = {a: None}, [a]
     while q:
         u = q.pop(0)
         if u == b:
             break
-        for v, c in g[u]:
+        for v, points in g[u]:
             if v not in prev:
-                prev[v] = (u, c)
+                prev[v] = (u, points)
                 q.append(v)
     out, u = [], b
     while prev.get(u):
-        u, c = prev[u]
-        out.append(c)
-    return out[::-1]
+        u, points = prev[u]
+        out.append(points)
+    return [point for crossing in reversed(out) for point in crossing]
 
 
 def random_walk(rng, rooms, g, min_s, max_s):
@@ -315,7 +326,8 @@ def main(argv=None):
     rng = random.Random(a.seed)
     rooms, doors, w, h = layout(a.layout)
     field = Field(random.Random(a.seed * 7919 + 1), rooms)
-    g = room_graph(rooms, doors)
+    g = room_graph(rooms, doors, through_doors=a.right_handed_imu)
+    path_info = {"path_model": "door_approach_v1"} if a.right_handed_imu else {}
     bias = (rng.uniform(-60, 60), rng.uniform(-60, 60), rng.uniform(-80, 80))
     os.makedirs(a.out, exist_ok=True)
 
@@ -329,6 +341,9 @@ def main(argv=None):
             if cur is not None:
                 pts += [(c[0], c[1], 0.0) for c in route(g, cur, rid)]
             off = (k * a.lane_cm / max(a.build_n, 1)) % a.lane_cm
+            if a.right_handed_imu:
+                # lawnmower 内缩 50 cm，错开车道时最多向外移 30 cm，避免宽间距把测线挪出房间。
+                off = min(off, 60)
             pts += [(x, y, 0.0) for x, y in lawnmower(inset(rmap[rid], -off / 2 if off else 0), a.lane_cm)]
             cur = rid
         tr = sample(pts, rng)
@@ -342,7 +357,7 @@ def main(argv=None):
                 anchors.append(f"{tm},{'start' if last < 0 else 'reanchor'},{x:.1f},{y:.1f},{x:.1f},{y:.1f},,")
                 last = tm
         sid = f"sim_build_{k:02d}"
-        write_session(os.path.join(a.out, "build", sid), tr, field, rng, bias, poses, anchors, None, {"purpose": "build"},
+        write_session(os.path.join(a.out, "build", sid), tr, field, rng, bias, poses, anchors, None, {"purpose": "build", **path_info},
                       right_handed_imu=a.right_handed_imu)
         build_ids.append(sid)
 
@@ -356,7 +371,7 @@ def main(argv=None):
         d = DRIFTS[a.drift]
         poses = [] if d is None else drift_poses(truth, rng, *d)
         sid = f"sim_test_{k:02d}"
-        write_session(os.path.join(a.out, "test", sid), tr, field, rng, bias, poses, [], truth, {"purpose": "test"},
+        write_session(os.path.join(a.out, "test", sid), tr, field, rng, bias, poses, [], truth, {"purpose": "test", **path_info},
                       right_handed_imu=a.right_handed_imu)
         test_ids.append(sid)
 
@@ -374,6 +389,7 @@ def main(argv=None):
     manifest = {"layout": a.layout, "drift": a.drift, "seed": a.seed, "area_m2": round(area), "build": build_ids, "test": test_ids}
     if a.right_handed_imu:
         manifest["right_handed_imu"] = True
+        manifest.update(path_info)
     with open(os.path.join(a.out, "manifest.json"), "w", newline="\n") as f:
         json.dump(manifest, f, indent=1)
     print(f"sim-{a.layout}：{round(area)} m²，建图 {len(build_ids)} 次，测试 {len(test_ids)} 次（漂移 {a.drift}）-> {a.out}")

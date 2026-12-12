@@ -53,7 +53,7 @@ def registered_reference(row, files, origin):
         raise ValueError("expected continuous approved registration")
     # A fixed 10 Hz grid from the first registered timestamp. Half-open intervals
     # make each shared boundary belong to the following edit. Include the last end.
-    samples = []
+    samples, refs = [], []
     for i, edit in enumerate(edits):
         px, py = edit["pivotX"], edit["pivotY"]
         angle = math.radians(edit["rotDeg"])
@@ -62,10 +62,15 @@ def registered_reference(row, files, origin):
             point = pose.at(t)
             if not point or not point[2] or survey.containing(drops, t) is not None:
                 continue
+            # Never bridge a reviewed exclusion, even one shorter than a sample.
+            if samples and any(samples[-1][0] < b and a < t for a, b in drops):
+                refs.extend(cold.reference_segments(samples))
+                samples = []
             x, y = rot((point[0] - ax, point[1] - az), phi)
             dx, dy = rot((x + sx - px, y + sy - py), angle)
             samples.append((t, px + dx + edit["dx"], py + dy + edit["dy"]))
-    return tuple(cold.reference_segments(samples))
+    refs.extend(cold.reference_segments(samples))
+    return tuple(refs)
 
 
 def run_fold(args, training, session, temp):
@@ -97,10 +102,14 @@ def run_fold(args, training, session, temp):
 def summary(rows):
     for row in rows:
         row["first_within1m_by10"] = None if not row["eligible10"] else (
-            row["first_fix_m"] is not None and row["first_fix_m"] <= 10 and row["first_fix_error_m"] <= 1)
+            not row["nofix10"] and row["first_fix_error_m"] <= 1)
+        for distance in (10, 20):
+            published = row[f"nofix{distance}"] is False
+            row[f"wrong{distance}_given_publish"] = row[f"wrong{distance}"] if published else None
     return dict(windows=len(rows) // SEEDS, attempts=len(rows), seeds=SEEDS,
                 **{key: cold.rate(rows, key) for key in ("first_within1m_by10", "within1m_at10", "within2m_at10",
-                                                        "active10", "nofix10", "wrong10", "wrong20", "active20",
+                                                        "unique10", "active10", "nofix10", "wrong10", "wrong20",
+                                                        "wrong10_given_publish", "wrong20_given_publish", "active20",
                                                         "within1m_at20", "nofix20")})
 
 

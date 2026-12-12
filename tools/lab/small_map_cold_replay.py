@@ -20,7 +20,7 @@ import cold_start_replay as replay
 
 
 METRICS = ("within1m_at10", "first_fix_within1m_by10", "active10", "nofix10",
-           "wrong20", "nofix20", "wrong_at10_given_active", "wrong20_given_publish")
+           "wrong10", "wrong20", "nofix20", "wrong_at10_given_active", "wrong20_given_publish")
 
 
 def load_sim(root):
@@ -42,6 +42,8 @@ def load_sim(root):
                 raise ValueError("expected simulated sessions only")
             if meta.get("right_handed_imu", False) != info.get("right_handed_imu", False):
                 raise ValueError("mixed simulated IMU conventions")
+            if meta.get("path_model") != info.get("path_model"):
+                raise ValueError("mixed simulated path conventions")
     return info
 
 
@@ -131,6 +133,7 @@ def main(argv=None):
     report = {
         "scope": "sim_small synthetic IMU regression only, not device accuracy",
         "protocol": "blind pdr-imu, rooms, no BLE or compass, fusion map, cold-sequence 0",
+        "path_model": info.get("path_model", "legacy_centers"),
         "imu_axes": "right_handed" if info.get("right_handed_imu") else "legacy_mirrored",
         "layout": info["layout"], "simulation_seed": info["seed"], "build_sessions": len(info["build"]),
         "seeds": args.seeds, "max_starts_per_session": args.max_starts_per_session,

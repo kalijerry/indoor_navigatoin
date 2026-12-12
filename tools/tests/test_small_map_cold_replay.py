@@ -111,6 +111,9 @@ class SmallMapColdReplayTests(unittest.TestCase):
             (d / "meta.json").write_text('{"source":"sim_small","purpose":"test","right_handed_imu":true}')
             with self.assertRaisesRegex(ValueError, "mixed simulated IMU"):
                 small.load_sim(root)
+            (d / "meta.json").write_text('{"source":"sim_small","purpose":"test","path_model":"different"}')
+            with self.assertRaisesRegex(ValueError, "path conventions"):
+                small.load_sim(root)
             (d / "meta.json").write_text('{"source":"other","purpose":"test"}')
             with self.assertRaisesRegex(ValueError, "simulated sessions"):
                 small.load_sim(root)
