@@ -27,13 +27,18 @@ NON_WALKABLE = frozenset({
 
 @dataclass(frozen=True)
 class Observation:
-    """A new raw magnetic sample, causally aligned to gravity and unanchored PDR in cm."""
+    """A gravity-aligned field available at the PDR tick t_ms, possibly measured earlier."""
 
     t_ms: int
     x_cm: float
     y_cm: float
     vertical_ut: float
     horizontal_ut: float
+    measured_ms: int | None = None
+
+    @property
+    def sample_ms(self):
+        return self.t_ms if self.measured_ms is None else self.measured_ms
 
 
 def _polygon_mask(x, y, vertices):
@@ -216,13 +221,15 @@ def _window(observations, t_ms):
     previous = None
     for row in reversed(observations):
         values = row.x_cm, row.y_cm, row.vertical_ut, row.horizontal_ut
-        if row.t_ms > t_ms or not all(map(math.isfinite, values)) or row.horizontal_ut < 0:
+        if (row.t_ms > t_ms or row.sample_ms > row.t_ms
+                or not all(map(math.isfinite, values)) or row.horizontal_ut < 0):
             continue
         location = values[:2]
         if previous is not None:
-            if row.t_ms >= previous.t_ms:
+            if row.t_ms >= previous.t_ms or row.sample_ms >= previous.sample_ms:
                 continue
             if (previous.t_ms - row.t_ms > MAX_SAMPLE_GAP_MS
+                    or previous.sample_ms - row.sample_ms > MAX_SAMPLE_GAP_MS
                     or math.dist(location, (previous.x_cm, previous.y_cm)) > MAX_SPATIAL_GAP_CM):
                 break
         previous = row
@@ -382,7 +389,7 @@ class MagneticDistinctiveness:
         selected, path_cm = _window(observations, t_ms)
         if not selected:
             return result
-        age = t_ms - selected[-1].t_ms
+        age = t_ms - selected[-1].sample_ms
         result.update(sample_count=len(selected), path_cm=path_cm, latest_sample_age_ms=age)
         if age > MAX_SAMPLE_AGE_MS:
             return dict(result, reason="stale_observations")

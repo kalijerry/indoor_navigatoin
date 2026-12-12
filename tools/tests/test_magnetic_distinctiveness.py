@@ -1,5 +1,6 @@
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 import sys
 import unittest
@@ -84,6 +85,15 @@ class MagneticDistinctivenessTests(unittest.TestCase):
         self.assertEqual(reviewer.training_summary["median_map_sigma_ut"], 1)
         self.assertGreater(reviewer.training_summary["profiles_with_remote_support"], 0)
         json.dumps([reviewer.training_summary, result], allow_nan=False)
+
+    def test_measurement_age_includes_delay_until_pdr_tick(self):
+        rows = [replace(row, measured_ms=row.t_ms - 250) for row in observations()]
+        reviewer, result = self.review("different", rows=rows, t=8900)
+        self.assertEqual(result["latest_sample_age_ms"], 750)
+        self.assertTrue(result["allow"])
+        self.assertEqual(reviewer.review(8901, (775, 75), rows)["reason"], "stale_observations")
+        # The final measurement at 8150 cannot expose a position until 8400.
+        self.assertEqual(reviewer.review(8200, (775, 75), rows)["latest_sample_age_ms"], 650)
 
     def test_remote_near_repeats_prevent_confirmation(self):
         for style in ("repeated", "almost_repeated"):

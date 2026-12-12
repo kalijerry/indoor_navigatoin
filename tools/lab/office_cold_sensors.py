@@ -136,6 +136,6 @@ def query_samples(imu, steps):
             vertical, horizontal, last = z, h, t
         if last is not None and last != delivered and tick - last <= 250:
             # Available only at this PDR tick. Never expose a future position to an earlier query.
-            scalar.append(Observation(tick, x, y, vertical, horizontal))
+            scalar.append(Observation(tick, x, y, vertical, horizontal, measured_ms=last))
             delivered = last
     return scalar, vectors

@@ -45,6 +45,7 @@ class OfficeColdResearchTests(unittest.TestCase):
             steps = [(20, 0, 0), (50, 10, 0), (111, 20, 0), (500, 50, 0)]
             fields, vectors = sensors.query_samples(imu, steps)
             self.assertEqual([(o.t_ms, o.x_cm) for o in fields], [(20, 0), (111, 20)])
+            self.assertEqual([o.sample_ms for o in fields], [10, 110])
             self.assertAlmostEqual(fields[0].vertical_ut, 30)
             self.assertAlmostEqual(fields[1].vertical_ut, 20)
             self.assertAlmostEqual(fields[1].horizontal_ut, 30)
