@@ -39,6 +39,59 @@ final class ColdMagneticSequenceTests: XCTestCase {
         XCTAssertFalse(sequence.agrees(with: other, field: map, endpoints: [end, other], walkable: nil, rooms: nil))
     }
 
+    func testCachedWinnerMovesBeforeTheNextSampleWithoutRepeatingSearch() throws {
+        let map = field(), endpoints = [end, other]
+        var sequence = observations(from: map)
+        sequence.collectRanking = true
+        XCTAssertTrue(sequence.agrees(with: end, field: map, endpoints: endpoints, walkable: nil, rooms: nil))
+        sequence.observe(delta: Point2(0, 45), feature: nil)
+        // The cached endpoint is x=1050. Rotating the last 45 cm puts the user at x=1095.
+        // On opposite sides of the 150 cm gate, using x=1050 reverses both decisions.
+        XCTAssertTrue(sequence.agrees(with: Point2(1225, 50), field: map, endpoints: endpoints, walkable: nil, rooms: nil))
+        XCTAssertFalse(sequence.agrees(with: Point2(925, 50), field: map, endpoints: endpoints,
+                                       walkable: nil, rooms: nil, allowUnavailable: true))
+        let first = try XCTUnwrap(sequence.diagnostics(field: map, endpoints: endpoints, walkable: nil, rooms: nil).first)
+        let proposal = try XCTUnwrap(sequence.proposals(field: map, endpoints: endpoints, walkable: nil, rooms: nil).first)
+        XCTAssertEqual(first.x, 1095, accuracy: 0.01)
+        XCTAssertEqual(first.y, 50, accuracy: 0.01)
+        XCTAssertEqual(first, proposal.position)
+        XCTAssertEqual(proposal.candidate.endpoint, end)
+        XCTAssertEqual(sequence.searchIndex, 1)
+    }
+
+    func testUnmappedTailCannotConfirmCachedWinnerOrVetoAnotherFix() {
+        let map = field(), endpoints = [end, other]
+        var sequence = observations(from: map)
+        sequence.collectRanking = true
+        XCTAssertTrue(sequence.agrees(with: end, field: map, endpoints: endpoints, walkable: nil, rooms: nil))
+        sequence.observe(delta: Point2(-78, 0), feature: nil)
+        // The projected winner is in a map hole. There is no fresh evidence for either decision.
+        XCTAssertNil(map.sample(at: Point2(1050, 128)))
+        XCTAssertFalse(sequence.agrees(with: end, field: map, endpoints: endpoints, walkable: nil, rooms: nil))
+        XCTAssertTrue(sequence.agrees(with: other, field: map, endpoints: endpoints,
+                                      walkable: nil, rooms: nil, allowUnavailable: true))
+        XCTAssertTrue(sequence.proposals(field: map, endpoints: endpoints, walkable: nil, rooms: nil).isEmpty)
+        let points = sequence.diagnostics(field: map, endpoints: endpoints, walkable: nil, rooms: nil)
+        XCTAssertFalse(points.contains { $0.y < 200 })
+        XCTAssertEqual(sequence.searchIndex, 1)
+    }
+
+    func testCachedAliasesCannotProjectAcrossAnObstacleToAnotherWalkableCell() {
+        let map = field(alias: true), endpoints = [end, other]
+        let walkable = WalkableMap(floor: [
+            [Point2(0, 0), Point2(1075, 0), Point2(1075, 700), Point2(0, 700)],
+            [Point2(1100, 0), Point2(1400, 0), Point2(1400, 700), Point2(1100, 700)]
+        ], obstacles: [], widthCm: 1400, heightCm: 700)
+        var sequence = observations(from: map)
+        sequence.collectRanking = true
+        XCTAssertEqual(sequence.diagnostics(field: map, endpoints: endpoints, walkable: walkable, rooms: nil).count, 2)
+        sequence.observe(delta: Point2(0, 70), feature: nil)
+        XCTAssertTrue(walkable.isWalkable(Point2(1120, 50)))
+        XCTAssertTrue(sequence.diagnostics(field: map, endpoints: endpoints, walkable: walkable, rooms: nil).isEmpty)
+        XCTAssertTrue(sequence.proposals(field: map, endpoints: endpoints, walkable: walkable, rooms: nil).isEmpty)
+        XCTAssertEqual(sequence.searchIndex, 1)
+    }
+
     func testAliasedUnmappedAndSingleCandidateWindowsAbstain() {
         let map = field()
         var sequence = observations(from: map)

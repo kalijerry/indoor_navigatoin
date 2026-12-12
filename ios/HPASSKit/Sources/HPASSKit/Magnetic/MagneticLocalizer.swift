@@ -1152,6 +1152,7 @@ public final class MagneticLocalizer {
     public func declareLost() {
         clearWallStall()
         clearInertialCoast()
+        clearMagneticWindow()
         clearClusterEvidence()
         lastTrackedPosition = nil
         leaveTrackingProfile()
@@ -1365,6 +1366,7 @@ public final class MagneticLocalizer {
     ///
     /// - Parameter trust: 这一刻磁场读数可信度 0...1（见 `MagneticTrustMonitor`）。
     ///   可信度低时观测更新的权重按比例缩小，为 0 时这段读数完全不参与；位置预测不受影响。
+    /// - Parameter magneticReadingFresh: false 表示这条读数已经用过或超时，等同于传入 nil。
     @discardableResult
     public func step(delta: Point2, feature: MagneticFeature?, trust: Double = 1,
                      lateral: LateralObservation? = nil, magneticReadingFresh: Bool = true,
@@ -1434,24 +1436,24 @@ public final class MagneticLocalizer {
             }
         }
 
+        // 同一原始读数只能参与一次似然。低可信的新样本可降权打分，但不确认首锁或换簇。
+        let observation = feature.flatMap { f in
+            magneticReadingFresh && trust.isFinite && trust > 0
+                && f.total.isFinite && f.vertical.isFinite && f.horizontal.isFinite ? f : nil
+        }
+        let freshFeature = trust >= 0.5 ? observation : nil
         if (usesColdSequence || usesSequenceHandoff || (coldSequenceDiagnostics && coldStart)) && !stationaryFrozen {
             coldSequence.collectRanking = coldSequenceDiagnostics || usesSequenceHandoff
             coldSequence.allowCoarseToFine = config.coldSequenceHandoff && config.coldSequenceLargeMapRetrieval
-            let observation = magneticReadingFresh && trust.isFinite && trust >= 0.5 ? feature : nil
-            coldSequence.observe(delta: delta, feature: observation)
+            coldSequence.observe(delta: delta, feature: freshFeature)
         }
         travelledCm += dist
         if config.correlatedLikelihood != nil { residualDistanceCm += dist }
         sinceFixCm += dist
         // 两个滤波器在续航期间也用同样的新鲜读数和距离窗口。没图时主滤波器只跳过打分。
-        let freshFeature: MagneticFeature? = feature.flatMap { f in
-            magneticReadingFresh && trust.isFinite && trust >= 0.5
-                && f.total.isFinite && f.vertical.isFinite && f.horizontal.isFinite ? f : nil
-        }
-        let duelFeature = coastDistanceCm == nil ? feature : freshFeature
-        if let f = duelFeature,
-           config.correlatedLikelihood == nil || (f.vertical.isFinite && f.horizontal.isFinite && trust.isFinite) {
-            let t = min(max(trust, 0), 1)
+        let duelFeature = coastDistanceCm == nil ? observation : freshFeature
+        if let f = duelFeature {
+            let t = min(trust, 1)
             featureSum = featureSum + f * t
             trustSum += t
             featureCount += 1
@@ -1463,7 +1465,11 @@ public final class MagneticLocalizer {
         let firstDue = coldStart && !firstUpdateDone && featureCount >= 3
         let due = travelledCm >= config.updateDistanceCm || firstDue
         let mainWindowFresh = magneticWindowHasFreshEvidence  // 磁更新后窗口会清空
-        if due && !magneticWindowHasFreshEvidence { clearClusterEvidence() }
+        if due && !magneticWindowHasFreshEvidence {
+            clearClusterEvidence()
+            // 整窗没有读数时，两边都跳过打分，不能靠下一次对决来识别这次断档。
+            if featureCount == 0 { duel = ChallengerDuel() }
+        }
         if due, config.lateralWeight > 0, raycaster != nil, latN > 0 {
             updateLateral()
         }
@@ -2992,10 +2998,13 @@ public final class MagneticLocalizer {
                                        allowUnavailable: config.coldSequenceVeto))
             convergedStreak = pass ? convergedStreak + 1 : 0
             var sustained = true
-            if config.sustainedClusterEvidence && coldStart && !trackingAnchored && !externalPriorApplied {
+            if config.sustainedClusterEvidence && coldStart && !externalPriorApplied {
+                // 首锁和失锁后的局部找回都要重新确认。已锁定的无图惯导续航不走这里。
+                // 两边都能走的粒子求平均后可能在墙内。全图有观测也不能替代候选位置上的覆盖。
                 // 从首个合格更新开始，再走 1 m，至少三个新鲜磁观测窗口。
                 // 第一拍还没有上一簇时可启动计数；随后必须跟上同一个移动假设。
                 if gatePasses, magneticWindowHasFreshEvidence, lastMappedWeight > 0,
+                   walkable?.isWalkable(e.position) != false, field.sample(at: e.position) != nil,
                    (!usesColdSequence || pass), coldWinnerBeatsDistantAlternative(at: e.position) {
                     sustained = coldEvidence.confirm(e.position, motion: evidenceMotion, pathCm: pathSinceResetCm,
                                                      updates: 3, minPathCm: 100)
@@ -3123,6 +3132,7 @@ public final class MagneticLocalizer {
         stepPublication?.comparedBest = nil
         clearWallStall()
         clearInertialCoast()
+        clearMagneticWindow()
         clearClusterEvidence()
         lastTrackedPosition = nil
         if config.coldSequenceVeto || coldSequenceDiagnostics { coldSequence.reset() }

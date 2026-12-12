@@ -48,6 +48,13 @@ struct ColdMagneticSequence {
         let headingRad: Double
         let scale: Double
         let errorUT: Double
+
+        /// The endpoint belongs to the last sampled observation, in the map frame.
+        func project(_ displacement: Point2) -> Point2 {
+            let c = cos(headingRad) * scale, s = sin(headingRad) * scale
+            return endpoint + Point2(c * displacement.x - s * displacement.y,
+                                     s * displacement.x + c * displacement.y)
+        }
     }
 
     struct Proposal {
@@ -82,7 +89,7 @@ struct ColdMagneticSequence {
     private var distanceCm = 0.0
     private var position = Point2.zero
     private var searchedAtCm: Double?
-    private var winner: Point2?
+    private var winner: Candidate?
     private var ranked: [Candidate] = []
     private var completedStatus = RetrievalStatus.waiting
     private var completedMethod = RetrievalMethod.none
@@ -170,9 +177,9 @@ struct ColdMagneticSequence {
         if observations.count > Self.maxObservations { observations.removeFirst() }
     }
 
-    mutating func agrees(with point: Point2, field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?,
-                         rooms: RoomGraph?, allowUnavailable: Bool = false) -> Bool {
-        guard let readyDistanceCm else { return allowUnavailable }
+    private mutating func prepareSearch(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?,
+                                         rooms: RoomGraph?) -> Observation? {
+        guard let readyDistanceCm else { return nil }
         if searchedAtCm != readyDistanceCm {
             searchedAtCm = readyDistanceCm
             let started = DispatchTime.now().uptimeNanoseconds
@@ -180,37 +187,46 @@ struct ColdMagneticSequence {
             searchElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
             searchIndex += 1
         }
-        return winner.map { $0.distance(to: point) <= Self.agreementCm } ?? allowUnavailable
+        return observations.last
+    }
+
+    /// Reuse the scored prefix, never its old coordinates. Recheck the unsampled tail
+    /// at every query without changing the original ranking or promoting a runner-up.
+    private func currentPosition(of candidate: Candidate, from last: Observation, field: MagneticFieldMap,
+                                 walkable: WalkableMap?, rooms: RoomGraph?) -> Point2? {
+        let current = candidate.project(position - last.position)
+        guard let mapped = field.sample(at: current)?.mean, mapped.vertical.isFinite, mapped.horizontal.isFinite,
+              walkable?.isRouteSegmentClear(from: candidate.endpoint, to: current) ?? true,
+              !(rooms?.routeCrossesWithoutDoor(from: candidate.endpoint, to: current) ?? false) else { return nil }
+        return current
+    }
+
+    mutating func agrees(with point: Point2, field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?,
+                         rooms: RoomGraph?, allowUnavailable: Bool = false) -> Bool {
+        guard let last = prepareSearch(field: field, endpoints: endpoints, walkable: walkable, rooms: rooms),
+              let winner, let current = currentPosition(of: winner, from: last, field: field,
+                                                       walkable: walkable, rooms: rooms) else { return allowUnavailable }
+        return current.distance(to: point) <= Self.agreementCm
     }
 
     mutating func diagnostics(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?,
                               rooms: RoomGraph?) -> [Point2] {
-        _ = agrees(with: .zero, field: field, endpoints: endpoints, walkable: walkable, rooms: rooms)
-        guard let last = observations.last, searchedAtCm == last.distanceCm,
-              distanceCm - last.distanceCm < Self.spacingCm else { return [] }
-        return ranked.map(\.endpoint)
+        guard let last = prepareSearch(field: field, endpoints: endpoints, walkable: walkable, rooms: rooms) else { return [] }
+        return ranked.compactMap { currentPosition(of: $0, from: last, field: field, walkable: walkable, rooms: rooms) }
     }
 
     mutating func proposals(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?,
                             rooms: RoomGraph?) -> [Proposal] {
-        _ = agrees(with: .zero, field: field, endpoints: endpoints, walkable: walkable, rooms: rooms)
-        guard let last = observations.last, searchedAtCm == last.distanceCm,
-              distanceCm - last.distanceCm < Self.spacingCm, let best = ranked.first else { return [] }
+        guard let last = prepareSearch(field: field, endpoints: endpoints, walkable: walkable, rooms: rooms),
+              let best = ranked.first else { return [] }
         return ranked.prefix(while: { $0.errorUT <= min(Self.maximumErrorUT, best.errorUT + Self.minimumMarginUT) })
             .compactMap { candidate in
-                let c = cos(candidate.headingRad) * candidate.scale
-                let s = sin(candidate.headingRad) * candidate.scale
-                func project(_ p: Point2) -> Point2 {
-                    let d = p - last.position
-                    return candidate.endpoint + Point2(c * d.x - s * d.y, s * d.x + c * d.y)
-                }
-                let current = project(position)
-                guard field.sample(at: current) != nil,
-                      walkable?.isSegmentClear(from: candidate.endpoint, to: current) ?? true,
-                      !(rooms?.crossesWithoutDoor(from: candidate.endpoint, to: current) ?? false) else { return nil }
+                guard let current = currentPosition(of: candidate, from: last, field: field,
+                                                    walkable: walkable, rooms: rooms) else { return nil }
                 var offset = MagneticFeature(total: 0, vertical: 0, horizontal: 0)
                 for observation in observations {
-                    guard let mapped = field.sample(at: project(observation.position))?.mean else { return nil }
+                    let sampled = candidate.project(observation.position - last.position)
+                    guard let mapped = field.sample(at: sampled)?.mean else { return nil }
                     offset = offset + (observation.feature - mapped)
                 }
                 return Proposal(candidate: candidate, position: current, offset: offset * (1 / Double(observations.count)))
@@ -218,7 +234,7 @@ struct ColdMagneticSequence {
     }
 
     private mutating func search(field: MagneticFieldMap, endpoints: [Point2], walkable: WalkableMap?, rooms: RoomGraph?,
-                                 ignoreVariationGate: Bool = false) -> Point2? {
+                                 ignoreVariationGate: Bool = false) -> Candidate? {
         ranked = []
         if captureAuditScores { auditScores = [] }
         searchedPoses = 0
@@ -268,7 +284,7 @@ struct ColdMagneticSequence {
         let runnerUp = scores.lazy.filter { $0.errorUT.isFinite && $0.endpoint.distance(to: winner) >= Self.separationCm }
             .map(\.errorUT).min()
         guard let runnerUp, runnerUp - scores[best].errorUT >= Self.minimumMarginUT else { return nil }
-        return winner
+        return scores[best]
     }
 
     private func score(endpoints: [Point2], motion: [Point2], features: [MagneticFeature],

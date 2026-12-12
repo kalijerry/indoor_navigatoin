@@ -418,6 +418,7 @@ public enum SessionEvaluator {
         let sh = ShadowLocalizer(field: field, walkable: walkable, useRawMag: blindTrack || !s.raw.isEmpty, configure: configure, seed: seed,
                                 coldStartGate: coldStartGate, visualOdometry: !pdr,
                                 mapAreaM2: oracleStart || recoveryWarmStart ? nil : mapAreaM2)
+        if pdr && wifi == nil { sh.enablePositioningNormCheck() }
         sh.localizer.captureWallHits = motionDiagnostics
         // Dictionary iteration order cannot decide among equal-mass modes in paired blind replays.
         sh.localizer.stableClusterTies = blindTrack

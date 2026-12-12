@@ -2,7 +2,7 @@
 """合成的小场地数据集（办公室 / 两间房 / 单间）：不用去现场走，也不用任何外部数据，可以放心商用和公开。
 
   python3 tools/bench/sim_small.py <输出目录> [--layout office|pair|room] [--drift pdr|phone|vio|imu]
-        [--test-n 12] [--seed 1] [--lane-cm 120]
+        [--test-n 12] [--seed 1] [--lane-cm 120] [--right-handed-imu]
 
 输出和 ilc_convert.py 一样（hpass-eval 直接吃）：
   <out>/map.json            宽高 + floorPolygons（房间 + 门洞矩形）+ units（房间多边形，--rooms / 办公室指标用）
@@ -23,6 +23,9 @@
     phone  按 2026-11 办公室实测：步长系统性偏短（尺度均值 0.82、σ0.07），朝向 2°/√s
     vio    尺度 σ1%、朝向 0.5°/√s（举着手机开摄像头）
     imu    不写位姿，只有合成 IMU（量 FusionEngine 计步；合成的颠簸信号和真人差得远，只当冒烟测试）
+    --right-handed-imu 仅配合 --drift imu，设备 x 轴与陀螺 z 轴采用四元数对应的右手系。
+    同时启用门两侧的通行点，建图和测试路径都会改变。比较两个版本时应复用同一份生成结果。
+    未加此选项沿用旧版镜像轴向和门中心路径，供复跑历史基线。
 纯标准库。
 """
 import argparse, json, math, os, random
@@ -129,31 +132,41 @@ def lawnmower(room, lane):
     return pts
 
 
-def room_graph(rooms, doors):
+def room_graph(rooms, doors, *, through_doors=False):
     g = {r[0]: [] for r in rooms}
+    rmap = {r[0]: r for r in rooms}
     for a, b, d in doors:
         c = ((d[0] + d[2]) / 2, (d[1] + d[3]) / 2)
-        g[a].append((b, c))
-        g[b].append((a, c))
+        # 同一面墙上两扇门的中心连线落在墙内。过门前后各深入房间 60 cm，
+        # 在门洞内垂直穿墙，其他线段的两个端点都在同一矩形房间内。
+        def approach(rid):
+            _, x0, y0, x1, y1 = rmap[rid]
+            if d[2] - d[0] < d[3] - d[1]:
+                return (x1 - 60 if x1 <= c[0] else x0 + 60, c[1])
+            return (c[0], y1 - 60 if y1 <= c[1] else y0 + 60)
+
+        points = (approach(a), approach(b)) if through_doors else (c,)
+        g[a].append((b, points))
+        g[b].append((a, points[::-1]))
     return g
 
 
 def route(g, a, b):
-    """房间 a → b 经过的门中心（BFS）"""
+    """房间 a → b 依次经过的通行点（BFS）。"""
     prev, q = {a: None}, [a]
     while q:
         u = q.pop(0)
         if u == b:
             break
-        for v, c in g[u]:
+        for v, points in g[u]:
             if v not in prev:
-                prev[v] = (u, c)
+                prev[v] = (u, points)
                 q.append(v)
     out, u = [], b
     while prev.get(u):
-        u, c = prev[u]
-        out.append(c)
-    return out[::-1]
+        u, points = prev[u]
+        out.append(points)
+    return [point for crossing in reversed(out) for point in crossing]
 
 
 def random_walk(rng, rooms, g, min_s, max_s):
@@ -211,7 +224,7 @@ def headings(track, win=25):
 # ---------------------------------------------------------------- 写文件
 
 
-def write_session(dst, track, field, rng, bias, poses, anchors, truth, meta_extra):
+def write_session(dst, track, field, rng, bias, poses, anchors, truth, meta_extra, *, right_handed_imu=False):
     os.makedirs(dst, exist_ok=True)
     hs = headings(track)
     with open(os.path.join(dst, "imu.csv"), "w", newline="\n") as fi, \
@@ -223,7 +236,8 @@ def write_session(dst, track, field, rng, bias, poses, anchors, truth, meta_extr
             tm = T0 + int(round(t * 1000))
             # 手机设备系：y = 行走方向，x = 右，z = 上。地图 heading h：dx = sin h、dy = cos h（地图 y 朝南）
             fe, fn = math.sin(h), -math.cos(h)                # 前方，东北
-            re, rn = -fn, fe                                    # 右方 = 前方顺时针转 90°（俯视东北系）
+            # ENU 中设备 x 轴 = 前方 × 向上。历史模式保留镜像横轴。
+            re, rn = (fn, -fe) if right_handed_imu else (-fn, fe)
             be, bn, bu = field.at(x, y)
             bd = (be * re + bn * rn, be * fe + bn * fn, bu)
             fr.write(f"{tm},{bd[0] + bias[0] + rng.gauss(0, .4):.3f},{bd[1] + bias[1] + rng.gauss(0, .4):.3f},"
@@ -234,7 +248,8 @@ def write_session(dst, track, field, rng, bias, poses, anchors, truth, meta_extr
             fwd = 0.6 * math.sin(2 * math.pi * 1.8 * t + 1.2) if walking else 0.0
             dh = (h - prev_h + math.pi) % (2 * math.pi) - math.pi
             prev_h = h
-            gz = -dh * 50                                       # 俯视：地图 heading 顺时针增大 → 绕上方轴转 = 负
+            # 地图 y 朝下，atan2(dx, dy) 逆时针为正。每两条 100 Hz 轨迹样本写一条 IMU。
+            gz = (dh if right_handed_imu else -dh) * 50
             th = math.atan2(-fe, fn)                            # 设备 → 东北天：绕 z 转 th，把 (0, 1) 转到 (fe, fn)
             qw, qz = math.cos(th / 2), math.sin(th / 2)
             comp = math.degrees(math.atan2(fe, fn)) % 360
@@ -251,8 +266,8 @@ def write_session(dst, track, field, rng, bias, poses, anchors, truth, meta_extr
         for row in anchors:
             f.write(row + "\n")
     for name in ("ble.csv", "wifi.csv"):
-        open(os.path.join(dst, name), "w", newline="\n").write(
-            "t_ms,point_id,esl_id,rssi,src,mfg_hex\n" if name == "ble.csv" else "t_ms,bssid,rssi,freq\n")
+        with open(os.path.join(dst, name), "w", newline="\n") as f:
+            f.write("t_ms,point_id,esl_id,rssi,src,mfg_hex\n" if name == "ble.csv" else "t_ms,bssid,rssi,freq\n")
     if truth is not None:
         with open(os.path.join(dst, "truth.csv"), "w", newline="\n") as f:
             f.write("t_ms,x_cm,y_cm\n")
@@ -260,7 +275,10 @@ def write_session(dst, track, field, rng, bias, poses, anchors, truth, meta_extr
                 f.write(f"{tm},{x:.1f},{y:.1f}\n")
     meta = {"format_version": 4, "survey": True, "source": "sim_small", "imu_quat_frame": "android_rotation_vector"}
     meta.update(meta_extra)
-    json.dump(meta, open(os.path.join(dst, "meta.json"), "w", newline="\n"))
+    if right_handed_imu:
+        meta["right_handed_imu"] = True
+    with open(os.path.join(dst, "meta.json"), "w", newline="\n") as f:
+        json.dump(meta, f)
 
 
 DRIFTS = {  # (尺度均值, 尺度 σ, 朝向 σ/√s)
@@ -294,6 +312,7 @@ def main(argv=None):
     ap.add_argument("out")
     ap.add_argument("--layout", default="office")
     ap.add_argument("--drift", default="pdr", choices=sorted(DRIFTS))
+    ap.add_argument("--right-handed-imu", action="store_true", help="仅用于 --drift imu，统一磁场、陀螺与姿态坐标系")
     ap.add_argument("--test-n", type=int, default=12)
     ap.add_argument("--test-min-s", type=float, default=60)
     ap.add_argument("--test-max-s", type=float, default=150)
@@ -301,11 +320,14 @@ def main(argv=None):
     ap.add_argument("--build-n", type=int, default=2)
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
+    if a.right_handed_imu and a.drift != "imu":
+        ap.error("--right-handed-imu requires --drift imu")
 
     rng = random.Random(a.seed)
     rooms, doors, w, h = layout(a.layout)
     field = Field(random.Random(a.seed * 7919 + 1), rooms)
-    g = room_graph(rooms, doors)
+    g = room_graph(rooms, doors, through_doors=a.right_handed_imu)
+    path_info = {"path_model": "door_approach_v1"} if a.right_handed_imu else {}
     bias = (rng.uniform(-60, 60), rng.uniform(-60, 60), rng.uniform(-80, 80))
     os.makedirs(a.out, exist_ok=True)
 
@@ -319,6 +341,9 @@ def main(argv=None):
             if cur is not None:
                 pts += [(c[0], c[1], 0.0) for c in route(g, cur, rid)]
             off = (k * a.lane_cm / max(a.build_n, 1)) % a.lane_cm
+            if a.right_handed_imu:
+                # lawnmower 内缩 50 cm，错开车道时最多向外移 30 cm，避免宽间距把测线挪出房间。
+                off = min(off, 60)
             pts += [(x, y, 0.0) for x, y in lawnmower(inset(rmap[rid], -off / 2 if off else 0), a.lane_cm)]
             cur = rid
         tr = sample(pts, rng)
@@ -332,7 +357,8 @@ def main(argv=None):
                 anchors.append(f"{tm},{'start' if last < 0 else 'reanchor'},{x:.1f},{y:.1f},{x:.1f},{y:.1f},,")
                 last = tm
         sid = f"sim_build_{k:02d}"
-        write_session(os.path.join(a.out, "build", sid), tr, field, rng, bias, poses, anchors, None, {"purpose": "build"})
+        write_session(os.path.join(a.out, "build", sid), tr, field, rng, bias, poses, anchors, None, {"purpose": "build", **path_info},
+                      right_handed_imu=a.right_handed_imu)
         build_ids.append(sid)
 
     test_ids = []
@@ -345,7 +371,8 @@ def main(argv=None):
         d = DRIFTS[a.drift]
         poses = [] if d is None else drift_poses(truth, rng, *d)
         sid = f"sim_test_{k:02d}"
-        write_session(os.path.join(a.out, "test", sid), tr, field, rng, bias, poses, [], truth, {"purpose": "test"})
+        write_session(os.path.join(a.out, "test", sid), tr, field, rng, bias, poses, [], truth, {"purpose": "test", **path_info},
+                      right_handed_imu=a.right_handed_imu)
         test_ids.append(sid)
 
     floor = [rect_poly(*r[1:]) for r in rooms] + [rect_poly(*d[2]) for d in doors]
@@ -355,11 +382,16 @@ def main(argv=None):
         vertical = (d[2] - d[0]) < (d[3] - d[1])        # 竖墙上的门洞：宽沿 y
         elems.append({"shapeType": "MapDoor", "x": (d[0] + d[2]) / 2, "y": (d[1] + d[3]) / 2,
                       "width": DOOR, "height": WALL, "rotation": 90 if vertical else 0, "heightCm": 210})
-    json.dump({"width": w, "height": h, "mapElementList": elems, "floorPolygons": floor, "units": units,
-               "floorName": f"sim-{a.layout}"}, open(os.path.join(a.out, "map.json"), "w", newline="\n"))
+    with open(os.path.join(a.out, "map.json"), "w", newline="\n") as f:
+        json.dump({"width": w, "height": h, "mapElementList": elems, "floorPolygons": floor, "units": units,
+                   "floorName": f"sim-{a.layout}"}, f)
     area = sum((r[3] - r[1]) * (r[4] - r[2]) for r in rooms) / 1e4
-    json.dump({"layout": a.layout, "drift": a.drift, "seed": a.seed, "area_m2": round(area), "build": build_ids, "test": test_ids},
-              open(os.path.join(a.out, "manifest.json"), "w", newline="\n"), indent=1)
+    manifest = {"layout": a.layout, "drift": a.drift, "seed": a.seed, "area_m2": round(area), "build": build_ids, "test": test_ids}
+    if a.right_handed_imu:
+        manifest["right_handed_imu"] = True
+        manifest.update(path_info)
+    with open(os.path.join(a.out, "manifest.json"), "w", newline="\n") as f:
+        json.dump(manifest, f, indent=1)
     print(f"sim-{a.layout}：{round(area)} m²，建图 {len(build_ids)} 次，测试 {len(test_ids)} 次（漂移 {a.drift}）-> {a.out}")
 
 

@@ -482,7 +482,11 @@ final class TrackingProfileTests: XCTestCase {
         assertChallengerCorrectsWrongLock(sustainedEvidence: true)
     }
 
-    private func assertChallengerCorrectsWrongLock(sustainedEvidence: Bool) {
+    func testChallengerRestartsDuelAfterMissingMagneticWindow() {
+        assertChallengerCorrectsWrongLock(sustainedEvidence: true, interruptDuel: true)
+    }
+
+    private func assertChallengerCorrectsWrongLock(sustainedEvidence: Bool, interruptDuel: Bool = false) {
         let map = world(period: nil)
         var cfg = MagneticConfig.liveColdStart(visualOdometry: false, mapAreaM2: 240)
         XCTAssertTrue(cfg.inertialCoast, "产品档打开续航后，有地磁证据的错锁仍应能修正")
@@ -495,12 +499,14 @@ final class TrackingProfileTests: XCTestCase {
         var dir = 1.0
         var moved = false, lockedWrong = false
         var reportedRelocation = false
+        var previousDuel: Int?
+        var interruptedDuel = false
         var lastErr = Double.infinity
         for _ in 0..<1600 {
             if truth.x > 5600 { dir = -1 } else if truth.x < 400 { dir = 1 }
             let step = Point2(25 * dir, 0)
             truth = truth + step
-            let e = loc.step(delta: pdr(step), feature: g(truth.x))
+            let e = loc.step(delta: pdr(step), feature: g(truth.x), recordDiagnostics: interruptDuel)
             XCTAssertFalse(e.inertialCoasting, "全覆盖地图的粒子在边界仍有图，不应因报告点越界进入续航")
             if e.converged && !moved {
                 XCTAssertTrue(loc.challengerActive, "只靠地磁冷启动定到之后挑战者就该在后台搜")
@@ -517,10 +523,28 @@ final class TrackingProfileTests: XCTestCase {
             if moved && e.converged && e.position.distance(to: truth) > 1000 { lockedWrong = true }
             if e.positionChange == .challengerRelocation { reportedRelocation = true }
             if e.converged { lastErr = e.position.distance(to: truth) }
+            if interruptDuel, !interruptedDuel, e.publicationEvidence?.challengerGate == "evidence" {
+                let before = loc.challengerDuels
+                if previousDuel == before {
+                    // 连比两窗后走满一窗，只有重复读数。下一条新读数到达时必须重新对决。
+                    let gap = Point2(cfg.updateDistanceCm * dir, 0)
+                    let missing = loc.step(delta: pdr(gap), feature: g(truth.x),
+                                           magneticReadingFresh: false, recordDiagnostics: true)
+                    XCTAssertEqual(missing.publicationEvidence?.challengerGate, "window")
+                    truth = truth + gap
+                    let resumed = loc.step(delta: .zero, feature: g(truth.x), recordDiagnostics: true)
+                    XCTAssertEqual(resumed.publicationEvidence?.challengerGate, "evidence")
+                    XCTAssertEqual(loc.challengerDuels, before + 1)
+                    XCTAssertEqual(loc.challengerSwaps, 0)
+                    interruptedDuel = true
+                }
+                previousDuel = before
+            }
             if loc.challengerSwaps > 0 && lastErr < 200 { break }
         }
         XCTAssertTrue(moved, "冷启动该定到")
         XCTAssertTrue(lockedWrong, "挪走之后主滤波器先锁在错的地方")
+        if interruptDuel { XCTAssertTrue(interruptedDuel) }
         XCTAssertGreaterThanOrEqual(loc.challengerDuels, 1)
         XCTAssertGreaterThanOrEqual(loc.challengerSwaps, 1)
         XCTAssertTrue(reportedRelocation)

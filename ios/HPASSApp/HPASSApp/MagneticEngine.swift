@@ -40,6 +40,7 @@ private final class MagPipeline {
     var mode: MagneticEngine.Phase = .idle
 
     var latest: MagneticFeature?
+    var inputs = MagneticInputGate()
     /// raw 模式下磁力计特征的新鲜度门（NAV-005）：磁力计停了 / 回调被拖住 / 时间戳乱序时，旧特征不再当成新的磁场证据
     var magGate = MagObservationGate()
     var rawDelivery = RawMagneticDelivery()
@@ -62,7 +63,6 @@ private final class MagPipeline {
     // 软件层：磁场可信度、持握姿态、推车嫌疑、计步器对照
     let trustMon = MagneticTrustMonitor()
     let hold = HoldClassifier()
-    var lastRaw: (Double, Double, Double)?
     var trustNow = 1.0
     var posture: HoldPosture = .unknown
     var lastStepCount = 0
@@ -127,7 +127,6 @@ private final class MagPipeline {
     var rawWriter: CSVWriter?
     var pairWriter: CSVWriter?
     let biasTracker = RawBiasTracker()
-    var lastRawT: Int64?
     /// 定位参考系不含磁力计时（.xArbitraryZVertical），磁场 = 原始 − 这个偏置（本机存档 / 在线球面拟合）
     var magBias = MagBiasEstimator()
     var storedAtStart: MagBiasStore.Stored?
@@ -1869,9 +1868,9 @@ final class MagneticEngine: ObservableObject {
             if saved != nil && !fresh {
                 handleCalibration(pipe.magBias.startStale(tMs: now), pipe: pipe)
             }
-            pipe.lastRaw = nil
-            pipe.lastRawT = nil
+            pipe.inputs = MagneticInputGate()
             pipe.extractor.reset()
+            pipe.extractor.normCheck = mode == .calibrating ? nil : pipe.trustMon.config
             pipe.latest = nil
             pipe.magGate.reset()
             pipe.rawDelivery = RawMagneticDelivery()
@@ -1882,7 +1881,8 @@ final class MagneticEngine: ObservableObject {
         motion.onSample = { [weak self] s in
             guard let self else { return }
             self.queue.async {
-                guard pipe.motionID == id, pipe.mode != .idle, s.tMs >= now else { return }
+                guard pipe.motionID == id, pipe.mode != .idle, s.tMs >= now,
+                      pipe.inputs.acceptIMU(tMs: s.tMs) else { return }
                 self.handleIMU(s, pipe: pipe)
             }
         }
@@ -1917,9 +1917,8 @@ final class MagneticEngine: ObservableObject {
                 let v = (d.magneticField.x, d.magneticField.y, d.magneticField.z)
                 let t = Int64(((epochOffset + d.timestamp) * 1000).rounded())
                 queue.async {
-                    guard pipe.motionID == id, pipe.mode != .idle else { return }
-                    pipe.lastRaw = v
-                    pipe.lastRawT = t
+                    guard pipe.motionID == id, pipe.mode != .idle, t >= now,
+                          pipe.inputs.acceptRaw(v, tMs: t) else { return }
                     pipe.rawWriter?.append("\(t),\(Fmt.f(v.0, 3)),\(Fmt.f(v.1, 3)),\(Fmt.f(v.2, 3))")
                     if let e = pipe.magBias.addRaw(tMs: t, v) { self.handleCalibration(e, pipe: pipe) }
                     // raw 模式：特征按原始磁力计的时刻算（重力方向来自加速度），不受 iOS 重新校准影响
@@ -2045,13 +2044,13 @@ final class MagneticEngine: ObservableObject {
 
     private nonisolated func handleIMU(_ s: IMUSample, pipe: MagPipeline) {
         if pipe.frames.last?.name != s.attitudeFrame { pipe.frames.append((s.attitudeFrame, s.tMs)) }
-        if let r = pipe.lastRaw, let rt = pipe.lastRawT,
-           let e = pipe.magBias.addSavedAttitude(tMs: s.tMs, rawMs: rt, raw: r, attitude: s.quat) {
+        if let raw = pipe.inputs.raw,
+           let e = pipe.magBias.addSavedAttitude(tMs: s.tMs, rawMs: raw.tMs, raw: raw.v, attitude: s.quat) {
             handleCalibration(e, pipe: pipe)
         }
-        if pipe.magBias.source == .estimating, let r = pipe.lastRaw, let rt = pipe.lastRawT {
-            pipe.pairWriter?.append("\(s.tMs),\(rt),\(s.mag.0),\(s.mag.1),\(s.mag.2),\(s.magAccuracy)")
-            if let e = pipe.magBias.addPair(tMs: s.tMs, rawMs: rt, raw: r, calibrated: s.mag, accuracy: s.magAccuracy) {
+        if pipe.magBias.source == .estimating, let raw = pipe.inputs.raw {
+            pipe.pairWriter?.append("\(s.tMs),\(raw.tMs),\(s.mag.0),\(s.mag.1),\(s.mag.2),\(s.magAccuracy)")
+            if let e = pipe.magBias.addPair(tMs: s.tMs, rawMs: raw.tMs, raw: raw.v, calibrated: s.mag, accuracy: s.magAccuracy) {
                 handleCalibration(e, pipe: pipe)
             }
         }
@@ -2061,7 +2060,7 @@ final class MagneticEngine: ObservableObject {
         var magAcc = s.magAccuracy
         if useIOS {
             magCal = s.mag
-        } else if let r = pipe.lastRaw, let rt = pipe.lastRawT, abs(rt - s.tMs) <= 40, let c = pipe.magBias.corrected(r) {
+        } else if let raw = pipe.inputs.raw, abs(raw.tMs - s.tMs) <= 40, let c = pipe.magBias.corrected(raw.v) {
             magCal = c
             magAcc = pipe.magBias.fieldAccuracy
         } else {
@@ -2081,7 +2080,8 @@ final class MagneticEngine: ObservableObject {
         var usesRawEvidence = false
         var eligibleRawMs: Int64?
         // 「原始 − 校准」一直攒（地图不是 raw 也攒）：结束时没有本机存档就存下来，下次定位用固定偏置（MagBiasStore.liveMinSeconds）
-        if useIOS, let r = pipe.lastRaw, let rt = pipe.lastRawT, abs(rt - s.tMs) <= 30 {
+        let pairedRaw = useIOS ? pipe.inputs.pairedRaw(at: s.tMs) : nil
+        if let r = pairedRaw {
             pipe.biasTracker.add(tMs: s.tMs, raw: r, calibrated: s.mag)
         }
         if pipe.useRawMag {
@@ -2093,17 +2093,17 @@ final class MagneticEngine: ObservableObject {
                 eligibleRawMs = feat == nil ? nil : pipe.magGate.latest?.tMs
             } else if useIOS {
                 // 偏置还没估出来（开始的前几秒）：先用校准后磁场
-                feat = pipe.extractor.process(magnetic: s.mag, tMs: s.tMs)
+                feat = pipe.extractor.processNew(magnetic: s.mag, tMs: s.tMs)
                 pipe.latest = feat
             } else {
                 feat = nil
             }
         } else if magCal != nil {
-            feat = useIOS ? pipe.extractor.process(sample) : pipe.extractor.processNew(sample)
+            feat = pipe.extractor.processNew(sample)
             pipe.latest = feat
             if !useIOS {
                 usesRawEvidence = true
-                eligibleRawMs = feat == nil ? nil : pipe.lastRawT
+                eligibleRawMs = feat == nil ? nil : pipe.inputs.raw?.tMs
             }
         } else {
             // 还没有可用的磁场（没有偏置存档、在线拟合也还没成）：只用计步 + 地图
@@ -2116,7 +2116,7 @@ final class MagneticEngine: ObservableObject {
         pipe.magAccuracy = magAcc
         // raw 模式下系统重新校准不影响读数，可信度只看精度和总强度
         pipe.trustNow = pipe.trustMon.update(tMs: s.tMs, calibrated: m,
-                                             raw: (pipe.useRawMag || !useIOS) ? nil : pipe.lastRaw,
+                                             raw: pipe.useRawMag ? nil : pairedRaw,
                                              accuracy: magAcc)
         pipe.posture = pipe.hold.process(sample)
         switch pipe.mode {
