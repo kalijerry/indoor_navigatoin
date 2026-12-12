@@ -31,6 +31,7 @@ import HPASSKit
 //   --vio-k                       --carry-k 时每个测试会话回放（摄像头关）之后，再用它自己的 ARKit 位姿按 App 的视觉里程计标定
 //                                 学一遍 K（这段路当时若是开着摄像头增强定位，App 会学到的；App 测绘时不学 K），带给下一个会话。合成位姿（公开数据集）别用
 //   --posterior-k                 对照：按原来的做法把粒子步长比例后验写进 K（StepScaleCalibrator.learnFromPosterior）
+//   --startup-stride-adaptation   实验：用当前已确认的步态信息补偿起步段，默认关闭
 //   --step-scale x                诊断：惯导步长整体乘 x（FusionConfig.stepLengthScale）
 //   --odo-out odo.csv             诊断：纯推算 + 参考 + 估计 + 粒子步长比例及步长 K；
 //                                 有粒子预测时附航向散布和触墙提案计数
@@ -50,6 +51,11 @@ func arg(_ name: String) -> String? {
 let cli = CommandLine.arguments
 let blindTrack = cli.contains("--blind-track")
 let coldSequence = arg("--cold-sequence") ?? "0"
+let startupStrideAdaptation = cli.contains("--startup-stride-adaptation")
+if startupStrideAdaptation && (arg("--motion") != "pdr-imu" || cli.contains("--step-scale")) {
+    print("--startup-stride-adaptation requires --motion pdr-imu without --step-scale")
+    exit(2)
+}
 let sequenceRetrievalDiagnostics = cli.contains("--sequence-retrieval-diagnostics")
 let sequenceAuditOut = arg("--sequence-audit-out")
 let sequenceAuditMinimumDistance = arg("--sequence-audit-min-cm").flatMap(Double.init)
@@ -516,6 +522,7 @@ do {
                                                   wifi: useWiFi ? built.wifi : nil, motion: motion, startHeading: startHeading,
                                                   carryMotion: carryMotion, stationaryFreeze: stationaryFreeze,
                                                   walkingDirectionEnabled: walkingDirectionEnabled,
+                                                  startupStrideAdaptation: startupStrideAdaptation,
                                                   stepLengthScale: fixedStepScale, learnedStepScales: kIn,
                                                   scaleDiagnostics: odoOut != nil,
                                                   motionDiagnostics: odoOut != nil,

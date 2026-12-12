@@ -170,6 +170,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install NumPy for magnetic sequence tests
+        run: python -m pip install "numpy>=2,<3"
       - name: Tests
         run: python -m unittest discover -s tools/tests -v
       # 单独列出来：RoomPlan 扫描 map.json → imdf_export → imdf_convert 读回，可走面积 / 门 / 连接体 / 名称一致

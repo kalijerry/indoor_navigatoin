@@ -177,6 +177,11 @@ final class FusionStepDetector {
         return v > movingVarThresh
     }
 
+    /// 下一次检出步伐时，步长平滑结果的下界（尚未乘外部缩放）。
+    var nextStepLengthLowerBoundM: Double {
+        smoothedLen + (minStepLenM - smoothedLen) * lenAlpha
+    }
+
     /// 推进一个样本；检出脚步时返回事件，否则 nil。
     func update(sample s: IMUSample, dt: Double, minStepIntervalMs: Int64, maxStepLengthM: Double) -> FusionStepEvent? {
         let aNorm = (s.ax * s.ax + s.ay * s.ay + s.az * s.az).squareRoot()

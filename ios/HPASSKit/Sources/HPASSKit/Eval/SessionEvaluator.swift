@@ -374,7 +374,7 @@ public enum SessionEvaluator {
                                 wifi: WiFiFingerprintMap? = nil, motion: MotionSource = .poses,
                                 startHeading: StartHeading = .truth,
                                 carryMotion: Bool = false, stationaryFreeze: Bool = false,
-                                walkingDirectionEnabled: Bool = false,
+                                walkingDirectionEnabled: Bool = false, startupStrideAdaptation: Bool = false,
                                 stepLengthScale: Double = 1, learnedStepScales: [CarryMode: Double] = [:],
                                 scaleDiagnostics: Bool = false, motionDiagnostics: Bool = false, posteriorStepScale: Bool = false,
                                 noReference: Bool = false, blindTrack: Bool = false, resetAtMs: Int64? = nil, recoveryWarmStart: Bool = false,
@@ -480,7 +480,10 @@ public enum SessionEvaluator {
                                            stepLengthScale: stepLengthScale,
                                            mapAreaM2: sh.localizer.config.compassFreeHeading ? mapAreaM2 : nil)
             }
-            if let f = fusion { f.config.walkingDirectionPDR = walkingDirectionEnabled && f.config.turnAwarePDR }
+            if let f = fusion {
+                f.config.walkingDirectionPDR = walkingDirectionEnabled && f.config.turnAwarePDR
+                f.config.startupStrideAdaptation = startupStrideAdaptation
+            }
             if carryMotion, let f = fusion {
                 // App 每次开始定位时恢复本机存的分模式 K（StepScaleStore → setLearnedStepScales）；评估默认空 = 第一次用
                 if !learnedStepScales.isEmpty { f.setLearnedStepScales(learnedStepScales) }
