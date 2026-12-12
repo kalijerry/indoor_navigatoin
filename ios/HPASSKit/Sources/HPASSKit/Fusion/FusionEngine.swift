@@ -136,6 +136,9 @@ public final class FusionEngine {
 
     private var stepCountValue = 0
     private var lastStepLengthM: Double = 0
+    /// 起步加成只在确认步上结算，步间推进一律用基础步长。
+    private var lastBaseStepLengthM: Double = 0
+    private var startupStride = StartupStrideAdaptation()
     private var lastStepTMs: Int64 = 0
     private var hasStep = false
     private var stepPeriodS: Double = FusionEngine.defaultStepPeriodS
@@ -378,6 +381,11 @@ public final class FusionEngine {
 
         guard isInitialized else { return nil }
 
+        if config.startupStrideAdaptation && startupStride.usesStartupInterpolation {
+            startupStride.observe(tMs: s.tMs, gyro: FusionVec3(s.gx, s.gy, s.gz),
+                                  up: s.upFromSample ?? attitude.up, dynamicAccel: stepper.lastDyn)
+        }
+
         if (config.turnAwarePDR || config.walkingDirectionPDR) && dt > 0 {
             pdrHeading.update(theta: attitude.theta, yawRate: attitude.omegaUp, dt: dt,
                               strideS: motionOn && useStrideAverage ? stepPeriodS : nil)
@@ -408,12 +416,16 @@ public final class FusionEngine {
             // Legacy only synchronizes at a confirmed step or output tick. Most of the stride
             // may already have been integrated by then, so changing just the step event is late.
             if config.turnAwarePDR || config.walkingDirectionPDR { syncHeading() }
-            interpolate(dt: dt, tMs: s.tMs)
+            interpolate(dt: dt, tMs: s.tMs, upcomingStep: event)
         }
 
         // --- 检出脚步 → EKF 步进推算 ---
-        if var e = event, abs(config.stepLengthScale - 1) > 1e-9 {
-            e.lengthM = FusionMath.clamp(e.lengthM * config.stepLengthScale, 0.2, config.maxStepLengthM * 1.5)
+        if var e = event {
+            lastBaseStepLengthM = scaledStepLength(e.lengthM)
+            if config.startupStrideAdaptation && startupStride.usesStartupInterpolation {
+                e.lengthM = startupStride.stepLength(for: e, moving: stepper.isMoving, maximumM: config.maxStepLengthM)
+            }
+            e.lengthM = scaledStepLength(e.lengthM)
             event = e
         }
         if let event = event {
@@ -546,6 +558,8 @@ public final class FusionEngine {
         lastOutputTMs = 0; hasOutput = false
         stepCountValue = 0
         lastStepLengthM = 0
+        lastBaseStepLengthM = 0
+        startupStride = StartupStrideAdaptation()
         lastStepTMs = 0; hasStep = false
         stepPeriodS = FusionEngine.defaultStepPeriodS
         pendingStep = false
@@ -608,6 +622,10 @@ public final class FusionEngine {
         carryModeValue = mode
         let prev = activeCarry
         if mode.isCarryPosture { activeCarry = mode }
+        if config.startupStrideAdaptation && startupStride.usesStartupInterpolation,
+           handled || (prev.isCarryPosture && activeCarry != prev) {
+            startupStride.interrupt(tMs: tMs)
+        }
         // 「操作手机」之后几秒内（重判可能先过一个中间模式，例如摆臂）判出的模式都按「操作之后」处理
         let afterHandled = handledPendingT != nil || tMs - lastHandledEventT <= FusionEngine.postHandledWindowMs
         if activeCarry != prev {
@@ -690,12 +708,18 @@ public final class FusionEngine {
 
     /// 步间匀速内插。累计推进量上限为 0.95×步长，所以即使步伐检测突然失效，
     /// 位置最多多走半步左右就停住，然后由不断增长的不确定度 + 定位观测接管。
-    private func interpolate(dt: Double, tMs: Int64) {
-        guard stepper.isMoving, hasStep, lastStepLengthM > 0,
+    private func interpolate(dt: Double, tMs: Int64, upcomingStep: FusionStepEvent?) {
+        guard stepper.isMoving, hasStep, lastBaseStepLengthM > 0,
               (tMs - lastStepTMs) <= FusionEngine.stepRecencyMs else { return }
-        let cap = lastStepLengthM * FusionEngine.maxCarryFrac
+        var cap = lastBaseStepLengthM * FusionEngine.maxCarryFrac
+        if config.startupStrideAdaptation && startupStride.usesStartupInterpolation {
+            guard startupStride.allowsInterpolation(tMs: tMs) else { return }
+            // 尚未落步时按平滑模型下界预支，确保内插量不会超过随后确认的步长。
+            let lengthFloor = upcomingStep?.lengthM ?? stepper.nextStepLengthLowerBoundM
+            cap = min(cap, scaledStepLength(lengthFloor))
+        }
         guard carriedM < cap else { return }
-        let v = lastStepLengthM / max(stepPeriodS, FusionEngine.minStepPeriodS)
+        let v = lastBaseStepLengthM / max(stepPeriodS, FusionEngine.minStepPeriodS)
         let adv = min(v * dt, cap - carriedM)
         guard adv > 0 else { return }
         // 方向待定的步先不内插（否则确认成后退时点会先往前冲一段）。
@@ -703,6 +727,11 @@ public final class FusionEngine {
         ekf.x += adv * sin(ekf.th + gaitOffset)
         ekf.y += adv * cos(ekf.th + gaitOffset)
         carriedM += adv
+    }
+
+    private func scaledStepLength(_ lengthM: Double) -> Double {
+        guard abs(config.stepLengthScale - 1) > 1e-9 else { return lengthM }
+        return FusionMath.clamp(lengthM * config.stepLengthScale, 0.2, config.maxStepLengthM * 1.5)
     }
 
     /// 混合行走方向（walkingDirectionPDR，默认关）自己估手机—行走夹角，两者不叠加。
