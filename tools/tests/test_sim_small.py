@@ -1,11 +1,14 @@
 """合成小场地数据集 sim_small.py：输出格式、地图（单元 / 门）、漂移、磁场统计量在合理范围。"""
+from contextlib import redirect_stderr
 import csv
+import io
 import json
 import math
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "bench"))
@@ -70,6 +73,56 @@ class SimSmallTests(unittest.TestCase):
         self.assertGreater(p5, 15)
         self.assertLess(p95, 90)
         self.assertGreater(p95 - p5, 15)                          # 有足够起伏才能匹配
+
+    def test_right_handed_imu_agrees_with_pose_and_field_across_turn(self):
+        # Walk south, then east. In ENU this is a positive quarter turn.
+        track = sim_small.sample([(0, 0, 0), (0, 100, 0), (100, 100, 0)], None, speed_cm_s=100)
+        field = SimpleNamespace(at=lambda x, y: (3, 4, -44))
+        clean = SimpleNamespace(gauss=lambda mean, sigma: mean)
+        with tempfile.TemporaryDirectory() as dst:
+            def generate(**kwargs):
+                sim_small.write_session(dst, track, field, clean, (0, 0, 0), [], [], None, {}, **kwargs)
+                with (Path(dst) / "imu.csv").open() as stream:
+                    imu = list(csv.DictReader(stream))
+                with (Path(dst) / "mag_raw.csv").open() as stream:
+                    raw = list(csv.DictReader(stream))
+                return imu, raw
+
+            old, _ = generate()
+            imu, raw = generate(right_handed_imu=True)
+            self.assertEqual(len(imu), 101)
+            self.assertEqual(len(raw), 201)
+            self.assertEqual(float(imu[0]["mx"]), -3)
+            self.assertEqual(float(old[0]["mx"]), 3)
+            self.assertAlmostEqual(sum(float(r["gz"]) for r in old) / 50, -math.pi / 2, places=5)
+            self.assertAlmostEqual(sum(float(r["gz"]) for r in imu) / 50, math.pi / 2, places=5)
+            for i, row in enumerate(imu):
+                yaw = 2 * math.atan2(float(row["qz"]), float(row["qw"]))
+                if i:
+                    self.assertEqual(int(row["t_ms"]) - int(imu[i - 1]["t_ms"]), 20)
+                    self.assertAlmostEqual(math.remainder(yaw - previous, math.tau), float(row["gz"]) / 50, places=5)
+                previous = yaw
+                self.assertEqual(row["t_ms"], raw[2 * i]["t_ms"])
+                for axis in ("mx", "my", "mz"):
+                    self.assertEqual(row[axis], raw[2 * i][axis])
+                x, y = float(row["mx"]), float(row["my"])
+                self.assertAlmostEqual(x * math.cos(yaw) - y * math.sin(yaw), 3, delta=0.001)
+                self.assertAlmostEqual(x * math.sin(yaw) + y * math.cos(yaw), 4, delta=0.001)
+
+    def test_right_handed_imu_is_explicit_and_recorded_in_both_splits(self):
+        with tempfile.TemporaryDirectory() as dst:
+            args = [dst, "--layout", "pair", "--build-n", "1", "--test-n", "1", "--lane-cm", "1000",
+                    "--test-min-s", "1", "--test-max-s", "2", "--right-handed-imu"]
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                sim_small.main(args)
+            self.assertIn("requires --drift imu", err.getvalue())
+            sim_small.main([*args, "--drift", "imu"])
+            manifest = json.loads((Path(dst) / "manifest.json").read_text())
+            self.assertIs(manifest["right_handed_imu"], True)
+            for group in ("build", "test"):
+                meta = Path(dst) / group / manifest[group][0] / "meta.json"
+                self.assertIs(json.loads(meta.read_text())["right_handed_imu"], True)
+            self.assertNotIn("right_handed_imu", json.loads((self.out / "manifest.json").read_text()))
 
 
 if __name__ == "__main__":
