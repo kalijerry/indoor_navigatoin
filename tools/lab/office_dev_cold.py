@@ -73,7 +73,7 @@ def registered_reference(row, files, origin):
     return tuple(refs)
 
 
-def run_fold(args, training, session, temp):
+def evaluate_fold(args, training, session, temp, *, odometry=False, adapt_stride=False):
     tests = temp / "cold"
     trials = []
     for ref, mode, start, end in cold.choose_trials(session, args.max_starts_per_session):
@@ -84,14 +84,22 @@ def run_fold(args, training, session, temp):
     if not trials:
         raise ValueError("no eligible windows in an approved fold")
     track, field = temp / "track.csv", temp / "field.json"
+    flags = ["--odo-out", str(temp / "odo.csv")] if odometry else []
+    if adapt_stride:
+        flags.append("--startup-stride-adaptation")
     cold.evaluator(args, ["--map", str(args.data / "map.json"), "--build", ",".join(map(str, training)),
                           "--test", str(tests), "--runs", str(SEEDS), "--track-out", str(track),
                           "--field-out", str(field), "--map-build", "production", *cold.BASIC_FLAGS,
-                          "--rooms", "--cold-sequence", "0", "--blind-track"])
+                          "--rooms", "--cold-sequence", "0", "--blind-track", *flags])
     updates = cold.load_track(track)
     expected = {(t.name, seed) for t in trials for seed in range(1, SEEDS + 1)}
     if set(updates) != expected:
         raise ValueError("incomplete evaluator output")
+    return trials, updates, field
+
+
+def run_fold(args, training, session, temp):
+    trials, updates, field = evaluate_fold(args, training, session, temp)
     supported = cold.coverage_sampler(field)
     for trial in trials:
         for seed in range(1, SEEDS + 1):
@@ -113,7 +121,7 @@ def summary(rows):
                                                         "within1m_at20", "nofix20")})
 
 
-def run(args):
+def load_sessions(args):
     doc = cold.read_json(survey.MANIFEST)
     _, names = approved_surveys(doc)
     entries = {r["name"]: r for r in doc["sets"]["dev"]}
@@ -138,12 +146,17 @@ def run(args):
         refs = registered_reference(entries[name], files, geometry["originOffsetCm"])
         parts = [part for ref in refs for part in mask.clip(ref)]
         sessions[name] = cold.make_session("office-v1", "registered_survey", directory, parts)
+    return sessions, entries, geometry
+
+
+def run(args):
+    sessions, _, _ = load_sessions(args)
     rows = []
     for held, session in sessions.items():
-        training = [data / name for name in names if name != held]
+        training = [item.directory for key, item in sessions.items() if key != held]
         with tempfile.TemporaryDirectory() as temp:
             rows.extend(run_fold(args, training, session, Path(temp)))
-    return dict(protocol="office-v1-dev-corridor-loo-10hz", folds=len(names),
+    return dict(protocol="office-v1-dev-corridor-loo-10hz", folds=len(sessions),
                 max_starts_per_session=args.max_starts_per_session,
                 evaluator_sha256=hashlib.sha256(args.eval.read_bytes()).hexdigest(),
                 mask_sha256=hashlib.sha256(MASK.read_bytes()).hexdigest(), **summary(rows))
