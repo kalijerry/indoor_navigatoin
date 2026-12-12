@@ -103,6 +103,35 @@ class OfficeColdResearchTests(unittest.TestCase):
         self.assertEqual(source[0].position, (0, 0))
         self.assertIsNone(gates["quality"][0].filter_estimate)
 
+    def test_rolling_rechecks_after_all_other_gates_release_and_can_recover(self):
+        ticks = [0, 100, 200, 300, 400, 500, 600, 1200, 1300]
+        steps = list(zip(ticks, (0, 99, 100, 150, 200, 210, 220, 230, 240), [0]*len(ticks)))
+        search = Mock(side_effect=[Item(vector=m) for m in (
+            match("unique"), match("no_candidate"), match("poor_fit"),
+            match("unique", 800), match("unique"))])
+        path = Item(times=ticks, steps=steps, search=search, observations=lambda t: [])
+        reviewer = Mock()
+        reviewer.review.return_value = assessment(True)
+        frames = [replay.cold.Update(t, (0, 0) if t != 500 else None) for t in ticks]
+        tracks = replay.filtered_tracks(frames, path, reviewer, defaultdict(Counter))
+        self.assertEqual([args[0][0] for args in search.call_args_list], [0, 200, 400, 600, 1200])
+        self.assertEqual(reviewer.review.call_count, 3)
+        self.assertEqual([f.t_ms for f in tracks["rolling"] if f.position], [0, 100, 400, 1200, 1300])
+        self.assertEqual([f.t_ms for f in tracks["shortlist"] if f.position],
+                         [0, 100, 200, 300, 400, 1200, 1300])
+
+    def test_continuity_counts_failed_attempts_and_stops_at_first_arrival(self):
+        ref = replay.cold.Reference([(0, 0, 0), (1000, 1000, 0), (1200, 1000, 0)])
+        trial = Item(reference=ref, start_ms=0, end_ms=1200)
+        frames = [replay.cold.Update(t, pos) for t, pos in (
+            (0, None), (200, (300, 0)), (400, None), (600, (1100, 0)),
+            (800, None), (1000, (499, 0)), (1100, (1000, 0)))]
+        self.assertEqual(replay.continuity(trial, frames, 10),
+                         dict(attempts=1, frames=6, published=3, within1m=1, wrong5m=1, interrupted=1))
+        self.assertEqual(replay.continuity(trial, frames[:1], 10),
+                         dict(attempts=1, frames=1, published=0, within1m=0, wrong5m=0, interrupted=0))
+        self.assertEqual(replay.continuity(trial, frames, 20), {})
+
     def test_independent_gates_and_inconclusive_evidence(self):
         p = (0, 0)
         remote = replay.decide(assessment(True), match("unique", 600), p)
