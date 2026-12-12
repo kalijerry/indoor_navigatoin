@@ -75,12 +75,12 @@ class BlindPath:
 def filtered_tracks(updates, path, quality, reasons):
     """Evaluate first fix, then retry after motion. Recheck on a loss or discontinuous fix.
 
-    Each first-fix arm latches independently. Only rolling continues checking
+    Each first-fix arm latches independently. The two rolling arms keep checking
     after release. A later decision never changes already evaluated frames.
     """
-    outputs = {key: [] for key in (*GATES, "rolling")}
+    outputs = {key: [] for key in (*GATES, "rolling", "rolling_grace")}
     released = set()
-    rolling = False
+    rolling = grace = False
     last_position = last_step = None
     since_check = math.inf
     if [u.t_ms for u in updates] != path.times:
@@ -92,10 +92,11 @@ def filtered_tracks(updates, path, quality, reasons):
                 math.dist(u.position, last_position) > 300 or
                 (last_step is not None and u.t_ms - last_step[0] > cold.MAX_STATE_AGE_MS)):
             released.clear()
-            rolling = False
+            rolling = grace = False
             since_check = math.inf
         if u.position is not None and since_check >= RETRY_CM:
             v = path.search(u.t_ms).vector
+            previous_match = rolling
             if len(released) < len(GATES):
                 q = quality.review(u.t_ms, u.position, path.observations(u.t_ms))
                 if "quality" not in released:
@@ -107,9 +108,13 @@ def filtered_tracks(updates, path, quality, reasons):
                 rolling = decisions["shortlist"]
             else:
                 rolling = compatible(v, u.position)
+            # A single poor fit may bridge two matches. Never use the grace
+            # state itself as evidence, or extend it over absent observations.
+            grace = rolling or (previous_match and v.status == "poor_fit")
             since_check = 0.
+        visibility = {"rolling": rolling, "rolling_grace": grace}
         for key, track in outputs.items():
-            show = rolling if key == "rolling" else key in released
+            show = visibility.get(key, key in released)
             track.append(u if show else replace(u, position=None, filter_estimate=None))
         last_position, last_step = u.position, step
     return outputs

@@ -132,6 +132,22 @@ class OfficeColdResearchTests(unittest.TestCase):
                          dict(attempts=1, frames=1, published=0, within1m=0, wrong5m=0, interrupted=0))
         self.assertEqual(replay.continuity(trial, frames, 20), {})
 
+    def test_one_poor_fit_cannot_release_a_fix_or_extend_its_own_grace(self):
+        far = match("poor_fit", 800)
+        good = match("unique")
+        states = [far, good, far, far, good, match("no_candidate"), good, match("unique", 800),
+                  good, far, good, far]
+        ticks = [i*100 for i in range(11)] + [1600]
+        search = Mock(side_effect=[Item(vector=m) for m in states])
+        path = Item(times=ticks, steps=[(t, t, 0) for t in ticks], search=search, observations=lambda t: [])
+        reviewer = Mock()
+        reviewer.review.return_value = assessment(True)
+        source = [replay.cold.Update(t, (0, 0)) for t in ticks]
+        tracks = replay.filtered_tracks(source, path, reviewer, defaultdict(Counter))
+        self.assertEqual([f.t_ms for f in tracks["rolling"] if f.position], [100, 400, 600, 800, 1000])
+        self.assertEqual([f.t_ms for f in tracks["rolling_grace"] if f.position],
+                         [100, 200, 400, 600, 800, 900, 1000])
+
     def test_independent_gates_and_inconclusive_evidence(self):
         p = (0, 0)
         remote = replay.decide(assessment(True), match("unique", 600), p)
