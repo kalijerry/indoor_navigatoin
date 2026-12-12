@@ -1,5 +1,33 @@
 import Foundation
 
+/// 进入偏置估计、重力和低通滤波之前，先按传感器分别去重。两路的同一毫秒可以各有一条。
+/// 每次新会话重新创建，切换校准来源时继续使用同一个实例。
+public struct MagneticInputGate {
+    private var imuMs: Int64?
+    public private(set) var raw: (tMs: Int64, v: (Double, Double, Double))?
+
+    public init() {}
+
+    public mutating func acceptIMU(tMs: Int64) -> Bool {
+        if let imuMs, tMs <= imuMs { return false }
+        imuMs = tMs
+        return true
+    }
+
+    public mutating func acceptRaw(_ v: (Double, Double, Double), tMs: Int64) -> Bool {
+        guard v.0.isFinite, v.1.isFinite, v.2.isFinite else { return false }
+        if let raw, tMs <= raw.tMs { return false }
+        raw = (tMs, v)
+        return true
+    }
+
+    /// 偏置和跳变检测都要同一时刻附近的原始值。原始回调停顿时不能拿旧值与新姿态配对。
+    public func pairedRaw(at tMs: Int64) -> (Double, Double, Double)? {
+        guard let raw, abs(raw.tMs - tMs) <= 30 else { return nil }
+        return raw.v
+    }
+}
+
 /// 磁场观测的新鲜度门（NAV-005）。
 ///
 /// App 的原始磁力计模式下，磁力计回调把最新特征存起来，IMU 回调每次直接拿「最新的那个」喂给定位器，

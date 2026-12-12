@@ -77,7 +77,10 @@ func truthAt(_ t: Int64) -> Point2? {
     return Point2(a.p.x + (b.p.x - a.p.x) * f, a.p.y + (b.p.y - a.p.y) * f)
 }
 
-let imu = rows(sessionDir + "/imu.csv").compactMap { IMUSample.fromCSV($0) }.filter { $0.tMs >= t0Truth - 3000 }
+var liveInputs = MagneticInputGate()
+let imu = rows(sessionDir + "/imu.csv").compactMap { IMUSample.fromCSV($0) }.filter {
+    $0.tMs >= t0Truth - 3000 && (!liveProfile || liveInputs.acceptIMU(tMs: $0.tMs))
+}
 
 // 起点和朝向：真值的第一个点，以及前 1.5 m 的行进方向
 let start = truth.first?.p ?? .zero
@@ -102,9 +105,11 @@ fusion.config.walkingDirectionPDR = !useVIO && fusion.config.turnAwarePDR
 let extractor = MagneticFeatureExtractor()
 // 磁场可信度：与 App 一样用原始磁力计发现系统重新校准（没有 mag_raw.csv 时只看精度）
 let trustMon = MagneticTrustMonitor()
+if liveProfile { extractor.normCheck = trustMon.config }
 let rawMag: [(t: Int64, v: (Double, Double, Double))] = FileManager.default.fileExists(atPath: sessionDir + "/mag_raw.csv")
     ? rows(sessionDir + "/mag_raw.csv").compactMap { r in
         guard r.count >= 4, let t = Int64(r[0]), let x = Double(r[1]), let y = Double(r[2]), let z = Double(r[3]) else { return nil }
+        if liveProfile && !liveInputs.acceptRaw((x, y, z), tMs: t) { return nil }
         return (t, (x, y, z)) }
     : []
 let accuracyByT: [Int64: Int] = Dictionary(rows(sessionDir + "/imu.csv").compactMap { r -> (Int64, Int)? in
@@ -120,7 +125,14 @@ let biasTracker = RawBiasTracker()
 var featIdx = 0
 var liveRawGate = MagObservationGate()
 var rawDelivery = RawMagneticDelivery()
-/// 处理一个 IMU 样本，返回最新特征。raw 模式：特征按原始磁力计的时刻逐个算，重力方向来自加速度。
+/// rawIdx 初始为 0，第一条原始读数有可能还没到。实时回放不使用未来的数据。
+func pairedRaw(at tMs: Int64) -> (Double, Double, Double)? {
+    guard !rawMag.isEmpty else { return nil }
+    let r = rawMag[rawIdx]
+    guard !liveProfile || r.t <= tMs, abs(r.t - tMs) <= (liveProfile ? 30 : 20) else { return nil }
+    return r.v
+}
+
 /// 模拟「反方向走」时手机偏置误差带来的水平分量偏差（µT）。
 let bhOffset = arg("--bh-offset").flatMap(Double.init) ?? 0
 func skew(_ f: MagneticFeature?) -> MagneticFeature? {
@@ -131,13 +143,17 @@ func skew(_ f: MagneticFeature?) -> MagneticFeature? {
 }
 func featureStep(_ s: IMUSample) -> MagneticFeature? { skew(featureStepRaw(s)) }
 func featureStepRaw(_ s: IMUSample) -> MagneticFeature? {
-    guard useRaw else { return extractor.process(s) }
+    guard useRaw else { return liveProfile ? extractor.processNew(s) : extractor.process(s) }
     extractor.updateGravity(s)
-    if let r = rawMag.isEmpty ? nil : rawMag[min(rawIdx, rawMag.count - 1)], abs(r.t - s.tMs) <= 20 {
-        biasTracker.add(tMs: s.tMs, raw: r.v, calibrated: (s.mx, s.my, s.mz))
+    if let r = pairedRaw(at: s.tMs) {
+        biasTracker.add(tMs: s.tMs, raw: r, calibrated: (s.mx, s.my, s.mz))
     }
     guard biasTracker.isReady else {
-        if liveProfile { return extractor.processNew(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs) }
+        if liveProfile {
+            // 切到原始读数时不倒放预热期的磁场，和实时回调一样只处理后续读数。
+            while featIdx < rawMag.count && rawMag[featIdx].t <= s.tMs { featIdx += 1 }
+            return extractor.processNew(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs)
+        }
         return extractor.process(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs)
     }
     var f: MagneticFeature?
@@ -145,18 +161,18 @@ func featureStepRaw(_ s: IMUSample) -> MagneticFeature? {
         let row = rawMag[featIdx]
         if let m = biasTracker.corrected(row.v) {
             if liveProfile {
-                if let new = extractor.processNew(magnetic: m, tMs: row.t), liveRawGate.offer(new, tMs: row.t) {
-                    f = new
+                if let new = extractor.processNew(magnetic: m, tMs: row.t) {
+                    liveRawGate.offer(new, tMs: row.t)
                 }
             } else { f = extractor.process(magnetic: m, tMs: row.t) }
         }
         featIdx += 1
     }
-    return f
+    return liveProfile ? liveRawGate.current(at: s.tMs) : f
 }
 func updateTrust(_ s: IMUSample) {
     while rawIdx + 1 < rawMag.count && rawMag[rawIdx + 1].t <= s.tMs { rawIdx += 1 }
-    let raw = rawMag.isEmpty ? nil : (abs(rawMag[rawIdx].t - s.tMs) <= 20 ? rawMag[rawIdx].v : nil)
+    let raw = pairedRaw(at: s.tMs)
     trustNow = trustMon.update(tMs: s.tMs, calibrated: (s.mx, s.my, s.mz), raw: useRaw ? nil : raw, accuracy: accuracyByT[s.tMs] ?? 2)
 }
 var localizer: MagneticLocalizer?
@@ -281,7 +297,7 @@ if useVIO {
         updateTrust(s)
         let fresh = featureStep(s)
         if let f = fresh { latestFeature = f }
-        let feat = latestFeature
+        let feat = liveProfile ? fresh : latestFeature
         guard let o = fusion.process(s) else { continue }
         let delta = lastPDR.map { o.position - $0 } ?? .zero
         lastPDR = o.position
@@ -291,9 +307,9 @@ if useVIO {
         // Match the live raw adapter: use the last eligible real row, even
         // when it arrived on a previous, non-output IMU tick.
         func takeFreshEvidence() -> Bool {
-            guard liveProfile && useRaw else { return true }
-            guard biasTracker.isReady else { return fresh != nil }
-            return rawDelivery.take(liveRawGate.current(at: s.tMs) == nil ? nil : liveRawGate.latest?.tMs, for: o)
+            guard liveProfile else { return true }
+            guard useRaw && biasTracker.isReady else { return fresh != nil }
+            return rawDelivery.take(fresh == nil ? nil : liveRawGate.latest?.tMs, for: o)
         }
         let est = localizer?.step(delta: delta, feature: feat, trust: trustNow,
                                   magneticReadingFresh: takeFreshEvidence(),

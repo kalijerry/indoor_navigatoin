@@ -18,7 +18,7 @@ public final class ShadowLocalizer {
     /// App 标定的本机偏置（µT）：有就一直用它扣原始磁力计，不再按「原始 − iOS 校准」现估
     /// （App 实时定位有偏置存档时就是这样，见 meta `mag_calibration` = app_hard_iron）。评估器按会话的 `appBias` 设
     public var fixedBias: (Double, Double, Double)?
-    private var lastRaw: (t: Int64, v: (Double, Double, Double))?
+    private var inputs = MagneticInputGate()
     private var latest: MagneticFeature?
     private(set) var lastSequenceSampleMs: Int64?
     var captureSequenceObservationTimes = false
@@ -81,15 +81,19 @@ public final class ShadowLocalizer {
         self.useRawMag = useRawMag
     }
 
+    /// 只在定位回放中按 App 的场强范围过滤，标定和地图诊断用原始范围。
+    func enablePositioningNormCheck() { extractor.normCheck = .init() }
+
     public func imu(_ s: IMUSample, useCalibratedBeforeRaw: Bool = false) {
+        guard inputs.acceptIMU(tMs: s.tMs) else { return }
         extractor.updateGravity(s)
         if useRawMag && fixedBias != nil {
-            if useCalibratedBeforeRaw && lastRaw == nil {
+            if useCalibratedBeforeRaw && inputs.raw == nil {
                 latest = extractor.process(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs) ?? latest
             }
             // 原始磁力计逐个出特征（rawMag），这里只更新重力
         } else if useRawMag {
-            if let r = lastRaw, abs(r.t - s.tMs) <= 30 { bias.add(tMs: s.tMs, raw: r.v, calibrated: (s.mx, s.my, s.mz)) }
+            if let r = inputs.pairedRaw(at: s.tMs) { bias.add(tMs: s.tMs, raw: r, calibrated: (s.mx, s.my, s.mz)) }
             if !bias.isReady { latest = extractor.process(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs) ?? latest }
         } else {
             latest = extractor.process(magnetic: (s.mx, s.my, s.mz), tMs: s.tMs) ?? latest
@@ -97,7 +101,7 @@ public final class ShadowLocalizer {
     }
 
     public func rawMag(tMs: Int64, _ v: (Double, Double, Double)) {
-        lastRaw = (tMs, v)
+        guard inputs.acceptRaw(v, tMs: tMs) else { return }
         if useRawMag, let b = fixedBias {
             latest = extractor.process(magnetic: (v.0 - b.0, v.1 - b.1, v.2 - b.2), tMs: tMs) ?? latest
         } else if useRawMag, let m = bias.corrected(v) { latest = extractor.process(magnetic: m, tMs: tMs) ?? latest }
@@ -117,7 +121,7 @@ public final class ShadowLocalizer {
         lastA = nil
         latest = nil
         lastSequenceSampleMs = nil
-        lastRaw = nil
+        inputs = MagneticInputGate()
         bias.reset()
         extractor.reset()
     }
@@ -229,8 +233,10 @@ public final class ShadowLocalizer {
             e.converged = spread < gate && headingSpread < WiFiColdStartProfile.reportHeadingSpreadDeg
         } else {
             let fresh: Bool
-            if let t = tMs, let sample = extractor.lastMagneticSampleMs,
-               sample != lastSequenceSampleMs, sample <= t, t - sample <= 250 {
+            // 无位姿时间戳的旧调用仍可使用新的磁力计样本，只跳过年龄检查。
+            if let sample = extractor.lastMagneticSampleMs,
+               lastSequenceSampleMs.map({ sample > $0 }) ?? true,
+               tMs.map({ sample <= $0 && $0 - sample <= 250 }) ?? true {
                 fresh = true
                 lastSequenceSampleMs = sample
             } else {

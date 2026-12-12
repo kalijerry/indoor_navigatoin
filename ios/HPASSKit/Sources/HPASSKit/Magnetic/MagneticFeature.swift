@@ -44,6 +44,9 @@ public final class MagneticFeatureExtractor {
     public var featureTauS: Double = 0.1
     /// 样本自带重力列 / 四元数时直接用它当「向上」（没有这几列的老数据不受影响）。
     public var useSampleGravity = true
+    /// 定位时在低通之前检查已校准场强，避免不可信的尖峰污染后续正常帧。
+    /// 只用 minNormUT、maxNormUT。建图和离线诊断默认保留原有范围。
+    public var normCheck: MagneticTrustMonitor.Config?
 
     private var up: FusionVec3?
     private var smoothed: MagneticFeature?
@@ -53,6 +56,12 @@ public final class MagneticFeatureExtractor {
     public private(set) var upIsExternal = false
 
     public init() {}
+
+    private func acceptsNorm(_ norm: Double) -> Bool {
+        guard norm.isFinite, norm > 1 else { return false }
+        guard let normCheck else { return true }
+        return norm >= normCheck.minNormUT && norm <= normCheck.maxNormUT
+    }
 
     public func reset() {
         up = nil
@@ -99,7 +108,7 @@ public final class MagneticFeatureExtractor {
     /// Unlike the sample-and-hold API, invalid input is not a new magnetic reading.
     public func processNew(magnetic m3: (Double, Double, Double), tMs: Int64) -> MagneticFeature? {
         let m = FusionVec3(m3.0, m3.1, m3.2)
-        guard let u = up, m.norm.isFinite, m.norm > 1.0 else { return nil }
+        guard let u = up, acceptsNorm(m.norm) else { return nil }
         let un = u.normalized
         guard un.norm > 0.5 else { return nil }
         var dt = 0.0
@@ -126,7 +135,7 @@ public final class MagneticFeatureExtractor {
         let a = FusionVec3(s.ax, s.ay, s.az)
         let m = FusionVec3(s.mx, s.my, s.mz)
         let sampleUp = useSampleGravity ? s.upFromSample : nil
-        guard m.norm.isFinite, m.norm > 1.0, sampleUp != nil || (a.norm.isFinite && a.norm > 1.0) else { return nil }
+        guard acceptsNorm(m.norm), sampleUp != nil || (a.norm.isFinite && a.norm > 1.0) else { return nil }
 
         var dt = 0.0
         if let last = lastTMs { dt = Double(s.tMs - last) / 1000.0 }

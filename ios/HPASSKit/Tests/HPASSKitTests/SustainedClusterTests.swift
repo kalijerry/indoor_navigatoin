@@ -61,16 +61,17 @@ final class SustainedClusterTests: XCTestCase {
         let l = localizer(updateCm: 100)
         l.reset(start: nil)
         var y = 225.0
-        func tick(fresh: Bool) -> MagneticEstimate {
+        func tick(trust: Double = 1) -> MagneticEstimate {
             l.setParticleCloudForTesting { Point2($0 < 80 ? 275 : 825, y) }
             y += 100
-            return l.step(delta: Point2(0, 100), feature: sample, magneticReadingFresh: fresh)
+            return l.step(delta: Point2(0, 100), feature: sample, trust: trust)
         }
-        // Satisfy the legacy consistency streak without arming the fresh-evidence gate.
-        for _ in 0..<4 { XCTAssertFalse(tick(fresh: false).converged) }
-        XCTAssertFalse(tick(fresh: true).converged)
-        XCTAssertFalse(tick(fresh: true).converged, "已走 1 m，但只有两次合格更新")
-        XCTAssertTrue(tick(fresh: true).converged)
+        // New but weak samples build the consistency streak without confirming a lock.
+        // A replayed sample now skips the entire update, including that streak.
+        for _ in 0..<4 { XCTAssertFalse(tick(trust: 0.25).converged) }
+        XCTAssertFalse(tick().converged)
+        XCTAssertFalse(tick().converged, "已走 1 m，但只有两次合格更新")
+        XCTAssertTrue(tick().converged)
     }
 
     func testRejectedFarClusterStillAllowsLocalCorrection() {
@@ -193,6 +194,112 @@ final class SustainedClusterTests: XCTestCase {
                 XCTAssertEqual(confirmed.position.x, 825, accuracy: 1e-6)
                 XCTAssertEqual(confirmed.positionChange, .clusterSwitch)
             }
+        }
+    }
+
+    func testColdLockCannotCommitCentroidInsideWall() throws {
+        let l = localizer(wall: true)
+        let walk = try XCTUnwrap(l.walkable)
+        l.config.correlatedLikelihood = .exploratory
+        l.reset(start: nil)
+        for i in 0..<6 {
+            let y = 225.0 + 50 * Double(i)
+            XCTAssertTrue(walk.isWalkable(Point2(450, y)) && walk.isWalkable(Point2(650, y)))
+            l.setParticleCloudForTesting { Point2($0 < 50 ? 450 : 650, y) }
+            let e = l.step(delta: Point2(0, 50), feature: sample)
+            XCTAssertFalse(walk.isWalkable(e.position))
+            XCTAssertFalse(e.converged, "隔墙的两个合法位置不能合成墙内首锁")
+        }
+        // A legal, persistent winner can still lock without resetting the search.
+        for i in 0..<5 {
+            l.setParticleCloudForTesting { _ in Point2(450, 525 + Double(i) * 50) }
+            l.step(delta: Point2(0, 50), feature: sample)
+        }
+        XCTAssertTrue(l.isConverged)
+        XCTAssertTrue(walk.isWalkable(l.estimate().position))
+    }
+
+    func testARepeatedSampleIsMissingForScoringAndMotionStillAdvances() {
+        for c1 in [true, false] {
+            let held = localizer(), missing = localizer()
+            for l in [held, missing] {
+                l.config.correlatedLikelihood = c1 ? .exploratory : nil
+                l.reset(start: nil)
+                l.setParticleCloudForTesting { _ in Point2(275, 225) }
+            }
+            for i in 0..<8 {
+                let fresh = i == 0 || i == 7
+                let d = Point2(0, 50)
+                let a = held.step(delta: d, feature: sample, magneticReadingFresh: fresh)
+                let b = missing.step(delta: d, feature: fresh ? sample : nil)
+                XCTAssertEqual(a.updates, b.updates)
+                XCTAssertEqual(a.position, b.position)
+                XCTAssertEqual(a.position.y, 225 + Double(i + 1) * 50, accuracy: 1e-6)
+                XCTAssertEqual(held.lastLogEvidence, missing.lastLogEvidence)
+            }
+        }
+    }
+
+    func testRecoveryRequiresNewSupportedWindowsEvenInTrackingProfile() {
+        let l = localizer()
+        l.config.trackingAfterColdConvergence = true
+        l.config.correlatedLikelihood = .exploratory
+        l.reset(start: nil)
+        var y = 225.0
+        func tick(trust: Double = 1) -> MagneticEstimate {
+            l.setParticleCloudForTesting { _ in Point2(275, y) }
+            y += 50
+            return l.step(delta: Point2(0, 50), feature: sample, trust: trust)
+        }
+        for _ in 0..<5 { _ = tick() }
+        XCTAssertTrue(l.isConverged)
+        l.declareLost(local: true)
+        for _ in 0..<5 { XCTAssertFalse(tick(trust: 0.25).converged) }
+        XCTAssertFalse(tick().converged)
+        XCTAssertFalse(tick().converged)
+        let recovered = tick()
+        XCTAssertTrue(recovered.converged)
+        XCTAssertEqual(recovered.positionChange, .recoveryAfterLost)
+    }
+
+    func testLossDiscardsPartialObservationWindow() {
+        let l = localizer()
+        l.config.correlatedLikelihood = .exploratory
+        l.reset(start: nil)
+        l.step(delta: Point2(0, 25), feature: sample)
+        l.declareLost()
+        let e = l.step(delta: Point2(0, 50), feature: nil)
+        XCTAssertEqual(e.updates, 0)
+        XCTAssertFalse(e.converged)
+    }
+
+    func testRecoveryCannotLockInMapHoleUsingDistantCoverage() {
+        let original = localizer()
+        var cells = original.field.cells
+        let cols = original.field.cols
+        for j in 0..<original.field.rows {
+            for i in 0..<10 where j >= 11 { cells[j * cols + i] = nil }
+        }
+        let map = MagneticFieldMap(widthCm: 1200, heightCm: 2400, cellCm: 50,
+                                   cells: cells, sigmas: original.field.sigmas)
+        var config = original.config
+        config.trackingAfterColdConvergence = true
+        config.correlatedLikelihood = .exploratory
+        let l = MagneticLocalizer(field: map, walkable: original.walkable, config: config)
+        l.reset(start: nil)
+        for i in 0..<5 {
+            l.setParticleCloudForTesting { _ in Point2(275, 225 + 50 * Double(i)) }
+            l.step(delta: Point2(0, 50), feature: sample)
+        }
+        XCTAssertTrue(l.isConverged)
+        l.declareLost(local: true)
+        XCTAssertFalse(l.config.zeroConfidenceOffMap)
+        for i in 0..<6 {
+            l.setParticleCloudForTesting { Point2($0 == 0 ? 925 : 275, 625 + 50 * Double(i)) }
+            let e = l.step(delta: Point2(0, 50), feature: sample)
+            XCTAssertNil(map.sample(at: e.position))
+            XCTAssertGreaterThan(e.confidence, config.convergedConfidence)
+            XCTAssertFalse(e.converged)
         }
     }
 }
