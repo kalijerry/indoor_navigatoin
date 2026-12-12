@@ -83,6 +83,12 @@ class OfficeColdResearchTests(unittest.TestCase):
             self.assertEqual(len(samples), 30)
             for observed, expected in zip(samples[1], (-10, 0, 0, 20, 30), strict=True):
                 self.assertAlmostEqual(observed, expected)
+            # Even a sub-frame exclusion must break a training trace.
+            (directory / "quality.json").write_text(json.dumps(
+                dict(kept=True, droppedSpansMs=[[1240, 1250]])))
+            tracks = sensors.training_tracks(directory, row, [0, 0])
+            self.assertEqual([len(trace) for trace in tracks], [7, 23])
+            self.assertEqual([sample for trace in tracks for sample in trace], samples)
             with self.assertRaises(ValueError):
                 sensors.training_session(directory, dict(row, name="other"), [0, 0])
 
