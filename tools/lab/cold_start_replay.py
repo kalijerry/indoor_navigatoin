@@ -648,10 +648,12 @@ def choose_spread(values, limit):
     return [values[round(i * (len(values) - 1) / (limit - 1))] for i in range(limit)]
 
 
-def choose_trials(session, limit, bounds=None):
+def choose_trials(session, limit, bounds=None, *, start_offset_cm=0):
+    if not 0 <= start_offset_cm < START_SPACING_CM:
+        raise ValueError("start offset must be inside a single grid interval")
     starts = []
     for ref in session.ref:
-        for distance in range(0, math.floor(ref.distances[-1]) + 1, START_SPACING_CM):
+        for distance in range(start_offset_cm, math.floor(ref.distances[-1]) + 1, START_SPACING_CM):
             start = math.ceil(ref.at_distance(distance)[0])
             if start < session.imu_first or start >= min(ref.times[-1], session.imu_last):
                 continue

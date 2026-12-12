@@ -53,7 +53,14 @@ def orientation(t, times, poses):
 
 
 def training_session(directory, row, origin):
-    """Use the registered survey frame for both sample positions and vector rotation."""
+    """Preserve the original cell index input, including the order of samples."""
+    return [sample for track in training_tracks(directory, row, origin) for sample in track]
+
+
+def training_tracks(directory, row, origin):
+    """Separate excluded spans and missing readings. Adjacent registration edits
+    already share map coordinates. Spatial discontinuities are split by the trace index.
+    """
     if directory.name != row["name"]:
         raise ValueError("unexpected training survey")
     files = survey.local_inputs(directory.parent, row)
@@ -64,9 +71,10 @@ def training_session(directory, row, origin):
     edits = row["registration_segments"]
     sensors = list(imu_samples(directory / "imu.csv"))
     times = [s[0] for s in sensors]
-    samples = []
-    attempts = edit = 0
+    tracks = []
+    count = attempts = edit = 0
     for ref in references:
+        previous = None
         for t, (x, y) in zip(ref.times, ref.points, strict=True):
             while edit + 1 < len(edits) and t >= edits[edit+1]["t0Ms"]:
                 edit += 1
@@ -83,9 +91,13 @@ def training_session(directory, row, origin):
             attempts += 1
             m = training_vector(mag, up, q, phi + math.radians(edits[edit]["rotDeg"]))
             if m is not None:
-                samples.append((x, y, *m))
+                if previous is None or t - previous > 200:
+                    tracks.append([])
+                tracks[-1].append((x, y, *m))
+                count += 1
+                previous = t
     # The intensity-only arm still runs if camera/device axes cannot be verified.
-    return samples if len(samples) >= max(10, .8*attempts) else []
+    return tracks if count >= max(10, .8*attempts) else []
 
 
 def odometry(path):

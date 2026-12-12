@@ -66,10 +66,13 @@ class BlindPath:
     def observations(self, t):
         return self.scalar[:bisect_right(self.scalar_times, t)]
 
-    def _search(self, t):
+    def query(self, t):
         i = bisect_right(self.times, t)
         samples = self.vectors[:bisect_right(self.vector_times, t)]
-        return self.index.search(query_sequence(samples, self.steps[:i]))
+        return query_sequence(samples, self.steps[:i])
+
+    def _search(self, t):
+        return self.index.search(self.query(t))
 
 
 def filtered_tracks(updates, path, quality, reasons):

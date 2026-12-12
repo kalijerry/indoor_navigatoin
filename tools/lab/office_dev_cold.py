@@ -73,10 +73,11 @@ def registered_reference(row, files, origin):
     return tuple(refs)
 
 
-def evaluate_fold(args, training, session, temp, *, odometry=False, adapt_stride=False):
+def evaluate_fold(args, training, session, temp, *, odometry=False, adapt_stride=False, start_offset_cm=0):
     tests = temp / "cold"
     trials = []
-    for ref, mode, start, end in cold.choose_trials(session, args.max_starts_per_session):
+    for ref, mode, start, end in cold.choose_trials(session, args.max_starts_per_session,
+                                                    start_offset_cm=start_offset_cm):
         if mode == "cold":
             trial = cold.Trial(f"window-{len(trials)}", session, ref, mode, start, end)
             cold.write_trial(trial, tests / trial.name)
