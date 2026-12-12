@@ -29,6 +29,11 @@ RETRY_CM = 100.
 AGREEMENT_CM = 150.
 
 
+def compatible(vector, position):
+    """Ranking diagnostic only. Retain poor fits to separate ranking from calibration."""
+    return any(math.dist((c.x_cm, c.y_cm), position) <= 300 for c in vector.candidates[:3])
+
+
 def decide(quality, vector, position):
     """A unique remote vector match contradicts the PF. Lack of a match is inconclusive."""
     unique = vector.status == "unique"
@@ -39,10 +44,8 @@ def decide(quality, vector, position):
     # A less restrictive comparison: hold only on explicit remote counter-evidence.
     distant = unique and math.dist((best.x_cm, best.y_cm), position) > 300
     veto = distant or quality["evidence"] == "remote_better_fit"
-    # Compatibility diagnostic only: a PF fix near any of the three separated
-    # hypotheses. Include poor fits here to isolate ranking from absolute calibration.
-    compatible = any(math.dist((c.x_cm, c.y_cm), position) <= 300 for c in vector.candidates[:3])
-    return {"quality": quality["allow"], "vector": agreement, "veto": not veto, "shortlist": compatible,
+    return {"quality": quality["allow"], "vector": agreement, "veto": not veto,
+            "shortlist": compatible(vector, position),
             "combined": not conflict and (quality["allow"] or (
                 agreement and quality["reason"] in {"no_remote_support", "remote_ambiguous",
                                                      "flat_observations"}))}
@@ -72,11 +75,12 @@ class BlindPath:
 def filtered_tracks(updates, path, quality, reasons):
     """Evaluate first fix, then retry after motion. Recheck on a loss or discontinuous fix.
 
-    The release latch is separate per arm. Updating a later decision does not
-    rewrite the history of published or suppressed frames.
+    Each first-fix arm latches independently. The two rolling arms keep checking
+    after release. A later decision never changes already evaluated frames.
     """
-    outputs = {key: [] for key in GATES}
+    outputs = {key: [] for key in (*GATES, "rolling", "rolling_grace")}
     released = set()
+    rolling = grace = False
     last_position = last_step = None
     since_check = math.inf
     if [u.t_ms for u in updates] != path.times:
@@ -88,20 +92,57 @@ def filtered_tracks(updates, path, quality, reasons):
                 math.dist(u.position, last_position) > 300 or
                 (last_step is not None and u.t_ms - last_step[0] > cold.MAX_STATE_AGE_MS)):
             released.clear()
+            rolling = grace = False
             since_check = math.inf
-        if u.position is not None and len(released) < len(GATES) and since_check >= RETRY_CM:
-            q = quality.review(u.t_ms, u.position, path.observations(u.t_ms))
+        if u.position is not None and since_check >= RETRY_CM:
             v = path.search(u.t_ms).vector
-            if "quality" not in released:
-                reasons["quality"][q["reason"]] += 1
-            if "vector" not in released:
-                reasons["vector"][v.reason or v.status] += 1
-            released.update(key for key, allowed in decide(q, v, u.position).items() if allowed)
+            previous_match = rolling
+            if len(released) < len(GATES):
+                q = quality.review(u.t_ms, u.position, path.observations(u.t_ms))
+                if "quality" not in released:
+                    reasons["quality"][q["reason"]] += 1
+                if "vector" not in released:
+                    reasons["vector"][v.reason or v.status] += 1
+                decisions = decide(q, v, u.position)
+                released.update(key for key, allowed in decisions.items() if allowed)
+                rolling = decisions["shortlist"]
+            else:
+                rolling = compatible(v, u.position)
+            # A single poor fit may bridge two matches. Never use the grace
+            # state itself as evidence, or extend it over absent observations.
+            grace = rolling or (previous_match and v.status == "poor_fit")
             since_check = 0.
+        visibility = {"rolling": rolling, "rolling_grace": grace}
         for key, track in outputs.items():
-            track.append(u if key in released else replace(u, position=None, filter_estimate=None))
+            show = visibility.get(key, key in released)
+            track.append(u if show else replace(u, position=None, filter_estimate=None))
         last_position, last_step = u.position, step
     return outputs
+
+
+def continuity(trial, frames, horizon):
+    """Count update frames and explicit losses up to first arrival, including non-publications."""
+    ref = trial.reference
+    target = ref.at_distance(ref.at(trial.start_ms)[1] + horizon * 100)
+    if target is None or target[0] > trial.end_ms:
+        return {}
+    counts = dict(attempts=1, frames=0, published=0, within1m=0, wrong5m=0, interrupted=0)
+    visible = False
+    for frame in frames:
+        if not trial.start_ms <= frame.t_ms <= target[0]:
+            continue
+        counts["frames"] += 1
+        if frame.position is None:
+            if visible:
+                counts["interrupted"] = 1
+            visible = False
+            continue
+        visible = True
+        error = math.dist(ref.at(frame.t_ms)[0], frame.position)
+        counts["published"] += 1
+        counts["within1m"] += int(error <= 100)
+        counts["wrong5m"] += int(error > 500)
+    return counts
 
 
 def score_retrieval(trial, path):
@@ -156,7 +197,7 @@ def paired_summary(control, candidate):
     return result
 
 
-def evaluate_streams(temp, trials, updates, field, quality, index, arms, retrieval, reasons):
+def evaluate_streams(temp, trials, updates, field, quality, index, arms, retrieval, reasons, tracking):
     motion = odometry(temp / "odo.csv")
     if set(motion) != set(updates):
         raise ValueError("unpaired PDR streams")
@@ -174,6 +215,8 @@ def evaluate_streams(temp, trials, updates, field, quality, index, arms, retriev
             for name, frames in tracks.items():
                 original = [replace(u, t_ms=u.t_ms-trial.offset) for u in frames]
                 arms[name].append({**cold.score_trial(trial, original, support), "seed": seed})
+                for horizon in (10, 20):
+                    tracking[name][str(horizon)].update(continuity(trial, original, horizon))
             # Retrieval measures the proposal generator independent of PF randomness.
             if seed == 1:
                 audit = score_retrieval(trial, path)
@@ -190,6 +233,7 @@ def run(args):
     rows = defaultdict(lambda: defaultdict(list))
     retrieval = defaultdict(list)
     reasons = defaultdict(lambda: defaultdict(Counter))
+    tracking = defaultdict(lambda: defaultdict(lambda: defaultdict(Counter)))
     diagnostics = []
     vectors = {}
     for held, session in sessions.items():
@@ -212,7 +256,7 @@ def run(args):
                 elif training_map != comparison_field:
                     raise ValueError("paired evaluations built different training maps")
                 evaluate_streams(temp, trials, updates, field, quality, index, rows[arm],
-                                 retrieval[arm], reasons[arm])
+                                 retrieval[arm], reasons[arm], tracking[arm])
     summaries = {arm: {name: dev.summary(group) for name, group in gates.items()} for arm, gates in rows.items()}
     control = rows["control"]["pf"]
     if not summaries["control"]["pf"]["within1m_at10"]["n"]:
@@ -226,7 +270,7 @@ def run(args):
                 verified_vector_sessions=sum(bool(samples) for samples in vectors.values()),
                 training_quality_by_fold=diagnostics, arms=summaries, paired_vs_control=paired,
                 retrieval_at_10m_first_seed={k: retrieval_summary(v) for k, v in retrieval.items()},
-                review_reasons=reasons)
+                review_reasons=reasons, continuity=tracking)
 
 
 def main():
